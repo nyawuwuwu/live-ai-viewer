@@ -1,4 +1,4 @@
-"""Offline, bounded JSONL replay. No external models, platforms or writers are mounted."""
+"""Offline bounded replay and explicitly authorized read-only observation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from .bilibili_smoke import add_run_arguments, run_from_args
 from .config import AppConfig, RulesConfig, load_config, load_rules
 from .core.actions import ActionExecutionRecord
 from .core.clock import SequentialIds, VirtualClock
@@ -151,7 +152,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     replay.add_argument(
         "--show-records", action="store_true", help="include local audit content in JSON"
     )
+    run = sub.add_parser("run", help="bounded read-only observation of an authorized Bilibili room")
+    add_run_arguments(run)
     args = parser.parse_args(argv)
+    if args.command == "run":
+        return run_from_args(args)
     try:
         cfg = load_config(args.config) if args.config is not None else None
         rules = load_rules(args.rules) if args.rules is not None else None
