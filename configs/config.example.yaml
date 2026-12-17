@@ -1,0 +1,35 @@
+runtime:
+  mode: standalone
+target:
+  platform: mock
+  room_id: demo_room
+  persona: default
+trigger:
+  mention_keywords: []
+  debounce_sec: 2.5
+  decision_cooldown_sec: 15
+  priority_ttl_sec: 30
+  heartbeat_sec: 60
+perception:
+  mode: text_only
+  vision_enabled: false
+  frame_interval_sec: 4
+  frame_diff_threshold: 0.06
+  vad_min_clip_sec: 2
+  vad_max_clip_sec: 12
+  vad_silence_ms: 700
+  fallback_to_asr: false
+llm:
+  provider: fake
+  model: fake
+  base_url: null
+  api_key_env: LIVE_AI_VIEWER_LLM_API_KEY
+  capabilities:
+    supports_audio: false
+    supports_vision: false
+    supports_structured_output: false
+server:
+  host: 127.0.0.1
+  port: 8765
+  api_token_env: LIVE_AI_VIEWER_API_TOKEN
+  agent_webhook_url: null
