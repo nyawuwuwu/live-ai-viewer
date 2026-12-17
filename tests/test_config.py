@@ -11,7 +11,9 @@ CONFIGS = Path(__file__).resolve().parents[1] / "configs"
 def test_examples_match_fail_closed_defaults():
     app = load_config(CONFIGS / "config.example.yaml")
     rules = load_rules(CONFIGS / "rules.example.yaml")
-    assert app == AppConfig()
+    defaults = AppConfig()
+    example_trigger = defaults.trigger.model_copy(update={"mention_keywords": ["小龙娘", "助手"]})
+    assert app == defaults.model_copy(update={"trigger": example_trigger})
     assert rules == RulesConfig()
     assert (app.target.platform, app.llm.provider, app.perception.mode) == (
         "mock",
