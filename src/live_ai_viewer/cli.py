@@ -19,6 +19,7 @@ from .core.context_window import ContextWindow
 from .decision.engine import DecisionEngine
 from .decision.llm_client import FakeLLMClient
 from .decision.persona import Persona, load_persona
+from .perception_cli import add_perceive_arguments, perceive_from_args
 from .platforms.mock.adapter import MockPlatformAdapter
 from .safety import SafetyGate, SQLiteLedger
 
@@ -154,9 +155,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     run = sub.add_parser("run", help="bounded read-only observation of an authorized Bilibili room")
     add_run_arguments(run)
+    perceive = sub.add_parser("perceive", help="aggregate-only diagnostics for local audio/video")
+    add_perceive_arguments(perceive)
     args = parser.parse_args(argv)
     if args.command == "run":
         return run_from_args(args)
+    if args.command == "perceive":
+        return perceive_from_args(args)
     try:
         cfg = load_config(args.config) if args.config is not None else None
         rules = load_rules(args.rules) if args.rules is not None else None

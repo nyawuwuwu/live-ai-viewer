@@ -30,3 +30,10 @@ htmlcov/
 build/
 dist/
 node_modules/
+# Local-only optional weights and media/evaluation inputs. Synthetic tests generate their own.
+*.onnx
+*.safetensors
+*.wav
+*.mkv
+*.mp4
+private-evaluation/

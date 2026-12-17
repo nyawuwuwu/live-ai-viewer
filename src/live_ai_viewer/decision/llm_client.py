@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
+from ..config import LLMConfig, PerceptionConfig
 from ..core.actions import PROPOSAL_ADAPTER, ActionProposal, MessageProposal, SilenceProposal
 from ..core.context_window import ContextItem
-from ..core.events import ChatMessageEvent, LiveEvent, SuperChatEvent
+from ..core.events import (
+    AudioClipEvent,
+    ChatMessageEvent,
+    LiveEvent,
+    SuperChatEvent,
+    VisionFrameEvent,
+)
 from .capabilities import ModelCapabilities
 from .persona import Persona, build_prompt
+
+if TYPE_CHECKING:
+    import httpx
 
 _MAX_RESPONSE_CHARS = 8192
 _ALLOWED_OUTPUTS = {"send_message", "silence"}
@@ -26,6 +37,9 @@ class DecisionInput:
     delta: tuple[ContextItem, ...] = ()
     human_instruction: str | None = None
     memory: tuple[str, ...] = ()
+    audio_clip: AudioClipEvent | None = None
+    vision_frame: VisionFrameEvent | None = None
+    room_scope: tuple[str, str] | None = None
 
 
 class LLMClient(Protocol):
@@ -45,7 +59,7 @@ def _reject_constant(_: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
-def parse_proposal(response: str) -> MessageProposal | SilenceProposal:
+def parse_proposal(response: str, *, structured: bool = False) -> MessageProposal | SilenceProposal:
     """Accept exactly one typed Phase 1 proposal, or fail silently.
 
     No repairs or second attempts: fenced/prose responses, unknown fields,
@@ -59,6 +73,13 @@ def parse_proposal(response: str) -> MessageProposal | SilenceProposal:
         )
         if not isinstance(data, dict) or data.get("proposal_type") not in _ALLOWED_OUTPUTS:
             raise ValueError("not a supported text proposal")
+        if structured:
+            if set(data) != {"proposal_type", "reason", "text"}:
+                raise ValueError("invalid structured response fields")
+            if data["proposal_type"] == "silence":
+                if data["text"] is not None:
+                    raise ValueError("structured silence forbids message text")
+                del data["text"]
         proposal = PROPOSAL_ADAPTER.validate_python(data, strict=True)
         if isinstance(proposal, (MessageProposal, SilenceProposal)):
             return proposal
@@ -135,3 +156,32 @@ class FakeLLMClient:
             )
             return MessageProposal(text=reply, reason="fake_mention")
         return SilenceProposal(reason="fake_no_direct_trigger")
+
+
+def create_llm_client(
+    config: LLMConfig,
+    perception: PerceptionConfig,
+    *,
+    persona: Persona,
+    transport: httpx.AsyncBaseTransport | None = None,
+    allow_network: bool = False,
+    environment: Mapping[str, str] | None = None,
+    mention_keywords: tuple[str, ...] = ("小龙娘", "助手"),
+    timeout_sec: float = 12.0,
+) -> LLMClient:
+    """A configured real provider also requires explicit network permission."""
+    config = LLMConfig.model_validate(config.model_dump())
+    perception = PerceptionConfig.model_validate(perception.model_dump())
+    if config.provider == "fake":
+        return FakeLLMClient(mention_keywords, persona=persona)
+    from .llm_backends import make_http_backend
+
+    return make_http_backend(
+        config,
+        perception,
+        persona=persona,
+        transport=transport,
+        allow_network=allow_network,
+        environment=environment,
+        timeout_sec=timeout_sec,
+    )
