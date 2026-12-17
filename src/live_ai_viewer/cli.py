@@ -157,7 +157,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_run_arguments(run)
     perceive = sub.add_parser("perceive", help="aggregate-only diagnostics for local audio/video")
     add_perceive_arguments(perceive)
+    from .server_cli import add_server_parsers, serve_from_args
+
+    add_server_parsers(sub)
     args = parser.parse_args(argv)
+    if args.command in {"serve-api", "serve-mcp"}:
+        return serve_from_args(args)
     if args.command == "run":
         return run_from_args(args)
     if args.command == "perceive":

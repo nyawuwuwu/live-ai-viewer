@@ -130,15 +130,26 @@ class SQLiteLedger:
                 await db.commit()
 
     async def list_records(
-        self, *, platform: str | None = None, room_id: str | None = None
+        self,
+        *,
+        platform: str | None = None,
+        room_id: str | None = None,
+        status: ExecutionStatus | None = None,
+        limit: int | None = None,
     ) -> list[ActionExecutionRecord]:
-        """Read stable chronological snapshots, breaking ties with execution_id."""
+        """Read scoped chronological snapshots, optionally filtering/limiting in SQLite."""
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 1000):
+            raise ValueError("audit read limit must be in 1..1000")
+        if status is not None and not isinstance(status, ExecutionStatus):
+            raise ValueError("invalid audit status filter")
+        selected = status.value if status is not None else None
         async with self._connect() as db:
             rows = await db.execute_fetchall(
                 _SELECT
                 + " WHERE (? IS NULL OR p.platform = ?) AND (? IS NULL OR p.room_id = ?)"
-                + " ORDER BY p.created_at, p.execution_id, p.platform, p.room_id",
-                (platform, platform, room_id, room_id),
+                + " AND (? IS NULL OR e.status = ?)"
+                + " ORDER BY p.created_at, p.execution_id, p.platform, p.room_id LIMIT ?",
+                (platform, platform, room_id, room_id, selected, selected, limit or -1),
             )
         return [_record(row) for row in rows]
 

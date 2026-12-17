@@ -37,3 +37,7 @@ live-ai-viewer replay --events tests/fixtures/sample_events.jsonl --config confi
 结果为 JSON：`events_read` 是该房间实际读入的事件数，`model_calls` 是确定性 FakeLLM 调用数；`send_message_calls`、`send_gift_calls` 均须为 0。默认在新临时数据库中回放，不覆盖以往记录。可加 `--db new-audit.sqlite` 保存到不存在的文件；加 `--show-records` 才打印本地建议内容。重复运行用固定虚拟时钟及从头开始的 ID 序列，比较的是数据库中有序的记录，不是 SQLite 文件的字节。相同时间戳时，已到期的定时器先于同一时刻新到的事件执行。
 
 提供 `--persona-file configs/personas/default.example.md` 可以检查受信人设与不可信事件的提示构造；FakeLLM 的固定回答不是人设表现测试。授权实房接收与掉线恢复、真文本模型效果是不同的后续验收，不能用此回放的通过结果替代。
+
+## 本地控制与 Agent（无实发）
+
+安装 `.[server]` 后，`serve-api` 提供只供本机操作者使用的管理界面，`serve-mcp` 为 stdio Agent 接入同一进程的数据与租约。两种令牌必须不同。参见[本地接入指南](docs/local-control.md)。
