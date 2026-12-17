@@ -103,3 +103,34 @@ def test_posix_public_or_traversable_state_root_is_refused_without_rewriting(tmp
     assert list(chosen.iterdir()) == []
     chosen.chmod(0o700)
     assert _data_directory(chosen) == chosen.resolve()
+
+
+@pytest.mark.parametrize(
+    ("command", "flag", "source"),
+    [
+        ("serve-api", "--rules", "execution_mode: live\nenable_message: true\nenable_gift: true\n"),
+        ("ui", "--config", "target:\n  platform: bilibili\n  room_id: '101'\n"),
+    ],
+)
+def test_control_plane_refuses_real_room_or_live_policy_before_bind_or_state(
+    tmp_path, monkeypatch, capsys, command, flag, source
+):
+    uvicorn = pytest.importorskip("uvicorn")
+    from live_ai_viewer.memory.store import MemoryStore
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("a refused configuration started the server or opened a database")
+
+    monkeypatch.setattr(uvicorn.Server, "serve", unexpected)
+    monkeypatch.setattr(MemoryStore, "open", unexpected)
+    owner = "synthetic_owner_token_for_cli_filter_only"
+    monkeypatch.setenv("LIVE_AI_VIEWER_API_TOKEN", owner)
+    monkeypatch.delenv("LIVE_AI_VIEWER_AGENT_TOKEN", raising=False)
+    input_path = tmp_path / "config.yml"
+    data_path = tmp_path / "not-created"
+    input_path.write_text(source, encoding="utf-8")
+    assert main([command, flag, str(input_path), "--data-dir", str(data_path)]) == 2
+    assert not data_path.exists()
+    output = capsys.readouterr()
+    assert not output.out and output.err.startswith("server: could not start")
+    assert owner not in output.err

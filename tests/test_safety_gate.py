@@ -1,13 +1,19 @@
 """Offline safety checks. The toy settlement transport exists only in this test file."""
 
 import asyncio
+import os
+import subprocess
+import sys
+import textwrap
 from collections import Counter
 from datetime import UTC, datetime
 from itertools import count
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+import live_ai_viewer
 from live_ai_viewer.config import RulesConfig
 from live_ai_viewer.core.actions import (
     ActionExecutionRecord,
@@ -397,3 +403,96 @@ async def test_utc_day_floors_fractional_seconds_before_midnight():
     assert utc_day(86_399.99999999) == "1970-01-01"
     assert utc_day(86_400) == "1970-01-02"
     assert utc_day(253_402_300_799) == "9999-12-31"
+
+
+async def test_two_simulated_terminal_settlements_cannot_both_win(tmp_path):
+    ledger = SQLiteLedger(tmp_path / "terminal-race.sqlite3")
+    fake = FakeTransport("FAILED")
+    await _fake_once(ledger, fake, "terminal-race", settle=False)
+
+    results = await asyncio.gather(
+        ledger._settle_outcome(
+            PLATFORM, ROOM, "terminal-race", ExecutionStatus.FAILED, updated_at=6.0
+        ),
+        SQLiteLedger(ledger.path)._settle_outcome(
+            PLATFORM, ROOM, "terminal-race", TimeoutError("simulated"), updated_at=6.0
+        ),
+        return_exceptions=True,
+    )
+    winners = [value for value in results if isinstance(value, ActionExecutionRecord)]
+    losers = [value for value in results if isinstance(value, ValueError)]
+    assert len(winners) == len(losers) == 1
+    assert "already settled" in str(losers[0])
+    (final,) = await SQLiteLedger(ledger.path).list_records()
+    assert final == winners[0]
+    assert final.status in {ExecutionStatus.FAILED, ExecutionStatus.UNKNOWN_TIMEOUT}
+    assert final.reserved_amount_cents == (
+        49 if final.status is ExecutionStatus.UNKNOWN_TIMEOUT else 0
+    )
+    assert fake.send_message_calls == 0 and fake.send_gift_calls == 1
+
+
+async def test_unknown_claim_and_cents_survive_actual_python_restart(tmp_path):
+    ledger = SQLiteLedger(tmp_path / "separate-process.sqlite3")
+    transport = FakeTransport(TimeoutError("simulated"))
+    initial = await _fake_once(ledger, transport, "original")
+    assert initial.status is ExecutionStatus.UNKNOWN_TIMEOUT
+
+    child = textwrap.dedent("""
+        import asyncio
+        import sys
+
+        from live_ai_viewer.core.actions import ExecutionStatus
+        from live_ai_viewer.safety.ledger import SQLiteLedger
+
+        async def verify(path):
+            ledger = SQLiteLedger(path)
+            row, = await ledger.list_records()
+            assert row.execution_id == "original"
+            assert row.status is ExecutionStatus.UNKNOWN_TIMEOUT
+            assert row.reserved_amount_cents == 49
+            attempted = row.model_copy(update={
+                "status": ExecutionStatus.PENDING, "updated_at": row.created_at,
+            })
+            previous, newly_claimed = await ledger._reserve_pending(
+                attempted, daily_gift_cap_cents=49,
+            )
+            # A new process has no in-memory idempotency table or transport.
+            assert not newly_claimed and previous == row
+            # A different ID/room cannot clear this same-day currency reservation.
+            next_order = attempted.model_copy(update={
+                "execution_id": "separate", "room_id": "r2", "reserved_amount_cents": 1,
+            })
+            try:
+                await ledger._reserve_pending(next_order, daily_gift_cap_cents=49)
+            except ValueError as exc:
+                assert "daily gift reservation limit" in str(exc)
+            else:
+                raise AssertionError("unconfirmed cents became available")
+            assert await ledger.list_records() == [row]
+
+        asyncio.run(verify(sys.argv[1]))
+        """)
+    # Start a genuinely separate interpreter with no inherited credentials or transport.
+    env = {
+        name: os.environ[name]
+        for name in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")
+        if name in os.environ
+    }
+    env.update(
+        PYTHONPATH=str(Path(live_ai_viewer.__file__).resolve().parent.parent),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    finished = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", child, str(ledger.path)],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr
+    assert await ledger.list_records() == [initial]
+    assert transport.send_message_calls == 0 and transport.send_gift_calls == 1

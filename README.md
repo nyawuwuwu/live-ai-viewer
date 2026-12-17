@@ -40,6 +40,10 @@ live-ai-viewer replay --events tests/fixtures/sample_events.jsonl --config confi
 
 ## 本地控制与 Agent（无实发）
 
-安装 `.[server]` 后，`serve-api` 提供只供本机操作者使用的管理界面，`serve-mcp` 为 stdio Agent 接入同一进程的数据与租约。两种令牌必须不同。参见[本地接入指南](docs/local-control.md)。
+安装 `.[server]` 后，`serve-api` 提供只供本机操作者使用的管理接口，`serve-mcp` 为 stdio Agent 接入同一进程的数据与租约。两种令牌必须不同。参见[本地接入指南](docs/local-control.md)。
 
 需要五页图形工作台时，使用 `live-ai-viewer ui` 替代 `serve-api`，再打开终端显示的本机地址。[操作说明](docs/operator-ui.md)。
+
+## 开发与验收
+
+[贡献与离线验收](docs/contributing.md)说明支付结果的假传输测试、默认关闭的人工 CI，以及哪些指标仍须真实输入。仓库没有生产发送器、外部命令桥接或实盘灰度；请勿提交账号凭据、私有语料或模型权重。
