@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import random
+import secrets
 import wave
 from contextlib import asynccontextmanager
 
@@ -31,11 +32,11 @@ RPC_AUTH = {"Authorization": f"Bearer {AGENT}"}
 BASE = "http://127.0.0.1:8765"
 
 
-def build(tmp_path, *, clock=None):
+def build(tmp_path, *, clock=None, owner=OP, rules=None):
     return ViewerService(
         room_id="demo_room",
-        owner_token=OP,
-        rules=RulesConfig(),
+        owner_token=owner,
+        rules=RulesConfig() if rules is None else rules,
         ledger=SQLiteLedger(tmp_path / "audit.sqlite"),
         lease_clock=clock,
         lease_ttl_sec=3,
@@ -196,6 +197,8 @@ async def test_local_views_no_cors_no_url_token_and_sse_has_finite_snapshot(tmp_
         )
         payload = json.loads(body.splitlines()[1].removeprefix("data: "))
         assert payload["status"]["safety"]["platform_writes_enabled"] is False
+        assert payload["status"]["agent_rpc_enabled"] is True
+        assert payload["status"]["binding"]["invite_pending"] is False
         assert payload["room"]["room_id"] == "demo_room"
         assert OP not in body and AGENT not in body and "scoped-identifier" not in body
     service.close()
@@ -209,6 +212,8 @@ async def test_local_views_no_cors_no_url_token_and_sse_has_finite_snapshot(tmp_
         b'{"max_daily_messages":2,"max_daily_messages":3}',
         b'{"max_daily_messages":true}',
         b'{"min_message_interval_sec":1e999}',
+        b'{"dedup_window_size":1001}',
+        b'{"blocked_patterns":["sample"]}',
         b"{}",
         b"[]",
         b"{broken",
@@ -255,6 +260,86 @@ async def test_rpc_not_exposed_without_separate_agent_credential(tmp_path):
     async with client(app) as c:
         assert (await rpc(c, "request_pause")).status_code == 404
         assert (await rpc(c, "request_pause", headers=OWNER)).status_code == 404
+        status = (await c.get("/v1/status", headers=OWNER)).json()
+        assert status["agent_rpc_enabled"] is False
+        assert status["binding"]["invite_pending"] is False
+        assert (
+            await c.post("/v1/agent/invite", headers=OWNER, json={"unused": True})
+        ).status_code == 400
+        unavailable = await c.post("/v1/agent/invite", headers=OWNER)
+        assert unavailable.status_code == 409
+        assert unavailable.json() == {"error": "agent_rpc_disabled"}
+        assert not service.human_status(OP)["binding"]["invite_pending"]
+        assert (await c.delete("/v1/agent/binding", headers=OWNER)).json() == {"unbound": False}
+    service.close()
+
+
+async def test_operator_can_discover_and_revoke_pending_invite_after_refresh(tmp_path):
+    service = build(tmp_path, clock=VirtualClock())
+    app = create_http_app(service, operator_token=OP, agent_token=AGENT)
+    async with client(app, headers=OWNER) as first:
+        malformed = await first.post("/v1/agent/invite", json={"unused": True})
+        assert malformed.status_code == 400
+        assert (await first.get("/v1/status")).json()["binding"]["invite_pending"] is False
+        issued = await first.post("/v1/agent/invite")
+        assert issued.status_code == 200
+        invitation = issued.json()["invite_token"]
+    async with client(app, headers=OWNER) as refreshed:
+        state = await refreshed.get("/v1/status")
+        snapshot = state.json()
+        assert snapshot["agent_rpc_enabled"] is True
+        assert snapshot["binding"]["bound"] is False
+        assert snapshot["binding"]["invite_pending"] is True
+        assert invitation not in state.text
+        assert invitation not in (await refreshed.get("/v1/events")).text
+        assert (await refreshed.delete("/v1/agent/binding")).json() == {"unbound": True}
+        assert (await refreshed.get("/v1/status")).json()["binding"]["invite_pending"] is False
+        assert (
+            await rpc(
+                refreshed,
+                "bind_agent_session",
+                {
+                    "invite_token": invitation,
+                    "session_id": "test expired by revocation",
+                },
+            )
+        ).status_code == 403
+    service.close()
+
+
+async def test_director_cannot_pass_configured_credentials_to_bound_agent(tmp_path):
+    operator_token, agent_token = (secrets.token_urlsafe(32) for _ in range(2))
+    service = build(tmp_path, owner=operator_token)
+    app = create_http_app(service, operator_token=operator_token, agent_token=agent_token)
+    async with client(app, headers={"Authorization": f"Bearer {operator_token}"}) as c:
+        invite = (await c.post("/v1/agent/invite")).json()["invite_token"]
+        session = service.bind_agent_session(invite, "synthetic")
+        for credential in (operator_token, agent_token):
+            result = await c.post("/v1/agent/steer", json={"text": f"示例文字 {credential}"})
+            assert result.status_code == 400
+            assert result.json() == {"error": "sensitive_steer_text"}
+            assert credential not in result.text
+        assert await service.wait_for_live_event(session["session_token"], 0) is None
+        assert (await c.post("/v1/agent/steer", json={"text": "只读模拟"})).json() == {
+            "accepted": True
+        }
+        assert (await service.wait_for_live_event(session["session_token"], 0))[
+            "text"
+        ] == "只读模拟"
+    service.close()
+
+
+async def test_local_file_only_patterns_are_visible_but_cannot_be_replaced_at_runtime(tmp_path):
+    rules = RulesConfig(blocked_patterns=["sample"])
+    service = build(tmp_path, rules=rules)
+    app = create_http_app(service, operator_token=OP)
+    async with client(app, headers=OWNER) as c:
+        assert (await c.get("/v1/settings")).json()["blocked_patterns"] == ["sample"]
+        assert (await c.patch("/v1/settings", json={"blocked_patterns": []})).status_code == 400
+        updated = await c.patch("/v1/settings", json={"dedup_window_size": 1000})
+        assert updated.status_code == 200
+        assert updated.json()["blocked_patterns"] == ["sample"]
+        assert updated.json()["dedup_window_size"] == 1000
     service.close()
 
 

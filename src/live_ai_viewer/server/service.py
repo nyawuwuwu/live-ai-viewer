@@ -54,6 +54,7 @@ _NOTICE_KINDS = frozenset(
 )
 _MAX_JPEG = 512 * 1024
 _MAX_AUDIO = 2 * 1024 * 1024
+_MAX_DEDUP_WINDOW = 1_000
 
 # Summaries contain no platform user IDs, nicknames, raw provider payloads, or
 # stream paths. Mask common credential strings before storing any preview/text.
@@ -99,6 +100,8 @@ def _scoped_rules(rules: RulesConfig) -> RulesConfig:
         raise ValueError("invalid operator settings") from None
     if checked.execution_mode == "live":
         raise ValueError("this offline viewer does not allow live execution")
+    if checked.dedup_window_size > _MAX_DEDUP_WINDOW:
+        raise ValueError("the local viewer deduplication window may not exceed 1000 entries")
     if checked.allowed_gift_ids.keys() - {_PLATFORM}:
         raise ValueError("rules must not address another platform")
     return checked
@@ -249,6 +252,11 @@ class ViewerService:
         self._closed = False
         self._agent_db_busy = False
 
+    @property
+    def room_id(self) -> str:
+        """The configured local room; read-only and never chosen by an agent."""
+        return self._room
+
     def _notify(self, kind: str) -> None:
         if self._on_change is not None and kind in _NOTICE_KINDS:
             try:
@@ -283,6 +291,20 @@ class ViewerService:
     def human_settings(self, owner_token: str) -> dict[str, object]:
         self.authorize_human(owner_token)
         return self._rules.model_dump(mode="json")
+
+    def human_gift_catalog(self, owner_token: str) -> list[dict[str, object]]:
+        self.authorize_human(owner_token)
+        allowed = self._rules.allowed_gift_ids.get(_PLATFORM, ())
+        return [
+            {
+                "gift_id": item.gift_id,
+                "gift_name": _sanitize(item.gift_name, max_chars=70),
+                "unit_price_cents": item.unit_price_cents,
+                "currency": item.currency,
+                "allowlisted": item.gift_id in allowed,
+            }
+            for _, item in sorted(self._catalog.items())
+        ]
 
     def force_unbind(self, owner_token: str) -> bool:
         self.authorize_human(owner_token)
@@ -335,6 +357,22 @@ class ViewerService:
             {**_receipt(row), "manual_review_required": True, "retry_allowed": False}
             for row in rows
         ]
+
+    async def human_unknown_execution(
+        self, owner_token: str, execution_id: str
+    ) -> dict[str, object] | None:
+        self.authorize_human(owner_token)
+        if type(execution_id) is not str or not re.fullmatch(
+            r"[A-Za-z0-9_.:-]{1,128}", execution_id
+        ):
+            raise ValueError("invalid audit identifier")
+        row = await self._ledger.get_scoped_record(
+            platform=_PLATFORM, room_id=self._room, execution_id=execution_id
+        )
+        self.authorize_human(owner_token)
+        if row is None or row.status is not ExecutionStatus.UNKNOWN_TIMEOUT:
+            return None
+        return {**_receipt(row), "manual_review_required": True, "retry_allowed": False}
 
     # Agent plane. Bind requires the separate one-time operator-issued invitation.
     def bind_agent_session(self, invite_token: str, session_id: str) -> dict[str, object]:

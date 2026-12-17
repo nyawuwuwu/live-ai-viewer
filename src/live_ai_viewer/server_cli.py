@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -15,18 +16,34 @@ if TYPE_CHECKING:
     from .server.service import ViewerService
 
 
+def _default_data_directory() -> Path:
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA")
+        parent = (
+            Path(local)
+            if local and Path(local).is_absolute()
+            else Path.home() / "AppData" / "Local"
+        )
+        return parent / "live-ai-viewer" / "data"
+    return Path("data")
+
+
 def add_server_parsers(sub: argparse._SubParsersAction) -> None:
-    api = sub.add_parser("serve-api", help="start the local mock control plane (no senders)")
-    api.add_argument("--config", type=Path)
-    api.add_argument(
-        "--events",
-        type=Path,
-        help="preload a trusted local mock JSONL fixture once; never connects to a real room",
-    )
-    api.add_argument("--rules", type=Path)
-    api.add_argument("--host", choices=("127.0.0.1", "::1"))
-    api.add_argument("--port", type=int)
-    api.add_argument("--data-dir", type=Path, default=Path("data"))
+    for command, help_text in (
+        ("serve-api", "start the local mock API without a user interface"),
+        ("ui", "serve the local operator console and the same mock API"),
+    ):
+        api = sub.add_parser(command, help=help_text)
+        api.add_argument("--config", type=Path)
+        api.add_argument(
+            "--events",
+            type=Path,
+            help="preload a trusted local mock JSONL fixture once; never connects to a real room",
+        )
+        api.add_argument("--rules", type=Path)
+        api.add_argument("--host", choices=("127.0.0.1", "::1"))
+        api.add_argument("--port", type=int)
+        api.add_argument("--data-dir", type=Path, default=_default_data_directory())
     mcp = sub.add_parser(
         "serve-mcp", help="launch a stdio agent proxy to the local running control plane"
     )
@@ -51,6 +68,49 @@ async def _prime_mock_fixture(service: ViewerService, path: Path, room: str) -> 
         await adapter.disconnect()
 
 
+def _data_directory(path: Path) -> Path:
+    """Refuse an unsafe existing state location before opening either SQLite file."""
+    from .server.private_state import assert_local_state_location, assert_private_state_path
+
+    assert_local_state_location(path)
+    if path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path):
+        raise ValueError("select a private local data directory")
+    if os.name == "nt":
+        # Check the named object before resolve() could follow a junction, and
+        # check the destination parent before creating a missing directory.
+        if path.exists():
+            assert_private_state_path(path, directory=True)
+        absolute_parent = path.absolute().parent
+        while not absolute_parent.exists() and absolute_parent.parent != absolute_parent:
+            absolute_parent = absolute_parent.parent
+        assert_private_state_path(
+            absolute_parent, directory=True, creates_subdirectories=not path.exists()
+        )
+    path.mkdir(mode=0o700, exist_ok=True, parents=True)
+    root = path.resolve(strict=True)
+    meta = root.stat()
+    if not stat.S_ISDIR(meta.st_mode) or (
+        os.name == "posix" and (meta.st_uid != os.getuid() or meta.st_mode & 0o077)
+    ):
+        raise ValueError("select a private local data directory")
+    assert_private_state_path(root, directory=True)
+    for name in ("memory.sqlite", "audit.sqlite"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            target = root / (name + suffix)
+            try:
+                record = target.lstat()
+            except FileNotFoundError:
+                continue
+            if (
+                not stat.S_ISREG(record.st_mode)
+                or record.st_nlink != 1
+                or (os.name == "posix" and (record.st_uid != os.getuid() or record.st_mode & 0o022))
+            ):
+                raise ValueError("use ordinary private local SQLite database files")
+            assert_private_state_path(target, directory=False)
+    return root
+
+
 async def _serve_api(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -58,7 +118,10 @@ async def _serve_api(args: argparse.Namespace) -> int:
     from .safety.ledger import SQLiteLedger
     from .server.agent_proxy import valid_token
     from .server.http_api import create_http_app
+    from .server.operator_console import MOCK_GIFT_CATALOG, OperatorConsole
+    from .server.operator_routes import install_operator_routes
     from .server.service import ViewerService
+    from .server.web_ui import mount_web_ui, read_default_persona
     from .server.webhook_pusher import WebhookPusher
 
     cfg = load_config(args.config) if args.config else AppConfig()
@@ -76,23 +139,40 @@ async def _serve_api(args: argparse.Namespace) -> int:
     if not valid_token(owner) or agent is not None and (not valid_token(agent) or agent == owner):
         raise ValueError("configure distinct local operator/agent token(s) before serving")
     hook = WebhookPusher(cfg.server.agent_webhook_url)
-    args.data_dir.mkdir(mode=0o700, exist_ok=True, parents=True)
-    db = await MemoryStore.open(args.data_dir / "memory.sqlite")
+    data_dir = _data_directory(args.data_dir)
+    db = await MemoryStore.open(data_dir / "memory.sqlite")
     service = None
     try:
         service = ViewerService(
             room_id=cfg.target.room_id,
             owner_token=owner,
             rules=rules,
-            ledger=SQLiteLedger(args.data_dir / "audit.sqlite"),
+            ledger=SQLiteLedger(data_dir / "audit.sqlite"),
             memory=db,
+            gift_catalog=MOCK_GIFT_CATALOG,
             on_change=hook.offer,
         )
         if args.events is not None:
             await _prime_mock_fixture(service, args.events, cfg.target.room_id)
-        app = create_http_app(
-            service, operator_token=owner, agent_token=agent, host=host, port=port
+        console = OperatorConsole(
+            service,
+            data_dir=data_dir,
+            default_persona_text=read_default_persona(),
+            initial_perception=cfg.perception,
+            sensitive_values=tuple(value for value in (owner, agent) if value),
         )
+        app = create_http_app(
+            service,
+            operator_token=owner,
+            agent_token=agent,
+            host=host,
+            port=port,
+        )
+        install_operator_routes(app, console, operator_token=owner)
+        if args.command == "ui":
+            mount_web_ui(app)
+            literal_host = "[::1]" if host == "::1" else host
+            print(f"Local operator console: http://{literal_host}:{port}/ui/", flush=True)
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -118,7 +198,7 @@ async def _serve_api(args: argparse.Namespace) -> int:
 
 def serve_from_args(args: argparse.Namespace) -> int:
     try:
-        if args.command == "serve-api":
+        if args.command in {"serve-api", "ui"}:
             return asyncio.run(_serve_api(args))
         from .server.agent_proxy import AgentHTTPProxy
         from .server.mcp_server import create_mcp_server

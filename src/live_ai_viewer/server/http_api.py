@@ -30,7 +30,7 @@ _LOG = logging.getLogger(__name__)
 _MAX_INPUT = 8192
 _MAX_AGENT_INPUT = 32_768
 _MAX_OUTPUT = 65_536
-_RULE_FIELDS = frozenset(RulesConfig.model_fields)
+_EDITABLE_RULE_FIELDS = frozenset(RulesConfig.model_fields) - {"blocked_patterns"}
 _PROXY_HEADERS = (
     "forwarded",
     "x-forwarded-for",
@@ -338,9 +338,15 @@ def create_http_app(
     async def invalid(_: Request, __: ValueError) -> JSONResponse:
         return _error(400, "invalid_request")
 
+    def operator_status() -> dict[str, object]:
+        return {
+            **service.human_status(operator_token),
+            "agent_rpc_enabled": agent_token is not None,
+        }
+
     @app.get("/v1/status")
     async def status() -> Response:
-        return _bounded_json(service.human_status(operator_token))
+        return _bounded_json(operator_status())
 
     @app.get("/v1/settings")
     async def settings() -> Response:
@@ -355,7 +361,7 @@ def create_http_app(
         # One bounded, authenticated SSE snapshot and EOF. A local dashboard may
         # use fetch with its Authorization header; EventSource cannot set it.
         event = {
-            "status": service.human_status(operator_token),
+            "status": operator_status(),
             "room": service.human_room(operator_token),
         }
         return Response(
@@ -366,7 +372,11 @@ def create_http_app(
     @app.patch("/v1/settings")
     async def update_settings(request: Request) -> Response:
         patch = await _json_body(request)
-        if not patch or not patch.keys() <= _RULE_FIELDS or patch.get("execution_mode") == "live":
+        if (
+            not patch
+            or not patch.keys() <= _EDITABLE_RULE_FIELDS
+            or patch.get("execution_mode") == "live"
+        ):
             raise _BadRequest
         current = service.human_settings(operator_token)
         rules = RulesConfig.model_validate({**current, **patch})
@@ -377,6 +387,8 @@ def create_http_app(
     @app.post("/v1/agent/invite")
     async def create_invite(request: Request) -> Response:
         await _json_body(request, empty=True)
+        if agent_token is None:
+            return _error(409, "agent_rpc_disabled")
         return _bounded_json(service.create_agent_invite(operator_token))
 
     @app.delete("/v1/agent/binding")
@@ -395,6 +407,9 @@ def create_http_app(
             or len(data) > 512
         ):
             raise _BadRequest
+        # This text goes to an agent, not just the authenticated operator.
+        if operator_token in data or (agent_token is not None and agent_token in data):
+            raise _BadRequest(400, "sensitive_steer_text")
         service.human_steer(operator_token, data)
         return _bounded_json({"accepted": True})
 

@@ -26,11 +26,17 @@ live-ai-viewer = "live_ai_viewer.cli:main"
 bilibili = ["blivedm @ git+https://github.com/xfgryujk/blivedm.git@3bf17fe862b8c2fc6bc04c81c3f0c5db95de93d6"]
 gemini = ["google-genai>=1,<3"]
 media = ["sherpa-onnx>=1.12.39,<2", "onnxruntime>=1.16.1,<2", "numpy>=1.24", "Pillow>=10"]
-server = ["fastapi>=0.115,<1", "uvicorn>=0.32,<1", "mcp>=1.29,<2"]
+server = ["fastapi>=0.115,<1", "uvicorn>=0.32,<1", "mcp>=1.29,<2", "pywin32>=306; sys_platform == 'win32'"]
 dev = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "ruff>=0.8,<1", "mypy>=1.11,<2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+live_ai_viewer = ["web_dist/index.html", "web_dist/assets/*.js", "web_dist/assets/*.css"]
+
+[tool.setuptools.data-files]
+"share/live-ai-viewer" = ["configs/personas/default.example.md", "web/THIRD_PARTY_NOTICES.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

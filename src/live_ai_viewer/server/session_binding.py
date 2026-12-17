@@ -137,12 +137,8 @@ class SessionBinding:
             raise ValueError("session_id must be a nonempty label of at most 128 characters")
         self._ensure_open()
         self._current()
-        invite = self._invite
-        if (
-            invite is None
-            or self._clock.now() >= invite.expires
-            or not same_token(invite_token, invite.digest)
-        ):
+        invite = self._current_invite()
+        if invite is None or not same_token(invite_token, invite.digest):
             raise AuthorityError("invalid or expired agent invitation")
         if self._lease is not None:
             raise BindingConflictError("an agent is already bound")
@@ -184,7 +180,7 @@ class SessionBinding:
 
     def force_unbind(self) -> bool:
         state = self._current()
-        had_invite = self._invite is not None
+        had_invite = self._current_invite() is not None
         self._invite = None
         if state is None:
             return had_invite
@@ -200,6 +196,7 @@ class SessionBinding:
         return {
             "bound": state is not None,
             "joined": bool(state and state.joined),
+            "invite_pending": self._current_invite() is not None,
             "lease_remaining_sec": (
                 round(max(0.0, state.expires - self._clock.now()), 3) if state else 0.0
             ),
@@ -296,6 +293,11 @@ class SessionBinding:
         if self._lease is not None and self._clock.now() >= self._lease.expires:
             self._revoke(self._lease)
         return self._lease
+
+    def _current_invite(self) -> _Invite | None:
+        if self._invite is not None and self._clock.now() >= self._invite.expires:
+            self._invite = None
+        return self._invite
 
     def _ensure_open(self) -> None:
         if self._closed:

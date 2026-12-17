@@ -66,3 +66,40 @@ async def test_preload_scopes_validated_local_fixture_and_rejects_incomplete_fil
     with pytest.raises(ValueError):
         await _prime_mock_fixture(c, fixture, "demo_room")
     assert len(c.events) == 1
+
+
+def test_check_data_directory_before_any_sqlite_open(tmp_path):
+    from live_ai_viewer.server_cli import _data_directory
+
+    private = tmp_path / "private"
+    assert _data_directory(private) == private.resolve()
+    other = tmp_path / "other"
+    other.mkdir()
+    link = tmp_path / "alias"
+    try:
+        link.symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip("local symlinks unavailable")
+    with pytest.raises(ValueError):
+        _data_directory(link)
+    (private / "memory.sqlite").symlink_to(other / "not-a-state-db")
+    with pytest.raises(ValueError):
+        _data_directory(private)
+    assert not (private / "audit.sqlite").exists() and list(other.iterdir()) == []
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX directory modes only")
+def test_posix_public_or_traversable_state_root_is_refused_without_rewriting(tmp_path):
+    import stat
+
+    from live_ai_viewer.server_cli import _data_directory
+
+    chosen = tmp_path / "existing"
+    chosen.mkdir(mode=0o700)
+    chosen.chmod(0o755)
+    with pytest.raises(ValueError):
+        _data_directory(chosen)
+    assert stat.S_IMODE(chosen.stat().st_mode) == 0o755
+    assert list(chosen.iterdir()) == []
+    chosen.chmod(0o700)
+    assert _data_directory(chosen) == chosen.resolve()

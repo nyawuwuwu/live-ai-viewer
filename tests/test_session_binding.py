@@ -47,13 +47,17 @@ async def test_invite_expires_and_new_issue_revokes_previous_unclaimed_token():
     clock = VirtualClock()
     binding = SessionBinding(clock=clock, invite_ttl_sec=3)
     first, second = binding.issue_invite(), binding.issue_invite()
+    assert binding.status()["invite_pending"] is True
     with pytest.raises(AuthorityError):
         binding.bind(first.token, "agent")
     clock.advance_to(3)
+    assert binding.status()["invite_pending"] is False
+    assert not binding.force_unbind()
     with pytest.raises(AuthorityError):
         binding.bind(second.token, "agent")
     current = binding.issue_invite()
     assert binding.force_unbind()
+    assert binding.status()["invite_pending"] is False
     with pytest.raises(AuthorityError):
         binding.bind(current.token, "agent")
 

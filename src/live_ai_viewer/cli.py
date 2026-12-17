@@ -161,7 +161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     add_server_parsers(sub)
     args = parser.parse_args(argv)
-    if args.command in {"serve-api", "serve-mcp"}:
+    if args.command in {"serve-api", "serve-mcp", "ui"}:
         return serve_from_args(args)
     if args.command == "run":
         return run_from_args(args)

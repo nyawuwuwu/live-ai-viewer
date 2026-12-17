@@ -1,0 +1,2 @@
+# Preserve exact UTF-8/LF bytes of the shared author-approved persona on Windows too.
+configs/personas/default.example.md text eol=lf

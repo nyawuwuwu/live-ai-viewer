@@ -153,6 +153,15 @@ class SQLiteLedger:
             )
         return [_record(row) for row in rows]
 
+    async def get_scoped_record(
+        self, *, platform: str, room_id: str, execution_id: str
+    ) -> ActionExecutionRecord | None:
+        """One exact, read-only lookup; no cross-room discovery or state mutation."""
+        async with self._connect() as db:
+            return await self._find(
+                db, _ID.validate_python(platform), _ID.validate_python(room_id), execution_id
+            )
+
     async def _find(
         self, db: aiosqlite.Connection, platform: str, room_id: str, execution_id: str
     ) -> ActionExecutionRecord | None:
