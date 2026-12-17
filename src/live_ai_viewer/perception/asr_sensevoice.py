@@ -29,6 +29,7 @@ _MAX_WAV_BYTES = _MAX_FRAMES * PCM_WIDTH + 65_536
 _MAX_TRANSCRIPT_CHARS = 16_384
 # k2-fsa conversion, csukuangfj HF revision 2365baeacb507f821a0c8120fcee3d484dba7a07.
 _SENSEVOICE_SHA256 = "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+_SENSEVOICE_TOKENS_SHA256 = "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
 _TAGS = re.compile(
     r"^\s*(?:<\|(?:zh|en|ja|ko|yue|nospeech|HAPPY|SAD|ANGRY|NEUTRAL|FEARFUL|DISGUSTED|"
     r"SURPRISED|Speech|BGM|Laughter|Applause|Cry|Sneeze|Breath|Cough|Event_UNK|woitn|withitn)\|>\s*)+"
@@ -86,12 +87,16 @@ class SenseVoiceASR:
         token_file = local_asset_path(tokens, max_bytes=16 * 1024 * 1024)
         if not model_file.name.endswith(".int8.onnx") or token_file.suffix != ".txt":
             raise ValueError("expected trusted SenseVoice model.int8.onnx and matching tokens.txt")
-        with model_file.open("rb") as source:
-            checksum = hashlib.file_digest(source, "sha256").hexdigest()
-        if not hmac.compare_digest(checksum, _SENSEVOICE_SHA256):
-            raise ValueError(
-                "SenseVoice model checksum does not match the supported int8 conversion"
-            )
+        for asset, label, expected in (
+            (model_file, "model", _SENSEVOICE_SHA256),
+            (token_file, "tokens", _SENSEVOICE_TOKENS_SHA256),
+        ):
+            with asset.open("rb") as source:
+                checksum = hashlib.file_digest(source, "sha256").hexdigest()
+            if not hmac.compare_digest(checksum, expected):
+                raise ValueError(
+                    f"SenseVoice {label} checksum does not match the supported int8 conversion"
+                )
         return cls(_SherpaSenseVoice(model_file, token_file, language=language, threads=threads))
 
     def transcribe(self, clip: AudioClipEvent) -> AsrTranscriptEvent | None:

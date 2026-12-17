@@ -15,3 +15,18 @@ live-ai-viewer perceive --input sample.mkv --silero-model /local/models/silero_v
 ```
 
 The two commands print counts, not transcripts or image/audio bytes. Omni here counts selected payloads, **not** remote model calls. The example paths are placeholders for operator-controlled assets; the CLI will not download or silently replace them.
+
+
+## Verify the SenseVoice model and vocabulary together
+
+The supported CPU int8 conversion is the [2024-07-17 k2-fsa build](https://k2-fsa.github.io/sherpa/onnx/sense-voice/pretrained.html).
+Use **both unmodified files** from [the maintainer’s pinned revision `2365baeacb507f821a0c8120fcee3d484dba7a07`](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07).
+The model SHA-256 is published in the upstream weight pointer; the token SHA-256 is computed over the raw file at that same revision.
+
+| File | SHA-256 |
+| --- | --- |
+| `model.int8.onnx` | `c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51` |
+| `tokens.txt` (315,894 bytes) | `f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc` |
+
+Download the vocabulary as bytes, not a copy of its web preview. Text editors can change its line endings.
+The application checks both files before loading the native recognizer. Matching hashes identify the supported assets; they are not evidence of a successful speech test.

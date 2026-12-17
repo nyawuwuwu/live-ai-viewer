@@ -83,6 +83,26 @@ def test_truncated_malformed_or_inconsistent_wav_never_reaches_backend():
     assert fake.calls == []
 
 
+def test_matching_model_with_wrong_vocabulary_never_starts_native_backend(monkeypatch, tmp_path):
+    model = tmp_path / "model.int8.onnx"
+    model.write_bytes(b"synthetic model")
+    tokens = tmp_path / "tokens.txt"
+    tokens.write_bytes(b"x 1\ny 0\n")
+    monkeypatch.setattr(
+        implementation, "_SENSEVOICE_SHA256", hashlib.sha256(model.read_bytes()).hexdigest()
+    )
+    monkeypatch.setattr(
+        implementation, "_SENSEVOICE_TOKENS_SHA256", hashlib.sha256(b"x 0\ny 1\n").hexdigest()
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("mismatched token IDs must be rejected before native initialization")
+
+    monkeypatch.setattr(implementation, "_SherpaSenseVoice", forbidden)
+    with pytest.raises(ValueError, match="tokens checksum"):
+        SenseVoiceASR.from_local_model(model, tokens)
+
+
 def test_pinned_api_surface_uses_cpu_fresh_stream_and_expected_sample_conversion(
     monkeypatch, tmp_path
 ):
@@ -95,6 +115,9 @@ def test_pinned_api_surface_uses_cpu_fresh_stream_and_expected_sample_conversion
         SenseVoiceASR.from_local_model(model, tokens)
     monkeypatch.setattr(
         implementation, "_SENSEVOICE_SHA256", hashlib.sha256(model.read_bytes()).hexdigest()
+    )
+    monkeypatch.setattr(
+        implementation, "_SENSEVOICE_TOKENS_SHA256", hashlib.sha256(tokens.read_bytes()).hexdigest()
     )
     created = []
     calls = []
