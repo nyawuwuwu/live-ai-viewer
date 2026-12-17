@@ -63,7 +63,7 @@ async def test_sample_room_replay_is_deterministic_and_no_writes():
     chat = [event for event in first if isinstance(event, ChatMessageEvent)]
     assert len([event for event in chat if 1 <= event.ts < 4]) == 12
     assert any(event.user_id == adapter.self_user_id and event.is_self for event in chat)
-    assert any(event.user_id != adapter.self_user_id and "小龙娘" in event.text for event in chat)
+    assert any(event.user_id != adapter.self_user_id and "小橘" in event.text for event in chat)
     assert next(event.ts for event in first if event.ts > 7) == 27
     assert [event async for event in adapter.events()] == []
     await adapter.disconnect()
