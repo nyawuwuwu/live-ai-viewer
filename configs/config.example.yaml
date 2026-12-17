@@ -5,7 +5,7 @@ target:
   room_id: demo_room
   persona: default
 trigger:
-  mention_keywords: []
+  mention_keywords: ["小龙娘", "助手"]
   debounce_sec: 2.5
   decision_cooldown_sec: 15
   priority_ttl_sec: 30

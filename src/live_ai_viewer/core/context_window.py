@@ -149,6 +149,13 @@ class ContextWindow:
         self._pending.clear()
         return result
 
+    def reset(self) -> None:
+        """Discard a finished session's active context, including pending deltas."""
+        self._recent.clear()
+        self._pending.clear()
+        self._watermark = 0.0
+        self._sequence = 0
+
     def _prune(self) -> None:
         cutoff = self._watermark - self._window_sec
         while self._recent and (

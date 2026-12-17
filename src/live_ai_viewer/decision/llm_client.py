@@ -1,0 +1,137 @@
+"""Local deterministic model seam and a strict parser for proposal-only output."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Protocol
+
+from ..core.actions import PROPOSAL_ADAPTER, ActionProposal, MessageProposal, SilenceProposal
+from ..core.context_window import ContextItem
+from ..core.events import ChatMessageEvent, LiveEvent, SuperChatEvent
+from .capabilities import ModelCapabilities
+from .persona import Persona, build_prompt
+
+_MAX_RESPONSE_CHARS = 8192
+_ALLOWED_OUTPUTS = {"send_message", "silence"}
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionInput:
+    """Trusted trigger classification and the bounded cohort of untrusted observations."""
+
+    trigger_reason: str
+    trigger_event: LiveEvent | None = None
+    recent: tuple[ContextItem, ...] = ()
+    delta: tuple[ContextItem, ...] = ()
+    human_instruction: str | None = None
+    memory: tuple[str, ...] = ()
+
+
+class LLMClient(Protocol):
+    async def propose(self, request: DecisionInput) -> ActionProposal: ...
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON keys")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_: str) -> None:
+    raise ValueError("non-finite JSON number")
+
+
+def parse_proposal(response: str) -> MessageProposal | SilenceProposal:
+    """Accept exactly one typed Phase 1 proposal, or fail silently.
+
+    No repairs or second attempts: fenced/prose responses, unknown fields,
+    duplicate keys, gifts, and fullwidth pseudo-JSON are not accepted.
+    """
+    try:
+        if not isinstance(response, str) or len(response) > _MAX_RESPONSE_CHARS:
+            raise ValueError("not a bounded text response")
+        data = json.loads(
+            response, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+        )
+        if not isinstance(data, dict) or data.get("proposal_type") not in _ALLOWED_OUTPUTS:
+            raise ValueError("not a supported text proposal")
+        proposal = PROPOSAL_ADAPTER.validate_python(data, strict=True)
+        if isinstance(proposal, (MessageProposal, SilenceProposal)):
+            return proposal
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return SilenceProposal(reason="invalid_model_output")
+
+
+def _chinese_or_unspecified(text: str) -> bool:
+    if any("\u3400" <= char <= "\u9fff" for char in text):
+        return True
+    return not any(char.isascii() and char.isalpha() for char in text)
+
+
+class FakeLLMClient:
+    """Repeatable trigger fixture, not a judgment or quality benchmark.
+
+    With an operator persona, run bounded prompt construction for coverage.
+    The prompt is neither stored nor sent and cannot influence canned replies.
+    """
+
+    capabilities = ModelCapabilities()
+
+    def __init__(
+        self,
+        mention_keywords: tuple[str, ...] = ("小龙娘", "助手"),
+        *,
+        persona: Persona | None = None,
+    ) -> None:
+        self._mention_keywords = tuple(
+            word.strip().casefold() for word in mention_keywords if word.strip()
+        )
+        self._call_count = 0
+        self._persona = persona
+        self._projection_count = 0
+
+    @property
+    def call_count(self) -> int:
+        return self._call_count
+
+    @property
+    def projection_count(self) -> int:
+        return self._projection_count
+
+    async def propose(self, request: DecisionInput) -> ActionProposal:
+        self._call_count += 1
+        if self._persona is not None:
+            build_prompt(
+                self._persona,
+                recent=request.recent,
+                delta=request.delta,
+                trigger_event=request.trigger_event,
+                memory=request.memory,
+                human_instruction=request.human_instruction,
+            )
+            self._projection_count += 1
+        reason = request.trigger_reason
+        event = request.trigger_event
+        if isinstance(event, ChatMessageEvent) and event.is_self:
+            return SilenceProposal(reason="fake_self_echo")
+        if isinstance(event, SuperChatEvent) or reason == "super_chat":
+            text = event.message if isinstance(event, SuperChatEvent) else ""
+            reply = (
+                "谢谢你的醒目留言！"
+                if _chinese_or_unspecified(text)
+                else "Thanks for the super chat!"
+            )
+            return MessageProposal(text=reply, reason="fake_super_chat")
+        message = event.text if isinstance(event, ChatMessageEvent) else ""
+        lowered = message.casefold()
+        if reason == "mention" or any(word in lowered for word in self._mention_keywords):
+            reply = (
+                "我在，听到你叫我啦。" if _chinese_or_unspecified(message) else "Hi, I heard you!"
+            )
+            return MessageProposal(text=reply, reason="fake_mention")
+        return SilenceProposal(reason="fake_no_direct_trigger")

@@ -1,0 +1,27 @@
+{"kind":"room_status","platform":"mock","room_id":"demo_room","ts":0,"title":"离线演示直播间","host_name":"演示主播","is_live":true,"viewer_count":3}
+{"kind":"room_status","platform":"mock","room_id":"other_room","ts":0.25,"title":"离线演示直播间","host_name":"演示主播","is_live":true,"viewer_count":3}
+{"kind":"chat_message","platform":"mock","room_id":"other_room","ts":0.5,"user_id":"other-viewer","username":"other-viewer","text":"小龙娘，这条另一房间的弹幕不可见。","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":1.0,"user_id":"viewer-0","username":"viewer-0","text":"路过看看 #1","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":1.25,"user_id":"viewer-1","username":"viewer-1","text":"路过看看 #2","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":1.5,"user_id":"viewer-2","username":"viewer-2","text":"路过看看 #3","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":1.75,"user_id":"viewer-0","username":"viewer-0","text":"路过看看 #4","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":2.0,"user_id":"viewer-1","username":"viewer-1","text":"路过看看 #5","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":2.25,"user_id":"viewer-2","username":"viewer-2","text":"路过看看 #6","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":2.5,"user_id":"viewer-0","username":"viewer-0","text":"路过看看 #7","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":2.75,"user_id":"viewer-1","username":"viewer-1","text":"路过看看 #8","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":3.0,"user_id":"viewer-2","username":"viewer-2","text":"路过看看 #9","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":3.25,"user_id":"viewer-0","username":"viewer-0","text":"路过看看 #10","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":3.5,"user_id":"viewer-1","username":"viewer-1","text":"路过看看 #11","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":3.75,"user_id":"viewer-2","username":"viewer-2","text":"路过看看 #12","is_self":false}
+{"kind":"gift","platform":"mock","room_id":"demo_room","ts":4.0,"user_id":"viewer-1","username":"viewer-1","gift_id":"mock-free-rose","gift_name":"免费小花","count":1,"total_amount_cents":0,"currency":"CNY","is_free":true}
+{"kind":"gift","platform":"mock","room_id":"demo_room","ts":4.0,"user_id":"viewer-1","username":"viewer-1","gift_id":"mock-free-rose","gift_name":"免费小花","count":2,"total_amount_cents":0,"currency":"CNY","is_free":true}
+{"kind":"gift","platform":"mock","room_id":"demo_room","ts":4.5,"user_id":"viewer-1","username":"viewer-1","gift_id":"mock-free-rose","gift_name":"免费小花","count":1,"total_amount_cents":0,"currency":"CNY","is_free":true}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":5.0,"user_id":"ai-self","username":"ai-self","text":"这是任何正常回复都不应接话的自回声。","is_self":true}
+{"kind":"super_chat","platform":"mock","room_id":"demo_room","ts":5.5,"user_id":"ai-self","username":"ai-self","message":"小龙娘，不要回复这条自己的醒目留言。","amount_cents":300,"currency":"CNY"}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":7.0,"user_id":"viewer-2","username":"viewer-2","text":"小龙娘，能讲讲这场直播吗？","is_self":false}
+{"kind":"super_chat","platform":"mock","room_id":"demo_room","ts":27.0,"user_id":"viewer-3","username":"viewer-3","message":"主播讲的是什么主题？","amount_cents":300,"currency":"CNY"}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":27.5,"user_id":"viewer-4","username":"viewer-4","text":"刚来，大家好。","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":29.0,"user_id":"ai-self","username":"ai-self","text":"AI 小龙娘，不能接自己的话。","is_self":false}
+{"kind":"chat_message","platform":"mock","room_id":"demo_room","ts":48.0,"user_id":"viewer-5","username":"viewer-5","text":"这次交流挺清楚，谢谢。","is_self":false}
+{"kind":"room_status","platform":"mock","room_id":"demo_room","ts":55,"title":"离线演示直播间","host_name":"演示主播","is_live":false,"viewer_count":0}
+{"kind":"room_status","platform":"mock","room_id":"other_room","ts":55.25,"title":"离线演示直播间","host_name":"演示主播","is_live":false,"viewer_count":0}

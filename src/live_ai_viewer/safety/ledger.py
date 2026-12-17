@@ -3,7 +3,7 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import date, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -16,7 +16,8 @@ from live_ai_viewer.core.actions import (
     GiftProposal,
     SilenceProposal,
 )
-from live_ai_viewer.core.events import Identifier, MinorUnits, Timestamp
+from live_ai_viewer.core.events import Identifier, MinorUnits
+from live_ai_viewer.core.time_bounds import UTC_TIMESTAMP_ERROR, checked_utc_timestamp
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS proposals (
@@ -67,12 +68,17 @@ _GIFT_USAGE_STATUSES = ("DRY_RUN", "PENDING", "CONFIRMED", "UNKNOWN_TIMEOUT")
 _TERMINAL = {ExecutionStatus.CONFIRMED, ExecutionStatus.FAILED, ExecutionStatus.UNKNOWN_TIMEOUT}
 _ID = TypeAdapter(Identifier)
 _MINOR_UNITS = TypeAdapter(MinorUnits)
-_TIME = TypeAdapter(Timestamp)
 _LOG = logging.getLogger(__name__)
 
 
 def utc_day(timestamp: float) -> str:
-    return datetime.fromtimestamp(_TIME.validate_python(timestamp), tz=UTC).date().isoformat()
+    """Convert seconds to a calendar date using UTC with no platform C clock limits."""
+    try:
+        seconds = checked_utc_timestamp(timestamp)
+        # Floor the day rather than rounding a fractional second across midnight.
+        return (date(1970, 1, 1) + timedelta(days=int(seconds // 86_400))).isoformat()
+    except (OverflowError, OSError, ValueError):
+        raise ValueError(UTC_TIMESTAMP_ERROR) from None
 
 
 def _record(row: aiosqlite.Row) -> ActionExecutionRecord:
@@ -175,7 +181,7 @@ class SQLiteLedger:
                 record.reserved_amount_cents,
                 _MINOR_UNITS.validate_python(simulated_amount_cents),
                 record.currency,
-                record.updated_at,
+                checked_utc_timestamp(record.updated_at),
             ),
         )
 
@@ -297,7 +303,7 @@ class SQLiteLedger:
         """Settle an existing PENDING row exactly once; never invokes or retries I/O."""
         if not isinstance(outcome, ExecutionStatus) or outcome not in _TERMINAL:
             raise ValueError("invalid terminal outcome")
-        updated_at = _TIME.validate_python(updated_at)
+        updated_at = checked_utc_timestamp(updated_at)
         record = await self._find(db, platform, room_id, execution_id)
         if record is None:
             raise KeyError(execution_id)

@@ -19,6 +19,9 @@ dependencies = [
     "openai>=1.40,<3",
 ]
 
+[project.scripts]
+live-ai-viewer = "live_ai_viewer.cli:main"
+
 [project.optional-dependencies]
 bilibili = ["blivedm @ git+https://github.com/xfgryujk/blivedm.git@3bf17fe862b8c2fc6bc04c81c3f0c5db95de93d6"]
 gemini = ["google-genai>=1,<3"]

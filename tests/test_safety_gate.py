@@ -18,6 +18,7 @@ from live_ai_viewer.core.actions import (
 )
 from live_ai_viewer.platforms.base import GiftSpec, PlatformCapabilities, SendResult
 from live_ai_viewer.safety import SafetyGate, SQLiteLedger
+from live_ai_viewer.safety.ledger import utc_day
 
 pytestmark = pytest.mark.asyncio
 
@@ -383,3 +384,16 @@ async def test_pending_storage_reserves_across_scopes_and_clocks_before_claiming
     assert await ledger._reserve_pending(next_day, daily_gift_cap_cents=50) == (next_day, True)
     assert await ledger.list_records(platform=PLATFORM, room_id=ROOM) == [unknown]
     assert await ledger.list_records(platform=PLATFORM, room_id="r2") == [next_day]
+
+
+@pytest.mark.parametrize("bad", [-1, 1e308, 253_402_300_800, float("nan"), True, "0"])
+async def test_utc_day_rejects_unrepresentable_or_nonseconds_timestamp(bad):
+    with pytest.raises(ValueError, match="UNIX seconds"):
+        utc_day(bad)
+
+
+async def test_utc_day_floors_fractional_seconds_before_midnight():
+    assert utc_day(0) == "1970-01-01"
+    assert utc_day(86_399.99999999) == "1970-01-01"
+    assert utc_day(86_400) == "1970-01-02"
+    assert utc_day(253_402_300_799) == "9999-12-31"
