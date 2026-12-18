@@ -47,6 +47,11 @@ def add_server_parsers(sub: argparse._SubParsersAction) -> None:
             help="run one trusted local synthetic JSONL observation (fake, proposal-only)",
         )
         api.add_argument("--rules", type=Path)
+        api.add_argument(
+            "--reload-config",
+            action="store_true",
+            help="permit owner-only safety-rule tightening from private POSIX --config/--rules",
+        )
         api.add_argument("--host", choices=("127.0.0.1", "::1"))
         api.add_argument("--port", type=int)
         api.add_argument("--data-dir", type=Path, default=_default_data_directory())
@@ -131,8 +136,19 @@ async def _serve_api(args: argparse.Namespace) -> int:
     from .server.web_ui import mount_web_ui, read_default_persona
     from .server.webhook_pusher import WebhookPusher
 
-    cfg = load_config(args.config) if args.config else AppConfig()
-    rules = load_rules(args.rules) if args.rules else RulesConfig()
+    reader = None
+    if args.reload_config:
+        from .config_reload import ConfigReloader
+
+        if args.config is None or args.rules is None or args.observe_fixture is not None:
+            raise ValueError("rule reload requires --config and --rules without --observe-fixture")
+        reader = ConfigReloader(args.config, args.rules)
+        cfg, rules = reader.snapshot.app, reader.snapshot.rules
+        if cfg.server.agent_webhook_url is not None:
+            raise ValueError("rule reload does not allow webhook notifications")
+    else:
+        cfg = load_config(args.config) if args.config else AppConfig()
+        rules = load_rules(args.rules) if args.rules else RulesConfig()
     if cfg.target.platform != "mock" or rules.execution_mode == "live":
         raise ValueError("the local control plane permits mock proposal/dry run only")
     host = args.host or cfg.server.host
@@ -145,6 +161,13 @@ async def _serve_api(args: argparse.Namespace) -> int:
     agent = os.environ.get("LIVE_AI_VIEWER_AGENT_TOKEN")
     if not valid_token(owner) or agent is not None and (not valid_token(agent) or agent == owner):
         raise ValueError("configure distinct local operator/agent token(s) before serving")
+    if reader is not None and any(
+        secret in model.model_dump_json()
+        for secret in (owner, agent)
+        if secret
+        for model in (cfg, rules)
+    ):
+        raise ValueError("rule reload files must not contain role token values")
     fixture = args.observe_fixture
     if fixture is not None:
         if (
@@ -191,7 +214,14 @@ async def _serve_api(args: argparse.Namespace) -> int:
             host=host,
             port=port,
         )
-        install_operator_routes(app, console, operator_token=owner)
+        if reader is not None:
+            from .server.rule_reload import OwnerRuleReload
+
+            install_operator_routes(
+                app, console, operator_token=owner, rule_reload=OwnerRuleReload(reader, service)
+            )
+        else:
+            install_operator_routes(app, console, operator_token=owner)
         if args.command == "ui":
             mount_web_ui(app)
         server = uvicorn.Server(

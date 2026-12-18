@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from hmac import compare_digest
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
@@ -11,7 +11,14 @@ from pydantic import Field
 
 from live_ai_viewer.config import ConfigModel, PerceptionConfig
 
-from .http_api import _bounded_json, _error, _json_body, _LoopbackBoundary
+from .http_api import (
+    _BadRequest,
+    _bounded_json,
+    _error,
+    _json_body,
+    _LoopbackBoundary,
+    _while_connected,
+)
 from .operator_console import (
     OperatorConsole,
     OperatorStorageError,
@@ -19,6 +26,9 @@ from .operator_console import (
     Provider,
     Revision,
 )
+
+if TYPE_CHECKING:
+    from .rule_reload import OwnerRuleReload
 
 
 class _PersonaUpdate(PersonaDraft):
@@ -39,7 +49,13 @@ class _Ack(ConfigModel):
     execution_id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")]
 
 
-def install_operator_routes(app: FastAPI, console: OperatorConsole, *, operator_token: str) -> None:
+def install_operator_routes(
+    app: FastAPI,
+    console: OperatorConsole,
+    *,
+    operator_token: str,
+    rule_reload: OwnerRuleReload | None = None,
+) -> None:
     """Attach only to the authenticated mock app, never to the agent RPC route."""
     console.protect_owner_token(operator_token)
     if not any(
@@ -54,6 +70,19 @@ def install_operator_routes(app: FastAPI, console: OperatorConsole, *, operator_
     @app.exception_handler(OperatorStorageError)
     async def draft_unavailable(_: Request, __: OperatorStorageError) -> Response:
         return _error(503, "operator_draft_storage_unavailable")
+
+    if rule_reload is not None:
+        @app.post("/v1/operator/reload-config")
+        async def reload_config(request: Request) -> Response:
+            if request.scope["query_string"]:
+                raise _BadRequest
+            await _json_body(request, empty=True)
+            result = await _while_connected(
+                request, rule_reload.read(operator_token=operator_token), disconnect_first=True
+            )
+            # Only a surviving, locally authenticated request may change runtime state.
+            status, response = rule_reload.apply(result, operator_token=operator_token)
+            return _bounded_json(response, status_code=status)
 
     @app.get("/v1/persona")
     async def persona() -> Response:

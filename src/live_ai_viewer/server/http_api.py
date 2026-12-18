@@ -10,7 +10,7 @@ import re
 import secrets
 from collections.abc import Coroutine
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 _TOKEN = re.compile(r"[A-Za-z0-9._~-]{32,256}", re.ASCII)
 _LOG = logging.getLogger(__name__)
 _MAX_INPUT = 8192
+_T = TypeVar("_T")
 _MAX_AGENT_INPUT = 32_768
 _MAX_OUTPUT = 65_536
 _SSE_ENABLE_HEADER = "x-live-ai-viewer-stream"
@@ -263,8 +264,12 @@ def _body_bytes(value: object, *, maximum: int = _MAX_OUTPUT) -> bytes:
     return data
 
 
-def _bounded_json(value: object, *, maximum: int = _MAX_OUTPUT) -> Response:
-    return Response(_body_bytes(value, maximum=maximum), media_type="application/json")
+def _bounded_json(
+    value: object, *, maximum: int = _MAX_OUTPUT, status_code: int = 200
+) -> Response:
+    return Response(
+        _body_bytes(value, maximum=maximum), media_type="application/json", status_code=status_code
+    )
 
 
 class _OperatorEventStream(Response):
@@ -359,8 +364,8 @@ class _OperatorEventStream(Response):
 
 
 async def _while_connected(
-    request: Request, dispatch: Coroutine[Any, Any, dict[str, object]]
-) -> dict[str, object]:
+    request: Request, dispatch: Coroutine[Any, Any, _T], *, disconnect_first: bool = False
+) -> _T:
     """Cancel an abandoned waiter so a live lease can immediately wait again."""
 
     async def until_disconnected() -> None:
@@ -371,14 +376,19 @@ async def _while_connected(
     watcher = asyncio.create_task(until_disconnected())
     try:
         done, _ = await asyncio.wait((operation, watcher), return_when=asyncio.FIRST_COMPLETED)
-        if operation in done:
-            return operation.result()
-        raise _BadRequest(499, "client_disconnected")
+        if operation not in done or (disconnect_first and watcher in done):
+            raise _BadRequest(499, "client_disconnected")
+        result = operation.result()
     finally:
         for task in (operation, watcher):
             if not task.done():
                 task.cancel()
         await asyncio.gather(operation, watcher, return_exceptions=True)
+    if disconnect_first and not watcher.cancelled():
+        # ASGI may deliver a disconnect while cancellation of receive() is
+        # being settled. An applying caller must not ignore that late result.
+        raise _BadRequest(499, "client_disconnected")
+    return result
 
 
 def create_http_app(

@@ -304,6 +304,20 @@ def _check_reload(snapshot: ConfigSnapshot, app: AppConfig, rules: RulesConfig) 
     return app != old_app or rules != old_rules
 
 
+def tighten_runtime_rules(current: RulesConfig, candidate: RulesConfig) -> RulesConfig:
+    """Keep current authority and intersect only the hot-reloadable safety limits."""
+    values = current.model_dump()
+    for field_name in _RULE_MAXIMUMS:
+        values[field_name] = min(getattr(current, field_name), getattr(candidate, field_name))
+    for field_name in _RULE_MINIMUMS:
+        values[field_name] = max(getattr(current, field_name), getattr(candidate, field_name))
+    for field_name in _RULE_FLAGS:
+        values[field_name] = getattr(current, field_name) and getattr(candidate, field_name)
+    if candidate.execution_mode == "proposal_only":
+        values["execution_mode"] = "proposal_only"
+    return RulesConfig.model_validate(values)
+
+
 def _make_snapshot(generation: int, app: AppConfig, rules: RulesConfig) -> ConfigSnapshot:
     return ConfigSnapshot(generation, app.model_dump_json(), rules.model_dump_json())
 

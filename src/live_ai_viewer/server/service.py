@@ -454,6 +454,19 @@ class ViewerService:
         self._notify("safety_changed")
         return self._rules.model_dump(mode="json")
 
+    def tighten_rules_from_snapshot(self, owner_token: str, candidate: RulesConfig) -> bool:
+        """Use current service rules, without disturbing a paused or bound agent."""
+        from live_ai_viewer.config_reload import tighten_runtime_rules
+
+        self.authorize_human(owner_token)
+        if self._observer_state is not None or self._agent_db_busy:
+            raise BindingConflictError("the local safety gate is not idle")
+        merged = tighten_runtime_rules(self._rules, _scoped_rules(candidate))
+        if merged == self._rules:
+            return False
+        self.update_rules(owner_token, merged)
+        return True
+
     async def list_unknown_executions(
         self, owner_token: str, *, limit: int = 20
     ) -> list[dict[str, object]]:
