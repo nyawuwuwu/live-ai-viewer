@@ -160,6 +160,8 @@ class ObserverSession:
     Host code fixes the source, scope, clock and model before reading input.
     An optional trusted in-process hook can offer media on that same clock;
     it does not create a model, read a device, or schedule another proposal.
+    With an archive bound, the host may only offer detached, already validated
+    small mock fixtures; the hook must not acquire or hold its own resources.
     The observer can neither select a provider from an event nor mount a sender
     or an agent endpoint. Only mock is eligible in this release. A future real
     source needs a separately verified authorization and deployment path.
@@ -214,8 +216,8 @@ class ObserverSession:
             raise ValueError("private media requires both an ASR configuration and a trusted hook")
         if perception is not None:
             checked = PerceptionConfig.model_validate(perception.model_dump())
-            if checked.mode != "asr_plus_vision" or archive is not None:
-                raise ValueError("private media only augments a non-archiving, local ASR observer")
+            if checked.mode != "asr_plus_vision":
+                raise ValueError("private media only augments a local ASR observer")
             caps = getattr(llm, "capabilities", ModelCapabilities())
             if type(caps) is not ModelCapabilities:
                 raise TypeError("media model must declare valid capabilities")
