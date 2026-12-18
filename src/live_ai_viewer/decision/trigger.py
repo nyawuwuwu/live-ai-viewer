@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from live_ai_viewer.config import TriggerConfig
 from live_ai_viewer.core.clock import CancelHandle, Clock
@@ -17,6 +18,9 @@ from live_ai_viewer.core.events import (
     LiveEvent,
     SuperChatEvent,
 )
+
+if TYPE_CHECKING:
+    from live_ai_viewer.perception.decision_media import SessionMedia
 
 
 class TriggerKind(StrEnum):
@@ -42,6 +46,8 @@ class Trigger:
     created_at: float
     event: LiveEvent | None = None
     instruction: str | None = None
+    host_media: SessionMedia | None = field(default=None, repr=False)
+    host_until: float | None = None
 
 
 def _normalize(text: str) -> str:
@@ -147,11 +153,30 @@ class TriggerScheduler:
             if self._ordinary_at is None:
                 self._ordinary_at = _deadline(now, self._debounce)
         else:
-            self._expire_priority(now)
-            pending = self._priority
-            if pending is not None and _PRIORITY[pending.kind] > _PRIORITY[kind]:
-                return False
-            self._priority = trigger
+            return self._offer_priority(trigger, now)
+        self._reconcile()
+        return True
+
+    def offer_host_question(
+        self, event: AsrTranscriptEvent, media: SessionMedia, *, capture_deadline: float
+    ) -> bool:
+        """Offer only the engine's approved, already pinned mock host question."""
+        if not self.live or self._finished:
+            return False
+        now = self._clock.now()
+        until = min(capture_deadline, event.ts_end + self._ttl)
+        if not math.isfinite(until) or not event.ts_end <= now < until:
+            return False
+        return self._offer_priority(
+            Trigger(TriggerKind.ASR_QUESTION, now, event, host_media=media, host_until=until), now
+        )
+
+    def _offer_priority(self, trigger: Trigger, now: float) -> bool:
+        self._expire_priority(now)
+        pending = self._priority
+        if pending is not None and _PRIORITY[pending.kind] > _PRIORITY[trigger.kind]:
+            return False
+        self._priority = trigger
         self._reconcile()
         return True
 
@@ -182,8 +207,13 @@ class TriggerScheduler:
             return _check_deadline(math.nextafter(cooldown_at, math.inf))
         return expires_at
 
+    def _expires_at(self, trigger: Trigger) -> float:
+        if trigger.host_until is not None:
+            return trigger.host_until
+        return self._priority_deadline(trigger.created_at)
+
     def _expire_priority(self, now: float) -> None:
-        if self._priority is not None and now >= self._priority_deadline(self._priority.created_at):
+        if self._priority is not None and now >= self._expires_at(self._priority):
             self._priority = None
 
     def _reconcile(self) -> None:
@@ -192,11 +222,7 @@ class TriggerScheduler:
             return
         now = self._clock.now()
         self._expire_priority(now)
-        pending_expiry = (
-            self._priority_deadline(self._priority.created_at)
-            if self._priority is not None
-            else None
-        )
+        pending_expiry = self._expires_at(self._priority) if self._priority is not None else None
         deadlines = [pending_expiry] if pending_expiry is not None else []
         if not self._busy:
             if not self.cooling_down:

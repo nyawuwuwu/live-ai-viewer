@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 
 from ..core.events import AsrTranscriptEvent, AudioClipEvent, VisionFrameEvent
 from ..decision.capabilities import MediaRoute
@@ -11,7 +12,7 @@ from ..decision.llm_client import DecisionInput
 from .audio_slicer import MAX_CLIP_SEC
 from .base import MAX_JPEG_BYTES, MAX_JPEG_SIDE, PCM_SAMPLE_RATE, PerceptionPayload
 
-_MAX_AGE = 30.0
+MAX_MEDIA_AGE_SEC = 30.0
 _MAX_WAV = MAX_CLIP_SEC * PCM_SAMPLE_RATE * 2 + 4096
 _MAX_TRANSCRIPT = 1024
 
@@ -40,6 +41,12 @@ class MediaEpoch:
             raise ValueError("invalid media epoch")
 
 
+class MockSpeechLabel(Enum):
+    """Explicit detached mock-source annotation, not a classifier or event field."""
+
+    HOST_AUDIENCE_QUESTION = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class CapturedPerception:
     """Stamp the epoch and clip-end time at capture, not when delayed ASR returns."""
@@ -48,6 +55,7 @@ class CapturedPerception:
     captured_at: float
     sequence: int
     payload: PerceptionPayload = field(repr=False)
+    mock_label: MockSpeechLabel | None = None
 
 
 def _align(
@@ -161,7 +169,7 @@ class SessionMedia:
             or (self._checked_at is not None and now < self._checked_at)
         ):
             return replace(self, _pending=None), False
-        if self._last_capture is not None and now - self._last_capture > _MAX_AGE:
+        if self._last_capture is not None and now - self._last_capture > MAX_MEDIA_AGE_SEC:
             return replace(self, _checked_at=now, _pending=None), True
         return replace(self, _checked_at=now), True
 
@@ -177,11 +185,15 @@ class SessionMedia:
             not clock_ok
             or type(captured) is not CapturedPerception
             or captured.epoch is not self.epoch
+            or (
+                captured.mock_label is not None
+                and captured.mock_label is not MockSpeechLabel.HOST_AUDIENCE_QUESTION
+            )
             or type(captured.sequence) is not int
             or not self._last_seq < captured.sequence <= (1 << 63) - 1
             or not _seconds(captured.captured_at)
             or not self.epoch.started_at <= captured.captured_at <= now
-            or now - captured.captured_at > _MAX_AGE
+            or now - captured.captured_at > MAX_MEDIA_AGE_SEC
             or (self._last_capture is not None and captured.captured_at <= self._last_capture)
         ):
             return current, None

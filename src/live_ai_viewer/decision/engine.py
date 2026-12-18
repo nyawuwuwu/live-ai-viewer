@@ -26,7 +26,13 @@ from live_ai_viewer.core.events import (
 from live_ai_viewer.decision.capabilities import MediaRoute
 from live_ai_viewer.decision.llm_client import DecisionInput, LLMClient
 from live_ai_viewer.decision.trigger import Trigger, TriggerKind, TriggerScheduler
-from live_ai_viewer.perception.decision_media import CapturedPerception, MediaEpoch, SessionMedia
+from live_ai_viewer.perception.decision_media import (
+    MAX_MEDIA_AGE_SEC,
+    CapturedPerception,
+    MediaEpoch,
+    MockSpeechLabel,
+    SessionMedia,
+)
 from live_ai_viewer.platforms.base import PlatformCapabilities
 from live_ai_viewer.safety.gate import ProposalScopeEnded, SafetyGate
 
@@ -144,8 +150,21 @@ class DecisionEngine:
             slot = engine._media
             if slot is None or slot.epoch is not epoch:
                 return False
-            engine._media, selected = slot.offer(captured, now=engine._clock.now())
-            return selected is not None
+            now = engine._clock.now()
+            engine._media, selected = slot.offer(captured, now=now)
+            if selected is None:
+                return False
+            if captured.mock_label is MockSpeechLabel.HOST_AUDIENCE_QUESTION:
+                # Mock ASR only: pin this exact validated capture in the existing
+                # priority slot. It cannot fall back to an unrelated live sample.
+                engine._media, pinned = engine._media.claim(now=now)
+                if selected.transcript is not None:
+                    engine._scheduler.offer_host_question(
+                        selected.transcript,
+                        pinned,
+                        capture_deadline=captured.captured_at + MAX_MEDIA_AGE_SEC,
+                    )
+            return True
 
         try:
             self._on_media_epoch(epoch, offer)
@@ -204,6 +223,17 @@ class DecisionEngine:
 
     def _start_decision(self, trigger: Trigger) -> None:
         now = self._clock.now()
+        frozen_media = None
+        if trigger.host_media is not None:
+            if (
+                self._media is None
+                or trigger.host_media.epoch is not self._media.epoch
+                or trigger.host_until is None
+                or not now < trigger.host_until
+            ):
+                self._scheduler.complete()
+                return
+            _, frozen_media = trigger.host_media.claim(now=now)
         request = DecisionInput(
             trigger_reason=trigger.kind.value,
             trigger_event=trigger.event,
@@ -212,15 +242,18 @@ class DecisionEngine:
             human_instruction=trigger.instruction,
             room_scope=self._media.epoch.scope if self._media is not None else None,
         )
-        frozen_media = None
-        if self._media is not None:
+        if self._media is not None and trigger.host_media is None:
             self._media, frozen_media = self._media.claim(now=now)
         self._task = asyncio.create_task(
-            self._run_decision(request, self._session_generation, frozen_media)
+            self._run_decision(request, self._session_generation, frozen_media, trigger.host_until)
         )
 
     async def _run_decision(
-        self, request: DecisionInput, generation: int, frozen_media: SessionMedia | None
+        self,
+        request: DecisionInput,
+        generation: int,
+        frozen_media: SessionMedia | None,
+        host_until: float | None,
     ) -> None:
         def require_current() -> None:
             if generation != self._session_generation:
@@ -232,8 +265,11 @@ class DecisionEngine:
             if frozen_media is not None:
                 # Use only the pending unit claimed at scheduling. A later
                 # capture cannot replace it, and deferred tasks recheck its age.
+                now = self._clock.now()
+                if host_until is not None and not now < host_until:
+                    return
                 _, selected = frozen_media.take_for(
-                    request, request_epoch=frozen_media.epoch, now=self._clock.now()
+                    request, request_epoch=frozen_media.epoch, now=now
                 )
                 if selected is None:
                     return

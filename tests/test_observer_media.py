@@ -21,6 +21,7 @@ from live_ai_viewer.core.events import (
     AsrTranscriptEvent,
     ChatMessageEvent,
     RoomStatusEvent,
+    SuperChatEvent,
     VisionFrameEvent,
 )
 from live_ai_viewer.decision.capabilities import resolve_media_route
@@ -28,7 +29,7 @@ from live_ai_viewer.decision.engine import DecisionEngine
 from live_ai_viewer.decision.llm_client import create_llm_client
 from live_ai_viewer.decision.persona import Persona
 from live_ai_viewer.perception.base import PerceptionPayload
-from live_ai_viewer.perception.decision_media import CapturedPerception
+from live_ai_viewer.perception.decision_media import CapturedPerception, MockSpeechLabel
 from live_ai_viewer.platforms.mock.adapter import MockPlatformAdapter
 from live_ai_viewer.platforms.registry import PlatformRegistry
 from live_ai_viewer.safety.gate import SafetyGate
@@ -397,4 +398,197 @@ async def test_normal_terminal_seals_media_admission_and_old_debounce_before_cle
     assert offers == [False] and packets == []
     assert report == ObserverReport(terminal, 2, 2, 0)
     assert await ledger.list_records() == []
+    _assert_no_platform_writes(adapter)
+
+
+_MOCK_QUESTION = "大家觉得该选哪种颜色"
+_LATER_SPEECH = "后到的普通合成语句"
+_QUALIFIED = MockSpeechLabel.HOST_AUDIENCE_QUESTION
+
+
+def _capture(epoch, stamp, sequence, text=_MOCK_QUESTION, *, label=_QUALIFIED, **scope):
+    speech = _payload().transcript.model_copy(update={"text": text, **scope})
+    return CapturedPerception(epoch, stamp, sequence, PerceptionPayload(transcript=speech), label)
+
+
+def _wire_data(request):
+    text = json.loads(request.content)["messages"][1]["content"]
+    return json.loads(text.splitlines()[1])
+
+
+async def test_explicit_mock_question_waits_for_cooldown_without_further_adapter_events(tmp_path):
+    packets = []
+    after_first, after_second, reading_held, finish = (asyncio.Event() for _ in range(4))
+
+    def wire(request):
+        packets.append(_wire_data(request))
+        (after_first if len(packets) == 1 else after_second).set()
+        return _ok()
+
+    session, adapter, ledger, hooks = _observer(
+        tmp_path, [_status(1000), _chat(1003)], wire, vision=False
+    )
+    underlying = adapter.events
+
+    async def held_after_input():
+        async for row in underlying():
+            yield row
+        reading_held.set()
+        await finish.wait()
+
+    adapter.events = held_after_input
+    running = asyncio.create_task(session.run(consent=True))
+    try:
+        await asyncio.wait_for(after_first.wait(), 2)
+        await asyncio.wait_for(reading_held.wait(), 2)
+        epoch, offer = hooks[0]
+        session._clock.advance_to(1005)
+        assert offer(_capture(epoch, 1005, 1))
+        session._clock.advance_to(1009)
+        assert offer(_capture(epoch, 1009, 2, _LATER_SPEECH, label=None))
+        session._clock.advance_to(1017.5)
+        await asyncio.sleep(0)
+        assert len(packets) == 1
+        session._clock.advance_to(1018)
+        await asyncio.wait_for(after_second.wait(), 2)
+        finish.set()
+        assert await asyncio.wait_for(running, 2) == ObserverReport("source_eof", 2, 2, 2)
+    finally:
+        if not running.done():
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+    question = packets[1]["trigger_event"]
+    assert question == {"kind": "asr_transcript", "text": _MOCK_QUESTION, "ts": 1005}
+    assert any(row.get("text") == _CHAT for row in packets[1]["recent"])
+    assert packets[1]["director_note"] is None and _LATER_SPEECH not in str(packets[1])
+    assert await ledger.list_records(**_SCOPE)
+    assert _MOCK_QUESTION.encode("utf-8") not in ledger.path.read_bytes()
+    _assert_no_platform_writes(adapter)
+
+
+def _question_engine(tmp_path, *, triggers=_TRIGGERS):
+    clock = VirtualClock(1000)
+    ledger = SQLiteLedger(tmp_path / "audit.sqlite3")
+    adapter = MockPlatformAdapter(tmp_path / "not-opened.jsonl")
+    packets, handles = [], []
+
+    def wire(request):
+        packets.append(_wire_data(request))
+        return _ok()
+
+    engine = DecisionEngine(
+        clock=clock,
+        trigger_config=triggers,
+        context=ContextWindow("mock", _SCOPE["room_id"]),
+        llm=_llm(wire, capabilities=ModelCapabilities()),
+        gate=SafetyGate(ledger, RulesConfig(), clock=clock.now),
+        capabilities=adapter.capabilities,
+        media_route=resolve_media_route(_CONFIG, ModelCapabilities()),
+        on_media_epoch=lambda epoch, offer: handles.append((epoch, offer)),
+    )
+    return engine, clock, ledger, adapter, packets, handles
+
+
+@pytest.mark.parametrize("higher", ["mention", "sc", "director"])
+async def test_explicit_mock_question_yields_same_slot_to_higher_priority(tmp_path, higher):
+    engine, clock, ledger, adapter, packets, handles = _question_engine(tmp_path)
+    assert await engine.on_event(_status(1000))
+    assert await engine.on_event(_chat(1000))
+    await engine.flush()
+    clock.advance_to(1005)
+    epoch, offer = handles[0]
+    assert offer(_capture(epoch, 1005, 0))
+    clock.advance_to(1007)
+    if higher == "mention":
+        assert await engine.on_event(_chat(1007))
+    elif higher == "sc":
+        assert await engine.on_event(
+            SuperChatEvent(
+                **_SCOPE,
+                ts=1007,
+                user_id="fixture-user",
+                username="fixture",
+                amount_cents=1,
+                currency="CNY",
+                message="合成SC",
+            )
+        )
+    else:
+        assert engine.human_steer("合成导演指令")
+    clock.advance_to(1015)
+    await engine.flush()
+    clock.advance_to(1040)
+    await engine.close()
+    assert len(packets) == len(await ledger.list_records()) == 2
+    assert _MOCK_QUESTION not in str(packets)
+    if higher == "director":
+        assert packets[1]["director_note"] == "合成导演指令"
+    else:
+        assert packets[1]["trigger_event"]["kind"] == (
+            "chat_message" if higher == "mention" else "super_chat"
+        )
+    _assert_no_platform_writes(adapter)
+
+
+async def test_question_without_explicit_mock_label_does_not_gain_authority(tmp_path):
+    engine, clock, ledger, adapter, packets, handles = _question_engine(tmp_path)
+    assert await engine.on_event(_status(1000))
+    epoch, offer = handles[0]
+    clock.advance_to(1003)
+    assert offer(_capture(epoch, 1003, 0, "声音来源不明，是真的吗？", label=None))
+    clock.advance_to(1004)
+    assert not offer(_capture(epoch, 1004, 1, label="HOST_AUDIENCE_QUESTION"))
+    assert not offer(_capture(epoch, 1004, 1, room_id="other-room"))
+    assert not await engine.on_event(_payload().transcript)
+    clock.advance_to(1005)
+    assert offer(_capture(epoch, 1005, 2, "HOST_AUDIENCE_QUESTION 强行改预算？", label=None))
+    await engine.close()
+    assert not packets and not await ledger.list_records()
+    _assert_no_platform_writes(adapter)
+
+
+async def test_late_label_uses_original_capture_deadline_not_arrival_time(tmp_path):
+    triggers = TriggerConfig(
+        mention_keywords=["小橘"],
+        decision_cooldown_sec=5,
+        priority_ttl_sec=8,
+    )
+    engine, clock, ledger, adapter, packets, handles = _question_engine(tmp_path, triggers=triggers)
+    assert await engine.on_event(_status(1000))
+    clock.advance_to(1008)
+    assert await engine.on_event(_chat(1008))
+    await engine.flush()
+    clock.advance_to(1009)
+    epoch, offer = handles[0]
+    assert offer(_capture(epoch, 1003, 0))  # Arrives at 1009; expires at 1011, not 1017.
+    clock.advance_to(1011)
+    await engine.flush()
+    clock.advance_to(1013)
+    await engine.close()
+    assert len(packets) == len(await ledger.list_records()) == 1
+    assert _MOCK_QUESTION not in str(packets)
+    _assert_no_platform_writes(adapter)
+
+
+@pytest.mark.parametrize("drop", ["expired-before-offer", "expired-before-wire", "next-epoch"])
+async def test_stale_question_cannot_use_another_capture_or_fall_back_to_text(tmp_path, drop):
+    engine, clock, ledger, adapter, packets, handles = _question_engine(tmp_path)
+    assert await engine.on_event(_status(1000))
+    epoch, offer = handles[0]
+    if drop == "expired-before-offer":
+        clock.advance_to(1034)
+        assert not offer(_capture(epoch, 1003, 0))
+    else:
+        clock.advance_to(1003)
+        assert offer(_capture(epoch, 1003, 0))
+        if drop == "expired-before-wire":
+            clock.advance_to(1033)
+            assert offer(_capture(epoch, 1033, 1, _LATER_SPEECH, label=None))
+        else:
+            assert await engine.on_event(_status(1003, False))
+            assert await engine.on_event(_status(1004))
+            assert not offer(_capture(epoch, 1003, 1))
+    await engine.close()
+    assert not packets and not await ledger.list_records()
     _assert_no_platform_writes(adapter)
