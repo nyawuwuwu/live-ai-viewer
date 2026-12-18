@@ -7,6 +7,7 @@ import asyncio
 import json
 import sys
 import tempfile
+from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -14,6 +15,7 @@ from typing import Sequence
 from .bilibili_smoke import add_run_arguments, run_from_args
 from .config import AppConfig, RulesConfig, load_config, load_rules
 from .core.actions import ActionExecutionRecord
+from .core.bus import relay_events
 from .core.clock import SequentialIds, VirtualClock
 from .core.context_window import ContextWindow
 from .decision.engine import DecisionEngine
@@ -21,6 +23,7 @@ from .decision.llm_client import FakeLLMClient
 from .decision.persona import Persona, load_persona
 from .perception_cli import add_perceive_arguments, perceive_from_args
 from .platforms.mock.adapter import MockPlatformAdapter
+from .platforms.registry import PlatformRegistry
 from .safety import SafetyGate, SQLiteLedger
 
 
@@ -75,7 +78,9 @@ async def run_replay(
         else Persona(name=config.target.persona, instructions="依据上下文提供建议；不确定时沉默。")
     )
     room = config.target.room_id
-    adapter = MockPlatformAdapter(event_file)
+    registry = PlatformRegistry()
+    registry.register("mock", MockPlatformAdapter)
+    adapter = registry.create("mock", fixture_path=event_file)
     await adapter.connect(room)
     engine: DecisionEngine | None = None
     try:
@@ -111,13 +116,16 @@ async def run_replay(
                 await engine.flush()
 
         events_read = 0
-        async for event in adapter.events():
-            # Define ties: timers already scheduled at this instant run before the next wire event.
-            await timers(event.ts)
-            clock.advance_to(event.ts)
-            await engine.on_event(event)
-            await engine.flush()
-            events_read += 1
+        async with aclosing(
+            relay_events(adapter.events(), platform="mock", room_id=room)
+        ) as observations:
+            async for event in observations:
+                # Define ties: timers already scheduled at this instant run before the next wire event.
+                await timers(event.ts)
+                clock.advance_to(event.ts)
+                await engine.on_event(event)
+                await engine.flush()
+                events_read += 1
         engine.finish_input()
         await timers(None)
         await engine.flush()

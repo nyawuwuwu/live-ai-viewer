@@ -8,10 +8,13 @@ import math
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 
+from pydantic import ValidationError
+
 from live_ai_viewer.core.events import RoomStatusEvent
 from live_ai_viewer.platforms.base import LivePlatformAdapter
 
 _LOG = logging.getLogger(__name__)
+RoomStatusObserver = Callable[[str], Awaitable[RoomStatusEvent | None]]
 
 
 class WatchdogState(StrEnum):
@@ -24,6 +27,12 @@ class RoomWatchdog:
 
     Cancel and await run() to stop polling; it disconnects without inventing an
     offline status. close() also supports callers managing their own polling.
+
+    status_observer, when supplied, is a trusted observation source that does
+    not depend on the adapter being connected. It must give fresh observations
+    strictly increasing timestamps from a consistent time domain, and return
+    None when the source cannot determine a status. Nothing is polled outside
+    the selected source, and an unknown observation does not mean offline.
     """
 
     def __init__(
@@ -32,6 +41,7 @@ class RoomWatchdog:
         room_id: str,
         *,
         poll_interval_sec: float = 15.0,
+        status_observer: RoomStatusObserver | None = None,
         on_archive: Callable[[RoomStatusEvent], Awaitable[None]] | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -47,6 +57,8 @@ class RoomWatchdog:
         self._platform = adapter.capabilities.platform
         self._room_id = room_id
         self._poll_interval_sec = poll_interval_sec
+        self._status_observer = status_observer
+        self._last_observed_ts: float | None = None
         self._on_archive = on_archive
         self._sleep = sleep
         self._lock = asyncio.Lock()
@@ -59,12 +71,18 @@ class RoomWatchdog:
     def state(self) -> WatchdogState:
         return WatchdogState.LIVE if self._connected else WatchdogState.STANDBY
 
-    async def poll_once(self) -> RoomStatusEvent:
-        """Poll the target and apply at most one transition for normal status changes."""
+    async def poll_once(self) -> RoomStatusEvent | None:
+        """Apply a scoped status update; return None if the observer had no fresh result."""
         async with self._lock:
-            status = await self._adapter.get_room_status(self._room_id)
-            if status.platform != self._platform or status.room_id != self._room_id:
-                raise ValueError("room status does not match watchdog scope")
+            status = await self._observe_status()
+            if status is None:
+                # Unknown status does not authorize new transitions. Finish only
+                # cleanup already justified by a prior observation or failed connect.
+                if self._archive_pending is not None or (
+                    self._needs_disconnect and not self._connected
+                ):
+                    await self._finish_disconnect()
+                return None
 
             if not status.is_live and self._connected and self._archive_pending is None:
                 self._archive_pending = status
@@ -111,6 +129,37 @@ class RoomWatchdog:
                 _LOG.warning("Watchdog shutdown failed (%s)", type(error).__name__)
             finally:
                 self._running = False
+
+    def _matches_scope(self, status: RoomStatusEvent) -> bool:
+        return status.platform == self._platform and status.room_id == self._room_id
+
+    async def _observe_status(self) -> RoomStatusEvent | None:
+        if self._status_observer is None:
+            status = await self._adapter.get_room_status(self._room_id)
+            if not self._matches_scope(status):
+                raise ValueError("room status does not match watchdog scope")
+            return status
+
+        try:
+            sample = await self._status_observer(self._room_id)
+        except OSError as error:
+            _LOG.warning("Watchdog status observation failed (%s)", type(error).__name__)
+            return None
+        if not isinstance(sample, RoomStatusEvent):
+            return None
+        try:
+            # Validate fields even if the caller constructed or copied an unchecked model.
+            status = RoomStatusEvent.model_validate(dict(sample))
+        except ValidationError:
+            return None
+        if not self._matches_scope(status):
+            return None
+        if self._last_observed_ts is not None and status.ts <= self._last_observed_ts:
+            return None
+        # Advance before side effects so older data cannot reverse an accepted
+        # observation even if connecting, disconnecting or archiving fails.
+        self._last_observed_ts = status.ts
+        return status
 
     async def _finish_disconnect(self) -> None:
         if self._needs_disconnect:

@@ -17,6 +17,7 @@ from typing import Any, Literal, TypeVar
 
 from .core.clock import Clock, SystemClock
 from .platforms.base import LivePlatformAdapter
+from .platforms.registry import PlatformRegistry
 
 _REQUIRED_ENV = (
     "BILIBILI_ACCESS_KEY_ID",
@@ -371,10 +372,12 @@ def _make_authorized_adapter(room_id: str) -> LivePlatformAdapter:
     from .platforms.bilibili.adapter import BilibiliPlatformAdapter
     from .platforms.bilibili.open_live import OpenLiveEventSource
 
+    registry = PlatformRegistry()
+    registry.register("bilibili", BilibiliPlatformAdapter)
     source = OpenLiveEventSource.from_environment(
         authorized_room_id=room_id, confirm_room_authorization=True
     )
-    return BilibiliPlatformAdapter(source)
+    return registry.create("bilibili", source=source)
 
 
 def run_from_args(args: argparse.Namespace) -> int:
