@@ -35,10 +35,16 @@ def add_server_parsers(sub: argparse._SubParsersAction) -> None:
     ):
         api = sub.add_parser(command, help=help_text)
         api.add_argument("--config", type=Path)
-        api.add_argument(
+        source = api.add_mutually_exclusive_group()
+        source.add_argument(
             "--events",
             type=Path,
             help="preload a trusted local mock JSONL fixture once; never connects to a real room",
+        )
+        source.add_argument(
+            "--observe-fixture",
+            type=Path,
+            help="run one trusted local synthetic JSONL observation (fake, proposal-only)",
         )
         api.add_argument("--rules", type=Path)
         api.add_argument("--host", choices=("127.0.0.1", "::1"))
@@ -120,6 +126,7 @@ async def _serve_api(args: argparse.Namespace) -> int:
     from .server.http_api import create_http_app
     from .server.operator_console import MOCK_GIFT_CATALOG, OperatorConsole
     from .server.operator_routes import install_operator_routes
+    from .server.private_state import assert_local_state_location
     from .server.service import ViewerService
     from .server.web_ui import mount_web_ui, read_default_persona
     from .server.webhook_pusher import WebhookPusher
@@ -138,19 +145,35 @@ async def _serve_api(args: argparse.Namespace) -> int:
     agent = os.environ.get("LIVE_AI_VIEWER_AGENT_TOKEN")
     if not valid_token(owner) or agent is not None and (not valid_token(agent) or agent == owner):
         raise ValueError("configure distinct local operator/agent token(s) before serving")
+    fixture = args.observe_fixture
+    if fixture is not None:
+        if (
+            cfg.runtime.mode != "standalone"
+            or cfg.llm.provider != "fake"
+            or cfg.llm.base_url is not None
+            or cfg.perception.mode != "text_only"
+            or cfg.perception.vision_enabled
+            or rules.execution_mode != "proposal_only"
+            or agent is not None
+            or cfg.server.agent_webhook_url is not None
+        ):
+            raise ValueError("mock observation requires the standalone local fake preset")
+        assert_local_state_location(fixture)
     hook = WebhookPusher(cfg.server.agent_webhook_url)
     data_dir = _data_directory(args.data_dir)
     db = await MemoryStore.open(data_dir / "memory.sqlite")
     service = None
     try:
+        ledger = SQLiteLedger(data_dir / "audit.sqlite")
         service = ViewerService(
             room_id=cfg.target.room_id,
             owner_token=owner,
             rules=rules,
-            ledger=SQLiteLedger(data_dir / "audit.sqlite"),
+            ledger=ledger,
             memory=db,
             gift_catalog=MOCK_GIFT_CATALOG,
             on_change=hook.offer,
+            _standalone_observer=fixture is not None,
         )
         if args.events is not None:
             await _prime_mock_fixture(service, args.events, cfg.target.room_id)
@@ -171,8 +194,6 @@ async def _serve_api(args: argparse.Namespace) -> int:
         install_operator_routes(app, console, operator_token=owner)
         if args.command == "ui":
             mount_web_ui(app)
-            literal_host = "[::1]" if host == "::1" else host
-            print(f"Local operator console: http://{literal_host}:{port}/ui/", flush=True)
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -185,7 +206,20 @@ async def _serve_api(args: argparse.Namespace) -> int:
                 log_level="warning",
             )
         )
-        await server.serve()
+        def show_console() -> None:
+            if args.command == "ui":
+                literal_host = "[::1]" if host == "::1" else host
+                print(f"Local operator console: http://{literal_host}:{port}/ui/", flush=True)
+
+        if fixture is None:
+            show_console()
+            await server.serve()
+        else:
+            from .server.fixture_host import serve_with_fixture
+
+            await serve_with_fixture(
+                server, service, ledger, fixture, cfg, owner_token=owner, on_ready=show_console
+            )
         return 0
     finally:
         try:

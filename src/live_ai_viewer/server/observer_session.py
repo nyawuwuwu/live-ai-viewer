@@ -233,9 +233,23 @@ class ObserverSession:
         self._llm = _BoundedModel(llm)
         self._gate = SafetyGate(ledger, _AUDIT_RULES, clock=self._clock.now, id_factory=id_factory)
         self._used = False
+        self._revoke_active: Callable[[], None] | None = None
+
+    def _revoke_host_input(self) -> None:
+        """Synchronous, same-loop cutoff before a host cancels its background run."""
+        if self._revoke_active is not None:
+            self._revoke_active()
 
     async def run(
-        self, *, consent: bool, duration_sec: float = 60.0, max_events: int = 10_000
+        self,
+        *,
+        consent: bool,
+        duration_sec: float = 60.0,
+        max_events: int = 10_000,
+        _on_ready: Callable[[], None] | None = None,
+        _on_failure: Callable[[], None] | None = None,
+        _on_accepted_event: Callable[[LiveEvent], None] | None = None,
+        _on_record: Callable[[], None] | None = None,
     ) -> ObserverReport:
         """Connect/consume/close exactly once. Never advance time to drain EOF timers."""
         if consent is not True:
@@ -272,6 +286,8 @@ class ObserverSession:
         def record(_: ActionExecutionRecord) -> None:
             nonlocal audit_records
             audit_records += 1
+            if _on_record is not None:
+                _on_record()
 
         engine = DecisionEngine(
             clock=self._clock,
@@ -287,6 +303,7 @@ class ObserverSession:
             on_media_epoch=self._on_media_epoch,
             guard_proposal_scope=True,
         )
+        self._revoke_active = engine.revoke_proposal_scope
         source: AsyncIterator[LiveEvent] | None = None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + duration_sec
@@ -298,6 +315,8 @@ class ObserverSession:
                 async with observation:
                     await adapter.connect(room_id)
                     if loop.time() < deadline:
+                        if _on_ready is not None:
+                            _on_ready()
                         source = aiter(adapter.events())
                         while loop.time() < deadline:
                             try:
@@ -333,6 +352,11 @@ class ObserverSession:
                             elif await engine.on_event(event):
                                 # A rejected self-echo, offline chat or ordinary
                                 # cooldown input cannot advance the watermark.
+                                if _on_accepted_event is not None:
+                                    # No intervening await after admission. A failed
+                                    # projection revokes this generation before any
+                                    # newly scheduled model coroutine can start.
+                                    _on_accepted_event(event)
                                 events_used += 1
                                 if event.ts != latest_ts:
                                     latest_ts = event.ts
@@ -362,6 +386,10 @@ class ObserverSession:
                 if not observation.expired():
                     raise
             failed = False
+        except Exception:
+            if _on_failure is not None:
+                _on_failure()
+            raise
         finally:
             if failed or stop == "time_limit":
                 # Revoke on the owner loop before scheduling any cleanup task.
@@ -369,7 +397,10 @@ class ObserverSession:
             else:
                 # A normal end seals admission, but already scheduled work can finish.
                 engine.seal_input()
-            await self._finish(engine, adapter, source)
+            try:
+                await self._finish(engine, adapter, source)
+            finally:
+                self._revoke_active = None
         if archive is not None and confirmed_offline is not None:
             if getattr(adapter, "cleanup_not_verified", False) is not False:
                 raise ObserverCleanupError("observer disconnect was not verified")

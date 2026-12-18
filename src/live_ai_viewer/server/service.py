@@ -11,6 +11,7 @@ import wave
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from typing import Literal
 from uuid import uuid4
 
 from live_ai_viewer.config import RulesConfig
@@ -57,6 +58,7 @@ _MAX_JPEG = 512 * 1024
 _MAX_AUDIO = 2 * 1024 * 1024
 _MAX_DEDUP_WINDOW = 1_000
 _MAX_OPERATOR_SUBSCRIPTIONS = 4
+MockObserverState = Literal["starting", "observing", "finished", "paused", "unavailable"]
 
 # Summaries contain no platform user IDs, nicknames, raw provider payloads, or
 # stream paths. Mask common credential strings before storing any preview/text.
@@ -234,6 +236,7 @@ class ViewerService:
         gift_catalog: Mapping[str, GiftSpec] | None = None,
         on_change: Callable[[str], None] | None = None,
         wall_clock: Callable[[], float] = time.time,
+        _standalone_observer: bool = False,
     ) -> None:
         self._room = _room_id(room_id)
         try:
@@ -241,6 +244,12 @@ class ViewerService:
         except AuthorityError:
             raise ValueError("owner capability must be 32–512 printable ASCII characters") from None
         self._rules = _scoped_rules(rules)
+        self._observer_state: MockObserverState | None = (
+            "starting" if _standalone_observer else None
+        )
+        self._stop_observer: Callable[[], None] | None = None
+        if self._observer_state is not None and self._rules.execution_mode != "proposal_only":
+            raise ValueError("the standalone mock observer requires proposal_only")
         self._ledger = ledger
         self._memory = memory
         self._wall = wall_clock
@@ -288,6 +297,35 @@ class ViewerService:
         """The configured local room; read-only and never chosen by an agent."""
         return self._room
 
+    def _set_observer_state(self, state: MockObserverState) -> None:
+        if self._closed or self._observer_state is None:
+            raise RuntimeError("standalone mock observer is unavailable")
+        self._observer_state = state
+        # End the synthetic session without inventing an offline observation.
+        # A successfully consumed fixture may retain its sanitized history as a
+        # preview; its last 'online' event no longer describes an active seat.
+        if state in ("finished", "paused", "unavailable"):
+            self._room_status = None
+            if state != "finished":
+                self._recent.clear()
+            self._latest_audio = self._latest_frame = None
+        self._notify("room_changed")
+
+    def _project_observer_event(self, event: LiveEvent, *, owner_token: str) -> None:
+        if self._observer_state != "observing" or not isinstance(
+            event, (RoomStatusEvent, ChatMessageEvent, GiftEvent, SuperChatEvent, MembershipEvent)
+        ):
+            raise RuntimeError("standalone mock projection rejected")
+        # Host knows the actual operator token; do not rely on the generic
+        # preview credential recognizer for unusual valid punctuation.
+        bounded = {
+            name: value.replace(owner_token, "[redacted]")
+            for name in ("text", "message", "gift_name", "tier_name")
+            if isinstance(value := getattr(event, name, None), str)
+        }
+        if not self.ingest_mock_event(event.model_copy(update=bounded)):
+            raise RuntimeError("standalone mock projection rejected")
+
     def _notify(self, kind: str) -> None:
         if kind not in _NOTICE_KINDS:
             return
@@ -306,6 +344,8 @@ class ViewerService:
 
     def create_agent_invite(self, owner_token: str) -> dict[str, object]:
         self.authorize_human(owner_token)
+        if self._observer_state is not None:
+            raise AuthorityError("standalone mock observer does not accept agents")
         invite = self._binding.issue_invite()
         return {"invite_token": invite.token, "expires_in_sec": invite.expires_in_sec}
 
@@ -349,6 +389,7 @@ class ViewerService:
             "binding": self._binding.status(),
             "safety": self._safety_status(),
             "room": self._room_view(),
+            **({"mock_observer": self._observer_state} if self._observer_state else {}),
         }
 
     def human_room(self, owner_token: str) -> dict[str, object]:
@@ -389,6 +430,10 @@ class ViewerService:
     def resume(self, owner_token: str) -> dict[str, object]:
         self.authorize_human(owner_token)
         if self._paused:
+            if self._observer_state is not None:
+                # A finite fixture is one-shot. Resuming cannot reread it or
+                # silently recreate authority for its sealed generation.
+                raise BindingConflictError("the stopped mock fixture requires a new process")
             self._paused = False
             self._gate = SafetyGate(self._ledger, self._rules, clock=self._wall)
             self._notify("safety_changed")
@@ -397,6 +442,8 @@ class ViewerService:
     def update_rules(self, owner_token: str, rules: RulesConfig) -> dict[str, object]:
         self.authorize_human(owner_token)
         checked = _scoped_rules(rules)
+        if self._observer_state is not None and checked.execution_mode != "proposal_only":
+            raise ValueError("the standalone mock observer requires proposal_only")
         next_gate = SafetyGate(self._ledger, checked, clock=self._wall)
         # Old in-flight admissions can only become more restrictive.
         self._gate.request_pause()
@@ -443,6 +490,8 @@ class ViewerService:
 
     # Agent plane. Bind requires the separate one-time operator-issued invitation.
     def bind_agent_session(self, invite_token: str, session_id: str) -> dict[str, object]:
+        if self._observer_state is not None:
+            raise AuthorityError("standalone mock observer does not accept agents")
         lease = self._binding.bind(invite_token, session_id)
         return {
             "session_token": lease.token,
@@ -648,6 +697,10 @@ class ViewerService:
         if not self._paused:
             self._paused = True
             self._gate.request_pause()
+            if self._observer_state in ("starting", "observing"):
+                if self._stop_observer is not None:
+                    self._stop_observer()
+                self._set_observer_state("paused")
             self._notify("safety_changed")
         return self._safety_status()
 

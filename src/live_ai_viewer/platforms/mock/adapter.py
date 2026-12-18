@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+import os
+import stat
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, BinaryIO
 
 from pydantic import TypeAdapter
 
@@ -25,6 +28,7 @@ from live_ai_viewer.platforms.base import GiftSpec, PlatformCapabilities, SendRe
 _MAX_FIXTURE_BYTES = 8 * 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _MAX_EVENTS = 10_000
+_OBSERVER_KINDS = {"room_status", "chat_message", "super_chat", "gift", "membership"}
 _ID = TypeAdapter(Identifier)
 _OPTIONAL_ID = TypeAdapter(Identifier | None)
 
@@ -46,15 +50,48 @@ def _reject_nonfinite(_: str) -> None:
     raise ValueError("nonfinite JSON number")
 
 
-def _load_fixture(path: Path, room_id: str) -> tuple[LiveEvent, ...]:
-    if not path.is_file():
+@contextmanager
+def _fixture_stream(path: Path, *, pin_regular_file: bool) -> Iterator[BinaryIO]:
+    if not pin_regular_file:
+        if not path.is_file():
+            raise MockFixtureError("expected a local regular fixture file")
+        with path.open("rb") as stream:
+            yield stream
+        return
+
+    # The local host opts into an identity-pinned open: a replaced FIFO may
+    # not block the worker and a symlink may not redirect its parser to a
+    # different object. Existing replay/preload pathname semantics are intact.
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
         raise MockFixtureError("expected a local regular fixture file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    try:
+        opened = os.fstat(fd)
+        after = path.lstat()
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(after.st_mode)
+            or not os.path.samestat(before, opened)
+            or not os.path.samestat(opened, after)
+        ):
+            raise MockFixtureError("local fixture identity changed")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
+
+
+def _load_fixture(
+    path: Path, room_id: str, *, pin_regular_file: bool = False
+) -> tuple[LiveEvent, ...]:
     selected: list[LiveEvent] = []
     number = 0
     seen_bytes = 0
     last_ts = -1.0
     try:
-        with path.open("rb") as stream:
+        with _fixture_stream(path, pin_regular_file=pin_regular_file) as stream:
             while line := stream.readline(
                 min(_MAX_LINE_BYTES, _MAX_FIXTURE_BYTES - seen_bytes) + 1
             ):
@@ -69,11 +106,18 @@ def _load_fixture(path: Path, room_id: str) -> tuple[LiveEvent, ...]:
                 # Enforce unique keys/standard JSON on the original bytes. Pydantic's
                 # JSON-mode validation additionally handles modeled base64 fields.
                 try:
-                    json.loads(
+                    decoded = json.loads(
                         line.decode("utf-8"),
                         object_pairs_hook=_unique_object,
                         parse_constant=_reject_nonfinite,
                     )
+                    if pin_regular_file and (
+                        not isinstance(decoded, dict)
+                        or type(decoded.get("kind")) is not str
+                        or decoded["kind"] not in _OBSERVER_KINDS
+                        or any(type(value) is str and len(value) > 4096 for value in decoded.values())
+                    ):
+                        raise ValueError("unsupported synthetic observation")
                     event = LIVE_EVENT_ADAPTER.validate_json(line)
                 except (ValueError, RecursionError):
                     raise MockFixtureError(f"fixture line {number}: invalid event") from None
@@ -117,7 +161,13 @@ class MockPlatformAdapter:
     the replay coordinator drives its own virtual clock. Reconnect restarts the file.
     """
 
-    def __init__(self, fixture_path: str | Path, *, self_user_id: str | None = "ai-self") -> None:
+    def __init__(
+        self,
+        fixture_path: str | Path,
+        *,
+        self_user_id: str | None = "ai-self",
+        _pin_regular_file: bool = False,
+    ) -> None:
         fixture_text = str(fixture_path)
         if (
             not fixture_text
@@ -126,6 +176,7 @@ class MockPlatformAdapter:
         ):
             raise ValueError("fixture_path must be a local path")
         self._path = Path(fixture_path)
+        self._pin_regular_file = _pin_regular_file
         self.self_user_id = _OPTIONAL_ID.validate_python(self_user_id)
         self.capabilities = PlatformCapabilities(
             platform="mock", supports_read_events=True, supports_super_chat=True
@@ -141,7 +192,12 @@ class MockPlatformAdapter:
             raise RuntimeError("mock adapter is already connected or connecting")
         token = self._connection = object()
         try:
-            history = await asyncio.to_thread(_load_fixture, self._path, room_id)
+            if self._pin_regular_file:
+                history = await asyncio.to_thread(
+                    _load_fixture, self._path, room_id, pin_regular_file=True
+                )
+            else:
+                history = await asyncio.to_thread(_load_fixture, self._path, room_id)
         except BaseException:
             if self._connection is token:
                 self._connection = None

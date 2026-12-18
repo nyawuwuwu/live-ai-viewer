@@ -47,6 +47,14 @@ live-ai-viewer replay --events tests/fixtures/sample_events.jsonl --config confi
 
 需要五页图形工作台时，使用 `live-ai-viewer ui` 替代 `serve-api`，再打开终端显示的本机地址。[操作说明](docs/operator-ui.md)。
 
+使用同一工作台观察一份自己准备的**本地合成** JSONL（禁用 Agent 令牌与 webhook，只接收模拟文本/房状态；FakeLLM 生成的建议只进本地审计，不发消息、不送礼）：
+
+```sh
+live-ai-viewer ui --observe-fixture tests/fixtures/sample_events.jsonl --config configs/config.example.yaml
+```
+
+它只读取这份文件一遍，结束后保留脱敏预览，不会把文件尾当作主播下线，也不会重播被取消的处理。暂停会结束本次观察，已经写入的建议不撤销；要再跑一次须重启命令。`--events` 仍只预览，不调用模型、不生成审计。此模式不连接真实直播间，也不验证真实模型效果。
+
 ## 开发与验收
 
 [贡献与离线验收](docs/contributing.md)说明支付结果的假传输测试、默认关闭的人工 CI，以及哪些指标仍须真实输入。仓库没有生产发送器、外部命令桥接或实盘灰度；请勿提交账号凭据、私有语料或模型权重。
