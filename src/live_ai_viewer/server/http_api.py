@@ -23,13 +23,18 @@ from live_ai_viewer.config import RulesConfig
 from .rpc_limits import agent_output_limit
 
 if TYPE_CHECKING:
-    from .service import ViewerService
+    from .service import OperatorChangeSubscription, ViewerService
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~-]{32,256}", re.ASCII)
 _LOG = logging.getLogger(__name__)
 _MAX_INPUT = 8192
 _MAX_AGENT_INPUT = 32_768
 _MAX_OUTPUT = 65_536
+_SSE_ENABLE_HEADER = "x-live-ai-viewer-stream"
+_SSE_LIFETIME_SEC = 30
+_SSE_HEARTBEAT_SEC = 10
+_SSE_FINAL_SEND_SEC = 0.25
+_SSE_MAX_CHANGE_BATCHES = 64
 _EDITABLE_RULE_FIELDS = frozenset(RulesConfig.model_fields) - {"blocked_patterns"}
 _PROXY_HEADERS = (
     "forwarded",
@@ -262,6 +267,97 @@ def _bounded_json(value: object, *, maximum: int = _MAX_OUTPUT) -> Response:
     return Response(_body_bytes(value, maximum=maximum), media_type="application/json")
 
 
+class _OperatorEventStream(Response):
+    """A loopback-only bounded notification response with explicit ASGI disconnect."""
+
+    def __init__(
+        self, service: ViewerService, owner_token: str, *, agent_rpc_enabled: bool
+    ) -> None:
+        super().__init__(media_type="text/event-stream")
+        del self.headers["content-length"]
+        self._service = service
+        self._owner_token = owner_token
+        self._agent_rpc_enabled = agent_rpc_enabled
+
+    async def _send_stream(self, subscriber: OperatorChangeSubscription, send: Send) -> None:
+        initial = _body_bytes(
+            {
+                "status": {
+                    **self._service.human_realtime_snapshot(self._owner_token),
+                    "agent_rpc_enabled": self._agent_rpc_enabled,
+                }
+            }
+        )
+        started = False
+
+        async def send_chunk(body: bytes) -> None:
+            await send({"type": "http.response.body", "body": body, "more_body": True})
+
+        try:
+            # Bound both idle reads and a slow peer's writes by one monotonic deadline.
+            async with asyncio.timeout(_SSE_LIFETIME_SEC):
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": self.status_code,
+                        "headers": self.raw_headers,
+                    }
+                )
+                started = True
+                await send_chunk(b"event: snapshot\ndata: " + initial + b"\n\n")
+                remaining_batches = _SSE_MAX_CHANGE_BATCHES
+                while remaining_batches:
+                    try:
+                        async with asyncio.timeout(_SSE_HEARTBEAT_SEC):
+                            kinds = await subscriber.next_changes()
+                    except TimeoutError:
+                        await send_chunk(b": keepalive\n\n")
+                        continue
+                    if kinds is None:
+                        break
+                    await send_chunk(
+                        b"event: change\ndata: " + _body_bytes({"kinds": kinds}) + b"\n\n"
+                    )
+                    remaining_batches -= 1
+        except TimeoutError:
+            pass
+        if started:
+            # An already-stalled transport gets only one small bounded attempt to
+            # terminate its response; the subscription is reclaimed regardless.
+            try:
+                async with asyncio.timeout(_SSE_FINAL_SEND_SEC):
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+            except TimeoutError:
+                pass
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def watch_disconnect() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        with self._service.human_change_subscription(self._owner_token) as subscriber:
+            if subscriber is None:
+                await _error(429, "event_stream_limit")(scope, receive, send)
+                return
+            writer = asyncio.create_task(self._send_stream(subscriber, send))
+            watcher = asyncio.create_task(watch_disconnect())
+            try:
+                done, _ = await asyncio.wait((writer, watcher), return_when=asyncio.FIRST_COMPLETED)
+                if writer in done:
+                    writer.result()
+                if watcher in done:
+                    watcher.result()
+            except OSError:
+                # Newer ASGI servers can signal a gone connection from send()
+                # instead of (or racing with) a received disconnect.
+                pass
+            finally:
+                for task in (writer, watcher):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(writer, watcher, return_exceptions=True)
+
+
 async def _while_connected(
     request: Request, dispatch: Coroutine[Any, Any, dict[str, object]]
 ) -> dict[str, object]:
@@ -357,9 +453,19 @@ def create_http_app(
         return _bounded_json(service.human_room(operator_token))
 
     @app.get("/v1/events")
-    async def events() -> Response:
-        # One bounded, authenticated SSE snapshot and EOF. A local dashboard may
-        # use fetch with its Authorization header; EventSource cannot set it.
+    async def events(request: Request) -> Response:
+        preference = _one(request.headers, _SSE_ENABLE_HEADER)
+        if preference == "true":
+            # The disconnect watcher starts only after consuming an empty
+            # validated request, not while a client can still send a body.
+            await _json_body(request, empty=True)
+            return _OperatorEventStream(
+                service, operator_token, agent_rpc_enabled=agent_token is not None
+            )
+        if preference not in (None, "false"):
+            raise _BadRequest
+        # Preserve the original single-snapshot response and payload. Streaming
+        # requires an explicit opt-in header so no query token path is needed.
         event = {
             "status": operator_status(),
             "room": service.human_room(operator_token),

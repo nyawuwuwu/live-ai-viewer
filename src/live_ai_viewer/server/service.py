@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import re
@@ -55,6 +56,7 @@ _NOTICE_KINDS = frozenset(
 _MAX_JPEG = 512 * 1024
 _MAX_AUDIO = 2 * 1024 * 1024
 _MAX_DEDUP_WINDOW = 1_000
+_MAX_OPERATOR_SUBSCRIPTIONS = 4
 
 # Summaries contain no platform user IDs, nicknames, raw provider payloads, or
 # stream paths. Mask common credential strings before storing any preview/text.
@@ -184,6 +186,34 @@ def _valid_mock_audio(event: AudioClipEvent) -> bool:
         return False
 
 
+class OperatorChangeSubscription:
+    """Coalesce a fixed set of advisory notices, not an event history."""
+
+    def __init__(self) -> None:
+        self._ready = asyncio.Event()
+        self._pending: set[str] = set()
+        self._closed = False
+
+    def _notify(self, kind: str) -> None:
+        if not self._closed:
+            self._pending.add(kind)
+            self._ready.set()
+
+    def _close(self) -> None:
+        self._closed = True
+        self._pending.clear()
+        self._ready.set()
+
+    async def next_changes(self) -> tuple[str, ...] | None:
+        await self._ready.wait()
+        if self._closed:
+            return None
+        changes = tuple(sorted(self._pending))
+        self._pending.clear()
+        self._ready.clear()
+        return changes
+
+
 class ViewerService:
     """An authorized app constructs the service and supplies an offline SQLite audit.
 
@@ -215,6 +245,7 @@ class ViewerService:
         self._memory = memory
         self._wall = wall_clock
         self._on_change = on_change
+        self._operator_subscriptions: set[OperatorChangeSubscription] = set()
         self._catalog: dict[str, GiftSpec] = {}
         if gift_catalog is not None:
             if len(gift_catalog) > 100:
@@ -258,7 +289,11 @@ class ViewerService:
         return self._room
 
     def _notify(self, kind: str) -> None:
-        if self._on_change is not None and kind in _NOTICE_KINDS:
+        if kind not in _NOTICE_KINDS:
+            return
+        for subscriber in self._operator_subscriptions:
+            subscriber._notify(kind)
+        if self._on_change is not None:
             try:
                 self._on_change(kind)
             except Exception:
@@ -273,6 +308,38 @@ class ViewerService:
         self.authorize_human(owner_token)
         invite = self._binding.issue_invite()
         return {"invite_token": invite.token, "expires_in_sec": invite.expires_in_sec}
+
+    @contextmanager
+    def human_change_subscription(
+        self, owner_token: str
+    ) -> Iterator[OperatorChangeSubscription | None]:
+        """Subscribe to this service's single mock room on the owning event loop."""
+        self.authorize_human(owner_token)
+        if len(self._operator_subscriptions) >= _MAX_OPERATOR_SUBSCRIPTIONS:
+            yield None
+            return
+        subscriber = OperatorChangeSubscription()
+        self._operator_subscriptions.add(subscriber)
+        try:
+            yield subscriber
+        finally:
+            self._operator_subscriptions.discard(subscriber)
+            subscriber._close()
+
+    def human_realtime_snapshot(self, owner_token: str) -> dict[str, object]:
+        """Stream explicitly selected state only, no identifiers/previews/media."""
+        self.authorize_human(owner_token)
+        binding = self._binding.status()
+        return {
+            "platform": _PLATFORM,
+            "binding": {name: binding[name] for name in ("bound", "joined", "invite_pending")},
+            "safety": self._safety_status(),
+            "room": {
+                "is_live": self._room_status.is_live if self._room_status else None,
+                "frame_available": self._latest_frame is not None,
+                "audio_available": self._latest_audio is not None,
+            },
+        }
 
     def human_status(self, owner_token: str) -> dict[str, object]:
         self.authorize_human(owner_token)
@@ -552,6 +619,9 @@ class ViewerService:
         if self._closed:
             return
         self._closed = True
+        for subscriber in self._operator_subscriptions:
+            subscriber._close()
+        self._operator_subscriptions.clear()
         self._gate.request_pause()
         self._binding.close()
         self._recent.clear()
