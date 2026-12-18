@@ -226,7 +226,17 @@ class _Media:
     image: str | None = None
 
 
-def _clip_audio(clip: AudioClipEvent, perception: PerceptionConfig) -> str:
+def _encode_media(canonical: bytes, active_key_bytes: tuple[bytes, ...]) -> str:
+    # Inspect only exact current key bytes after canonicalization, before Base64.
+    # This cannot identify words in pixels, speech, or secrets from other sources.
+    if any(key in canonical for key in active_key_bytes):
+        raise _RejectedInput
+    return base64.b64encode(canonical).decode("ascii")
+
+
+def _clip_audio(
+    clip: AudioClipEvent, perception: PerceptionConfig, active_key_bytes: tuple[bytes, ...]
+) -> str:
     raw = clip.wav_bytes
     if not 44 <= len(raw) <= _MAX_AUDIO or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise _RejectedInput
@@ -251,12 +261,12 @@ def _clip_audio(clip: AudioClipEvent, perception: PerceptionConfig) -> str:
         with wave.open(clean, "wb") as writer:
             writer.setparams((1, 2, PCM_SAMPLE_RATE, 0, "NONE", "not compressed"))
             writer.writeframes(pcm)
-        return base64.b64encode(clean.getvalue()).decode("ascii")
+        return _encode_media(clean.getvalue(), active_key_bytes)
     except (OSError, EOFError, wave.Error):
         raise _RejectedInput from None
 
 
-def _clip_image(frame: VisionFrameEvent) -> str:
+def _clip_image(frame: VisionFrameEvent, active_key_bytes: tuple[bytes, ...]) -> str:
     raw = frame.jpeg_bytes
     if (
         not 4 <= len(raw) <= MAX_JPEG_BYTES
@@ -281,7 +291,7 @@ def _clip_image(frame: VisionFrameEvent) -> str:
             pixels = Image.new("RGB", src.size)
             pixels.paste(src.convert("RGB"))
             pixels.save(output, format="JPEG", quality=85)
-        return base64.b64encode(output.getvalue()).decode("ascii")
+        return _encode_media(output.getvalue(), active_key_bytes)
     except (OSError, ValueError, Image.DecompressionBombError):
         raise _RejectedInput from None
 
@@ -301,7 +311,11 @@ def _text_trigger(event: LiveEvent | None, instruction: str | None) -> bool:
 
 
 def _prepare(
-    persona: Persona, request: DecisionInput, route: MediaRoute, perception: PerceptionConfig
+    persona: Persona,
+    request: DecisionInput,
+    route: MediaRoute,
+    perception: PerceptionConfig,
+    active_key_bytes: tuple[bytes, ...],
 ) -> tuple[PersonaPrompt, _Media]:
     scope = request.room_scope
     if scope is None:
@@ -366,8 +380,8 @@ def _prepare(
         human_instruction=request.human_instruction,
     )
     return prompt, _Media(
-        audio=_clip_audio(audio, perception) if audio is not None else None,
-        image=_clip_image(image) if image is not None else None,
+        audio=_clip_audio(audio, perception, active_key_bytes) if audio is not None else None,
+        image=_clip_image(image, active_key_bytes) if image is not None else None,
     )
 
 
@@ -485,6 +499,16 @@ class _GeminiNative:
         return "".join(output)
 
 
+def _contains_active_key(item: object, keys: tuple[str, ...]) -> bool:
+    if isinstance(item, str):
+        return any(key in item for key in keys)
+    if isinstance(item, dict):
+        return any(_contains_active_key(value, keys) for value in item.values())
+    if isinstance(item, list):
+        return any(_contains_active_key(value, keys) for value in item)
+    return False
+
+
 class RemoteProposalClient:
     def __init__(
         self,
@@ -504,10 +528,19 @@ class RemoteProposalClient:
         self._provider = provider
         self._persona = persona
         self._secrets = secrets
+        self._active_key_bytes = tuple(key.encode("utf-8") for key in secrets)
+        # The user projection embeds delimiter-safe JSON inside a wire text part.
+        # Match only the current key, including that exact escaped representation.
+        delimiter_escapes = str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+        self._request_secrets = secrets + tuple(
+            json.dumps(key, ensure_ascii=False)[1:-1].translate(delimiter_escapes) for key in secrets
+        )
 
     async def propose(self, request: DecisionInput) -> ActionProposal:
         try:
-            prompt, media = _prepare(self._persona, request, self.route, self._perception)
+            prompt, media = _prepare(
+                self._persona, request, self.route, self._perception, self._active_key_bytes
+            )
         except (ValueError, TypeError, AttributeError):
             return SilenceProposal(reason="invalid_decision_input")
 
@@ -517,7 +550,10 @@ class RemoteProposalClient:
         if self.capabilities.supports_structured_output:
             system += _STRUCTURED_STYLE
         try:
-            packet = await self._wire.post(self._provider.body(system, prompt.user, media))
+            body = self._provider.body(system, prompt.user, media)
+            if self._request_secrets and _contains_active_key(body, self._request_secrets):
+                return SilenceProposal(reason="invalid_decision_input")
+            packet = await self._wire.post(body)
             text = self._provider.extract(packet)
             proposal = parse_proposal(text, structured=self.capabilities.supports_structured_output)
             visible = proposal.reason + (
