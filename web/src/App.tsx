@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { ApiError, OperatorApi, OPERATOR_TOKEN_PATTERN, apiErrorMessage } from './api'
+import { OperatorApi, OPERATOR_TOKEN_PATTERN, apiErrorMessage } from './api'
 import type { ViewerStatus } from './api'
+import { startOperatorStatusFeed } from './operatorStatusFeed'
 import Dashboard from './Dashboard'
 import Integrations from './Integrations'
 import ModelPerception from './ModelPerception'
@@ -26,13 +27,20 @@ function Brand() {
   )
 }
 
-function Login({ onSession }: { onSession: (api: OperatorApi, value: ViewerStatus) => void }) {
+function Login({ onSession, initialError }: {
+  onSession: (api: OperatorApi, value: ViewerStatus) => void
+  initialError: string
+}) {
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState(initialError)
   const draft = useRef<OperatorApi | null>(null)
 
-  useEffect(() => () => draft.current?.close(), [])
+  useEffect(() => () => {
+    const outstanding = draft.current
+    draft.current = null
+    outstanding?.close()
+  }, [])
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -48,16 +56,18 @@ function Login({ onSession }: { onSession: (api: OperatorApi, value: ViewerStatu
     draft.current = api
     try {
       const status = await api.get<ViewerStatus>('/v1/status')
+      if (draft.current !== api) return
       draft.current = null
       setToken('')
+      setBusy(false)
       onSession(api, status)
     } catch (cause) {
       api.close()
+      if (draft.current !== api) return
       draft.current = null
       setToken('')
-      setError(apiErrorMessage(cause))
-    } finally {
       setBusy(false)
+      setError(apiErrorMessage(cause))
     }
   }
 
@@ -99,59 +109,72 @@ function Login({ onSession }: { onSession: (api: OperatorApi, value: ViewerStatu
 export default function App() {
   const [api, setApi] = useState<OperatorApi | null>(null)
   const active = useRef<OperatorApi | null>(null)
+  const releaseAuthority = useRef<(() => void) | null>(null)
   const [status, setStatus] = useState<ViewerStatus | null>(null)
   const [tab, setTab] = useState<Tab>('dashboard')
-  const [health, setHealth] = useState<'ready' | 'offline' | 'denied'>('ready')
-  const [revision, setRevision] = useState(0)
+  const [health, setHealth] = useState<'ready' | 'offline'>('ready')
+  const [loginError, setLoginError] = useState('')
+  const refresh = useRef<() => void>(() => undefined)
   const main = useRef<HTMLElement>(null)
 
-  useEffect(() => () => active.current?.close(), [])
+  useEffect(() => () => {
+    const outstanding = active.current
+    active.current = null
+    releaseAuthority.current?.()
+    releaseAuthority.current = null
+    outstanding?.close()
+  }, [])
 
   function onSession(next: OperatorApi, initial: ViewerStatus) {
+    releaseAuthority.current?.()
     active.current?.close()
     active.current = next
+    // Register before rendering any operator panes. Every protected call shares
+    // this API instance, not just status refreshes and the live stream.
+    releaseAuthority.current = next.onAuthorityLost(() => endSession(next, true))
     setApi(next)
     setStatus(initial)
     setTab('dashboard')
     setHealth('ready')
+    setLoginError('')
   }
 
-  function logout() {
-    active.current?.close()
+  function endSession(current: OperatorApi, denied = false) {
+    if (active.current !== current) return
+    // Invalidate synchronously, before React runs the old effect's cleanup.
     active.current = null
+    releaseAuthority.current?.()
+    releaseAuthority.current = null
+    refresh.current = () => undefined
+    current.close()
     setApi(null)
     setStatus(null)
     setTab('dashboard')
+    setLoginError(denied ? '当前授权已失效，请重新输入操作员令牌。' : '')
+  }
+
+  function logout() {
+    if (active.current) endSession(active.current)
   }
 
   useEffect(() => {
     if (!api) return
-    const controller = new AbortController()
-    let timer: number | undefined
-    async function update() {
-      if (!api) return
-      try {
-        const value = await api.get<ViewerStatus>('/v1/status', controller.signal)
-        if (!controller.signal.aborted) {
-          setStatus(value)
-          setHealth('ready')
-        }
-      } catch (error) {
-        if (controller.signal.aborted) return
-        setHealth(error instanceof ApiError && [401, 403].includes(error.status) ? 'denied' : 'offline')
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(update, 4000)
-      }
-    }
-    if (revision === 0) timer = window.setTimeout(update, 4000)
-    else void update()
+    const feed = startOperatorStatusFeed(api, {
+      status(value) { if (active.current === api) setStatus(value) },
+      health(value) {
+        if (active.current !== api) return
+        if (value === 'denied') endSession(api, true)
+        else setHealth(value)
+      },
+    })
+    refresh.current = feed.refresh
     return () => {
-      controller.abort()
-      if (timer !== undefined) window.clearTimeout(timer)
+      feed.close()
+      refresh.current = () => undefined
     }
-  }, [api, revision])
+  }, [api])
 
-  if (!api || !status) return <Login onSession={onSession} />
+  if (!api || !status) return <Login onSession={onSession} initialError={loginError} />
 
   function navigate(next: Tab) {
     setTab(next)
@@ -179,7 +202,7 @@ export default function App() {
           <div className="crumb"><span>控制台</span><span aria-hidden="true">/</span><strong>{tabs.find(item => item.id === tab)?.label}</strong></div>
           <div className="top-actions">
             <span className={`status-pill ${health}`}>
-              <span className="signal-dot" />{health === 'ready' ? '本机已连接' : health === 'denied' ? '授权失效' : '连接中断'}
+              <span className="signal-dot" />{health === 'ready' ? '本机已连接' : '连接中断'}
             </span>
             <button className="button secondary logout" type="button" onClick={logout}>退出</button>
           </div>
@@ -187,10 +210,10 @@ export default function App() {
         <main className="workspace-content" id="main-content" tabIndex={-1} ref={main}>
           {health !== 'ready' && (
             <p className="notice error" role="status">
-              {health === 'denied' ? '当前授权已失效，请退出后重新输入令牌。' : '暂时连不上本地服务，页面保留的是上次读取的状态。'}
+              暂时连不上本地服务，页面保留的是上次读取的状态。
             </p>
           )}
-          {tab === 'dashboard' && <Dashboard api={api} status={status} onRefresh={() => setRevision(n => n + 1)} />}
+          {tab === 'dashboard' && <Dashboard api={api} status={status} onRefresh={() => refresh.current()} />}
           {tab === 'perception' && <ModelPerception api={api} />}
           {tab === 'persona' && <PersonaStudio api={api} />}
           {tab === 'safety' && <SafetyBudget api={api} />}
