@@ -42,6 +42,8 @@ live-ai-viewer replay --events tests/fixtures/sample_events.jsonl --config confi
 
 安装 `.[server]` 后，`serve-api` 提供只供本机操作者使用的管理接口，`serve-mcp` 为 stdio Agent 接入同一进程的数据与租约。两种令牌必须不同。参见[本地接入指南](docs/local-control.md)。
 
+需要配置 [Codex CLI 或 Google Antigravity 桌面端](docs/external-agent-mcp.md) 时，使用本机 stdio 接入，而不是浏览器事件流。
+
 需要五页图形工作台时，使用 `live-ai-viewer ui` 替代 `serve-api`，再打开终端显示的本机地址。[操作说明](docs/operator-ui.md)。
 
 ## 开发与验收
