@@ -214,8 +214,47 @@ class MemoryStore:
                 await self._db.rollback()
                 raise
 
+    async def can_record_session_archive(self, session: ArchiveSessionScope) -> bool:
+        """Check exact identity and retention in one room-scoped SQLite snapshot.
+
+        The trusted caller must preserve the same ID and start time on retries.
+        Retention retires ordered (start, ID) tuples, not permanent ID tombstones.
+        This is not an active lease. Check the eventual archive write's receipt.
+        """
+        session = ArchiveSessionScope.model_validate(session.model_dump())
+        scope = (session.platform, session.room_id)
+        order = (session.started_at, session.session_id)
+        async with self._lock:
+            self._ensure_open()
+            async with self._db.execute(
+                """
+                SELECT NOT EXISTS (
+                    SELECT 1 FROM room_session_archives
+                    WHERE platform = ? AND room_id = ? AND session_id = ?
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM room_session_archive_floor
+                    WHERE platform = ? AND room_id = ? AND (started_at, session_id) >= (?, ?)
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM room_session_archives
+                    WHERE platform = ? AND room_id = ? AND (started_at, session_id) > (?, ?)
+                    LIMIT 1 OFFSET ?
+                )
+                """,
+                (
+                    *scope,
+                    session.session_id,
+                    *scope,
+                    *order,
+                    *scope,
+                    *order,
+                    self._max_sessions - 1,
+                ),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return row is not None and row[0] == 1
+
     async def _save_session_archive(self, archive: SessionArchive) -> bool:
-        """Persist only via the trusted watchdog callback; never overwrite an archive."""
+        """Persist only via a trusted confirmed-offline finalizer; never overwrite an archive."""
         archive = SessionArchive.model_validate(archive.model_dump())
         scope = (archive.platform, archive.room_id)
         order = (archive.started_at, archive.session_id)

@@ -18,8 +18,9 @@ from live_ai_viewer.memory.store import (
 class ConfirmedOfflineArchive:
     """Archive callback for one explicitly approved runtime session.
 
-    Only the trusted runtime binds this as RoomWatchdog.on_archive; the room
-    observer must independently be authorized. This callback grants no access
+    Only a trusted runtime binds this as RoomWatchdog.on_archive or records
+    confirmed offline after a supervised observer has verified cleanup. The
+    room observer must independently be authorized. This grants no access
     and should not be registered as an HTTP/agent tool or called with raw events.
     The caller must preserve the immutable session ID and start across restarts,
     assign a new ID for a new session, and use the observer's timestamp domain.
@@ -40,12 +41,16 @@ class ConfirmedOfflineArchive:
         self._snapshot_counts = snapshot_counts
 
     async def __call__(self, status: RoomStatusEvent) -> None:
+        await self.record(status)
+
+    async def record(self, status: RoomStatusEvent) -> bool:
+        """Return whether this call inserted a retained, confirmed offline archive."""
         if not isinstance(status, RoomStatusEvent):
-            return
+            return False
         try:
             observed = RoomStatusEvent.model_validate(dict(status))
         except ValidationError:
-            return
+            return False
         session = self._session
         if (
             observed.is_live
@@ -53,7 +58,7 @@ class ConfirmedOfflineArchive:
             or observed.room_id != session.room_id
             or observed.ts <= session.started_at
         ):
-            return
+            return False
         counts = self._snapshot_counts() if self._snapshot_counts is not None else ArchiveCounts()
         # Serialize only scope, timestamps and counters, never room titles, hosts,
         # messages, media, or an LLM-generated interpretation of the session.
@@ -62,4 +67,4 @@ class ConfirmedOfflineArchive:
             ended_at=observed.ts,
             counts=ArchiveCounts.model_validate(counts.model_dump()),
         )
-        await self._store._save_session_archive(archive)
+        return await self._store._save_session_archive(archive)

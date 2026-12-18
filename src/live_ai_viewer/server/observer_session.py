@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
@@ -32,6 +34,8 @@ from live_ai_viewer.core.events import (
 from live_ai_viewer.core.time_bounds import checked_utc_timestamp
 from live_ai_viewer.decision.engine import DecisionEngine
 from live_ai_viewer.decision.llm_client import DecisionInput, LLMClient
+from live_ai_viewer.memory.archive import ConfirmedOfflineArchive
+from live_ai_viewer.memory.store import ArchiveCounts, ArchiveSessionScope, MemoryStore
 from live_ai_viewer.platforms.base import LivePlatformAdapter
 from live_ai_viewer.platforms.registry import PlatformRegistry
 from live_ai_viewer.safety.gate import SafetyGate
@@ -50,7 +54,9 @@ _AUDIT_RULES = RulesConfig(execution_mode="proposal_only")
 _MODEL_TIMEOUT = 10.0
 _RELEASE_TIMEOUT = 5.0
 _MAX_FIELD_CHARS = 4096
-StopReason = Literal["source_eof", "event_limit", "time_limit"]
+StopReason = Literal[
+    "source_eof", "event_limit", "time_limit", "confirmed_offline", "unconfirmed_offline"
+]
 
 
 class ObserverInputError(ValueError):
@@ -59,6 +65,23 @@ class ObserverInputError(ValueError):
 
 class ObserverCleanupError(RuntimeError):
     """Release could not be confirmed. Do not report a successful observation."""
+
+
+class ObserverArchiveError(RuntimeError):
+    """Archive eligibility or the eventual SQLite commit could not be confirmed."""
+
+
+@dataclass(frozen=True, slots=True)
+class ObserverArchive:
+    """Existing private memory and a fixed, host-allocated session identity.
+
+    The trusted caller owns one active run per identity and never changes its
+    start time on retry. This is not a cross-process lease. A known retained
+    or evicted (start, ID) is never reopened for observation.
+    """
+
+    store: MemoryStore
+    scope: ArchiveSessionScope
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +111,17 @@ class _BoundedModel:
         ):
             raise ValueError("observer proposal exceeds its local size limit")
         return proposal
+
+
+def _session_ids(scope: ArchiveSessionScope, source: IdFactory) -> IdFactory:
+    def next_id() -> str:
+        entry = source()
+        if type(entry) is not str or not entry.strip() or len(entry) > 256:
+            raise ValueError("invalid observer audit ID")
+        value = json.dumps([scope.platform, scope.room_id, scope.session_id, entry])
+        return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+    return next_id
 
 
 def _observation(raw: LiveEvent, scope: tuple[str, str]) -> LiveEvent:
@@ -145,6 +179,7 @@ class ObserverSession:
         clock: Clock | None = None,
         id_factory: IdFactory = random_id,
         source_options: Mapping[str, object] | None = None,
+        archive: ObserverArchive | None = None,
     ) -> None:
         if type(platform) is not str or platform != "mock":
             raise PermissionError("observer currently accepts only the trusted mock registration")
@@ -157,6 +192,18 @@ class ObserverSession:
             raise ValueError("observer requires an explicit, bounded room")
         self._registry = registry
         self._scope = (platform, room_id)
+        if archive is not None:
+            if not isinstance(archive, ObserverArchive) or not isinstance(
+                archive.store, MemoryStore
+            ):
+                raise TypeError("observer archive requires a trusted private memory binding")
+            archive_scope = ArchiveSessionScope.model_validate(archive.scope.model_dump())
+            if (archive_scope.platform, archive_scope.room_id) != self._scope:
+                raise ValueError("observer archive must match the authorized platform and room")
+            checked_utc_timestamp(archive_scope.started_at)
+            archive = ObserverArchive(archive.store, archive_scope)
+            id_factory = _session_ids(archive_scope, id_factory)
+        self._archive = archive
         self._source_options = dict(source_options or {})
         self._clock = clock if clock is not None else SystemClock()
         self._trigger = TriggerConfig.model_validate(
@@ -180,6 +227,16 @@ class ObserverSession:
             raise RuntimeError("observer session cannot be run twice")
         self._used = True
         platform, room_id = self._scope
+        archive = self._archive
+        if archive is not None:
+            try:
+                eligible = await archive.store.can_record_session_archive(archive.scope)
+            except Exception:
+                raise ObserverArchiveError(
+                    "observer archive eligibility was not verified"
+                ) from None
+            if eligible is not True:
+                raise ValueError("an archived or retired observer session cannot be reopened")
         adapter = self._registry.create(platform, **self._source_options)
         if not adapter.capabilities.supports_read_events:
             raise PermissionError("the configured adapter does not advertise read observations")
@@ -187,6 +244,9 @@ class ObserverSession:
         events_seen = events_used = audit_records = stale_events = 0
         latest_ts: float | None = None
         offline_at_latest = False
+        last_online: float | None = None
+        accepted_in_session = 0
+        confirmed_offline: RoomStatusEvent | None = None
 
         def record(_: ActionExecutionRecord) -> None:
             nonlocal audit_records
@@ -230,13 +290,19 @@ class ObserverSession:
                             # an explicit offline status dominates any later
                             # same-timestamp online status.
                             status = event if isinstance(event, RoomStatusEvent) else None
-                            if latest_ts is not None and (
-                                event.ts < latest_ts
-                                or (
-                                    event.ts == latest_ts
-                                    and offline_at_latest
-                                    and status is not None
-                                    and status.is_live
+                            predates_session = (
+                                archive is not None and event.ts < archive.scope.started_at
+                            )
+                            if predates_session or (
+                                latest_ts is not None
+                                and (
+                                    event.ts < latest_ts
+                                    or (
+                                        event.ts == latest_ts
+                                        and offline_at_latest
+                                        and status is not None
+                                        and status.is_live
+                                    )
                                 )
                             ):
                                 stale_events += 1
@@ -249,6 +315,20 @@ class ObserverSession:
                                     offline_at_latest = False
                                 if status is not None and not status.is_live:
                                     offline_at_latest = True
+                                if archive is not None:
+                                    if status is not None and status.is_live:
+                                        last_online = status.ts
+                                    if last_online is not None:
+                                        accepted_in_session += 1
+                                        if status is not None and not status.is_live:
+                                            if status.ts > last_online:
+                                                confirmed_offline = status
+                                                stop = "confirmed_offline"
+                                            else:
+                                                # An equal timestamp closes proposal
+                                                # intake, but does not prove an end.
+                                                stop = "unconfirmed_offline"
+                                            break
                             if events_seen == max_events:
                                 stop = "event_limit"
                                 break
@@ -260,6 +340,25 @@ class ObserverSession:
             failed = False
         finally:
             await self._finish(engine, adapter, source, discard_pending=failed)
+        if archive is not None and confirmed_offline is not None:
+            if getattr(adapter, "cleanup_not_verified", False) is not False:
+                raise ObserverCleanupError("observer disconnect was not verified")
+            # Confirmed end + awaited source and engine shutdown are prerequisites.
+            # One local commit only; the original store never replaces an archive.
+            callback = ConfirmedOfflineArchive(
+                archive.store,
+                archive.scope,
+                snapshot_counts=lambda: ArchiveCounts(
+                    received_event_count=accepted_in_session,
+                    proposal_count=audit_records,
+                ),
+            )
+            try:
+                retained = await callback.record(confirmed_offline)
+            except Exception:
+                raise ObserverArchiveError("observer archive commit was not verified") from None
+            if retained is not True:
+                raise ObserverArchiveError("observer archive was refused by the local store")
         return ObserverReport(stop, events_seen, events_used, audit_records, stale_events)
 
     async def _finish(
