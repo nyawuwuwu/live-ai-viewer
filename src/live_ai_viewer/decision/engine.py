@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from weakref import ref
 
 from live_ai_viewer.config import TriggerConfig
 from live_ai_viewer.core.actions import (
@@ -15,13 +16,22 @@ from live_ai_viewer.core.actions import (
 )
 from live_ai_viewer.core.clock import Clock
 from live_ai_viewer.core.context_window import ContextWindow, DeltaBufferFull
-from live_ai_viewer.core.events import LiveEvent, RoomStatusEvent
+from live_ai_viewer.core.events import (
+    AsrTranscriptEvent,
+    AudioClipEvent,
+    LiveEvent,
+    RoomStatusEvent,
+    VisionFrameEvent,
+)
+from live_ai_viewer.decision.capabilities import MediaRoute
 from live_ai_viewer.decision.llm_client import DecisionInput, LLMClient
 from live_ai_viewer.decision.trigger import Trigger, TriggerKind, TriggerScheduler
+from live_ai_viewer.perception.decision_media import CapturedPerception, MediaEpoch, SessionMedia
 from live_ai_viewer.platforms.base import PlatformCapabilities
-from live_ai_viewer.safety.gate import SafetyGate
+from live_ai_viewer.safety.gate import ProposalScopeEnded, SafetyGate
 
 _LOG = logging.getLogger(__name__)
+OnMediaEpoch = Callable[[MediaEpoch, Callable[[CapturedPerception], bool]], None]
 
 
 class DecisionEngine:
@@ -38,9 +48,26 @@ class DecisionEngine:
         capabilities: PlatformCapabilities,
         initially_live: bool = False,
         on_record: Callable[[ActionExecutionRecord], None] | None = None,
+        media_route: MediaRoute | None = None,
+        on_media_epoch: OnMediaEpoch | None = None,
     ) -> None:
         if context.platform != capabilities.platform:
             raise ValueError("decision engine context and capabilities must match platform")
+        if (media_route is None) != (on_media_epoch is None) or (
+            media_route is not None
+            and (
+                context.platform != "mock"
+                or initially_live
+                or media_route.mode != "asr_plus_vision"
+                or media_route.include_audio
+            )
+        ):
+            raise ValueError(
+                "private media requires an explicitly opened session and a local ASR route"
+            )
+        self._media_route, self._on_media_epoch = media_route, on_media_epoch
+        self._media: SessionMedia | None = None
+        self._model_inflight = False
         self._clock = clock
         self._context = context
         self._llm = llm
@@ -70,12 +97,15 @@ class DecisionEngine:
         if isinstance(event, RoomStatusEvent):
             if not event.is_live:
                 if self._scheduler.live:
-                    self._session_generation += 1
-                    self._scheduler.set_live(False)
-                    self._context.reset()
+                    self._set_offline()
                 return True
-            self._scheduler.set_live(True)
-        elif not self._scheduler.live:
+            if not self._scheduler.live:
+                self._scheduler.set_live(True)
+                self._open_media_epoch()
+        elif not self._scheduler.live or (
+            self._media_route is not None
+            and isinstance(event, (AsrTranscriptEvent, AudioClipEvent, VisionFrameEvent))
+        ):
             return False
 
         kind = self._scheduler.classify(event)
@@ -93,6 +123,47 @@ class DecisionEngine:
         if kind is not None:
             self._scheduler.offer(kind, event=event)
         return True
+
+    def _open_media_epoch(self) -> None:
+        if self._media_route is None or self._on_media_epoch is None:
+            return
+        epoch = MediaEpoch((self._context.platform, self._context.room_id), self._clock.now())
+        owner = ref(self)
+        loop = asyncio.get_running_loop()
+        self._media = SessionMedia(epoch, self._media_route)
+
+        def offer(captured: CapturedPerception) -> bool:
+            engine = owner()
+            if engine is None or engine._input_finished:
+                return False
+            try:
+                if asyncio.get_running_loop() is not loop:
+                    return False
+            except RuntimeError:
+                return False
+            slot = engine._media
+            if slot is None or slot.epoch is not epoch:
+                return False
+            engine._media, selected = slot.offer(captured, now=engine._clock.now())
+            return selected is not None
+
+        try:
+            self._on_media_epoch(epoch, offer)
+        except Exception:
+            raise RuntimeError("trusted media hook failed") from None
+
+    def _set_offline(self) -> None:
+        self._session_generation += 1
+        self._media = None
+        self._scheduler.set_live(False)
+        self._context.reset()
+        if self._media_route is not None and self._model_inflight and self._task is not None:
+            self._task.cancel()
+
+    def revoke_media_scope(self) -> None:
+        """Synchronously revoke an optional observer media scope before async cleanup."""
+        if self._media is not None:
+            self._set_offline()
 
     def human_steer(self, instruction: str) -> bool:
         """Offer local operator text to the proposal engine, not the safety gate."""
@@ -114,30 +185,65 @@ class DecisionEngine:
                 self._task = None
         self._raise_if_failed()
 
-    async def close(self) -> None:
-        """Cancel future schedules and let work already running finish."""
+    def seal_input(self) -> None:
+        """Stop intake and timers now, leaving decisions already scheduled intact."""
         self._input_finished = True
         self._scheduler.close()
-        await self.flush()
+
+    async def close(self) -> None:
+        """Cancel future schedules and let work already running finish."""
+        self.seal_input()
+        try:
+            await self.flush()
+        finally:
+            self._media = None
 
     def _raise_if_failed(self) -> None:
         if self._failure is not None:
             raise self._failure
 
     def _start_decision(self, trigger: Trigger) -> None:
+        now = self._clock.now()
         request = DecisionInput(
             trigger_reason=trigger.kind.value,
             trigger_event=trigger.event,
-            recent=self._context.snapshot(now=self._clock.now()),
+            recent=self._context.snapshot(now=now),
             delta=self._context.build_delta_summary(),
             human_instruction=trigger.instruction,
+            room_scope=self._media.epoch.scope if self._media is not None else None,
         )
-        self._task = asyncio.create_task(self._run_decision(request, self._session_generation))
+        frozen_media = None
+        if self._media is not None:
+            self._media, frozen_media = self._media.claim(now=now)
+        self._task = asyncio.create_task(
+            self._run_decision(request, self._session_generation, frozen_media)
+        )
 
-    async def _run_decision(self, request: DecisionInput, generation: int) -> None:
+    async def _run_decision(
+        self, request: DecisionInput, generation: int, frozen_media: SessionMedia | None
+    ) -> None:
+        def require_current() -> None:
+            if generation != self._session_generation:
+                raise ProposalScopeEnded
+
         try:
+            if self._media_route is not None:
+                require_current()
+            if frozen_media is not None:
+                # Use only the pending unit claimed at scheduling. A later
+                # capture cannot replace it, and deferred tasks recheck its age.
+                _, selected = frozen_media.take_for(
+                    request, request_epoch=frozen_media.epoch, now=self._clock.now()
+                )
+                if selected is None:
+                    return
+                request = selected
             try:
-                raw = await self._llm.propose(request)
+                self._model_inflight = True
+                try:
+                    raw = await self._llm.propose(request)
+                finally:
+                    self._model_inflight = False
                 if not isinstance(raw, (MessageProposal, SilenceProposal)):
                     raise ValueError("Phase 1 accepts only text or silence proposals")
                 proposal = PROPOSAL_ADAPTER.validate_python(raw.model_dump(warnings=False))
@@ -149,11 +255,17 @@ class DecisionEngine:
             # attributed to a new session (or a now-offline room).
             if generation != self._session_generation:
                 return
+            guard = {"_require_current": require_current} if self._media_route is not None else {}
             record = await self._gate.submit(
-                proposal, room_id=self._context.room_id, capabilities=self._capabilities
+                proposal, room_id=self._context.room_id, capabilities=self._capabilities, **guard
             )
             if self._on_record is not None:
                 self._on_record(record)
+        except ProposalScopeEnded:
+            pass
+        except asyncio.CancelledError:
+            if self._media_route is None or generation == self._session_generation:
+                raise
         except Exception as error:
             # Persistence errors are observable to replay/hosting code. No timer
             # may keep making unaudited proposals after a failed audit.

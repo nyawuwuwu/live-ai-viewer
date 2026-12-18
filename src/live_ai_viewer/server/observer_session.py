@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import ValidationError
 
-from live_ai_viewer.config import RulesConfig, TriggerConfig
+from live_ai_viewer.config import ModelCapabilities, PerceptionConfig, RulesConfig, TriggerConfig
 from live_ai_viewer.core.actions import (
     ActionExecutionRecord,
     ActionProposal,
@@ -32,7 +32,8 @@ from live_ai_viewer.core.events import (
     SuperChatEvent,
 )
 from live_ai_viewer.core.time_bounds import checked_utc_timestamp
-from live_ai_viewer.decision.engine import DecisionEngine
+from live_ai_viewer.decision.capabilities import resolve_media_route
+from live_ai_viewer.decision.engine import DecisionEngine, OnMediaEpoch
 from live_ai_viewer.decision.llm_client import DecisionInput, LLMClient
 from live_ai_viewer.memory.archive import ConfirmedOfflineArchive
 from live_ai_viewer.memory.store import ArchiveCounts, ArchiveSessionScope, MemoryStore
@@ -156,7 +157,9 @@ async def _verified_release(step: str, release: Callable[[], Awaitable[None]]) -
 class ObserverSession:
     """One owner-authorized adapter, ordinary text observations, one inert audit.
 
-    Host code fixes the source, scope, clock and text model before reading input.
+    Host code fixes the source, scope, clock and model before reading input.
+    An optional trusted in-process hook can offer media on that same clock;
+    it does not create a model, read a device, or schedule another proposal.
     The observer can neither select a provider from an event nor mount a sender
     or an agent endpoint. Only mock is eligible in this release. A future real
     source needs a separately verified authorization and deployment path.
@@ -180,6 +183,8 @@ class ObserverSession:
         id_factory: IdFactory = random_id,
         source_options: Mapping[str, object] | None = None,
         archive: ObserverArchive | None = None,
+        perception: PerceptionConfig | None = None,
+        on_media_epoch: OnMediaEpoch | None = None,
     ) -> None:
         if type(platform) is not str or platform != "mock":
             raise PermissionError("observer currently accepts only the trusted mock registration")
@@ -204,6 +209,20 @@ class ObserverSession:
             archive = ObserverArchive(archive.store, archive_scope)
             id_factory = _session_ids(archive_scope, id_factory)
         self._archive = archive
+        self._media_route = None
+        if (perception is None) != (on_media_epoch is None):
+            raise ValueError("private media requires both an ASR configuration and a trusted hook")
+        if perception is not None:
+            checked = PerceptionConfig.model_validate(perception.model_dump())
+            if checked.mode != "asr_plus_vision" or archive is not None:
+                raise ValueError("private media only augments a non-archiving, local ASR observer")
+            caps = getattr(llm, "capabilities", ModelCapabilities())
+            if type(caps) is not ModelCapabilities:
+                raise TypeError("media model must declare valid capabilities")
+            self._media_route = resolve_media_route(
+                checked, ModelCapabilities.model_validate(caps.model_dump())
+            )
+        self._on_media_epoch = on_media_epoch
         self._source_options = dict(source_options or {})
         self._clock = clock if clock is not None else SystemClock()
         self._trigger = TriggerConfig.model_validate(
@@ -262,6 +281,8 @@ class ObserverSession:
                 update={"supports_message_send": False, "supports_gift_send": False}
             ),
             on_record=record,
+            media_route=self._media_route,
+            on_media_epoch=self._on_media_epoch,
         )
         source: AsyncIterator[LiveEvent] | None = None
         loop = asyncio.get_running_loop()
@@ -339,6 +360,12 @@ class ObserverSession:
                     raise
             failed = False
         finally:
+            if failed or stop == "time_limit":
+                # Revoke on the owner loop before scheduling any cleanup task.
+                engine.revoke_media_scope()
+            elif self._media_route is not None:
+                # EOF or event cap ends media admission and timers synchronously.
+                engine.seal_input()
             await self._finish(engine, adapter, source, discard_pending=failed)
         if archive is not None and confirmed_offline is not None:
             if getattr(adapter, "cleanup_not_verified", False) is not False:
@@ -401,6 +428,7 @@ class ObserverSession:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
+                engine.revoke_media_scope()
                 cancelled = True
         task.result()
         if cancelled:

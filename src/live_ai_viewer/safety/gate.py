@@ -37,6 +37,10 @@ def _normalize(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+class ProposalScopeEnded(RuntimeError):
+    """A private observer revoked the current proposal before SQLite commit."""
+
+
 class SafetyGate:
     """Proposal-only and simulation gate; has no writer or transport argument.
 
@@ -76,6 +80,7 @@ class SafetyGate:
         capabilities: PlatformCapabilities,
         gift_catalog: Mapping[str, GiftSpec] | None = None,
         submission_id: str | None = None,
+        _require_current: Callable[[], None] | None = None,
     ) -> ActionExecutionRecord:
         """Audit an inert proposal, respecting scoped explicit idempotency keys."""
         # Round-trip models as data, so even model_construct/model_copy do not
@@ -86,9 +91,15 @@ class SafetyGate:
         execution_id = _ID.validate_python(
             self._id_factory() if submission_id is None else submission_id
         )
+        if _require_current is not None:
+            _require_current()
         async with self._ledger._write() as db:
+            if _require_current is not None:
+                _require_current()
             existing = await self._ledger._find(db, capabilities.platform, room_id, execution_id)
             if existing is not None:
+                if _require_current is not None:
+                    _require_current()
                 if submission_id is None or existing.proposal != proposal:
                     raise ValueError(
                         "submission_id conflicts with an existing proposal in this room"
@@ -123,11 +134,18 @@ class SafetyGate:
                 created_at=now,
                 updated_at=now,
             )
+            if _require_current is not None:
+                _require_current()
             await self._ledger._insert(
                 db,
                 record,
                 simulated_amount_cents=simulated if status is ExecutionStatus.DRY_RUN else 0,
             )
+            # No other await separates this check from handing COMMIT to SQLite
+            # on the same event loop. An earlier revocation rolls back; a commit
+            # already handed to SQLite is not retroactively cancelled.
+            if _require_current is not None:
+                _require_current()
         return record
 
     async def _check(
