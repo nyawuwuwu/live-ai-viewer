@@ -56,6 +56,7 @@ class DecisionEngine:
         on_record: Callable[[ActionExecutionRecord], None] | None = None,
         media_route: MediaRoute | None = None,
         on_media_epoch: OnMediaEpoch | None = None,
+        guard_proposal_scope: bool = False,
     ) -> None:
         if context.platform != capabilities.platform:
             raise ValueError("decision engine context and capabilities must match platform")
@@ -72,8 +73,11 @@ class DecisionEngine:
                 "private media requires an explicitly opened session and a local ASR route"
             )
         self._media_route, self._on_media_epoch = media_route, on_media_epoch
+        self._guard_proposal_scope = guard_proposal_scope or media_route is not None
+        self._scope_revoked = False
         self._media: SessionMedia | None = None
         self._model_inflight = False
+        self._model_scope_cancel: object | None = None
         self._clock = clock
         self._context = context
         self._llm = llm
@@ -176,8 +180,28 @@ class DecisionEngine:
         self._media = None
         self._scheduler.set_live(False)
         self._context.reset()
-        if self._media_route is not None and self._model_inflight and self._task is not None:
-            self._task.cancel()
+        model_task = self._task
+        if (
+            self._guard_proposal_scope
+            and self._model_inflight
+            and model_task is not None
+            and self._model_scope_cancel is None
+            and model_task.cancelling() == 0
+        ):
+            # Down and observer shutdown can both revoke this generation.
+            # Do not interrupt the model's already-running cancellation cleanup.
+            marker = object()
+            if model_task.cancel(msg=marker):
+                self._model_scope_cancel = marker
+
+    def revoke_proposal_scope(self) -> None:
+        """Abort a guarded observer's generation and seal input, even after graceful EOF."""
+        if self._guard_proposal_scope and not self._scope_revoked:
+            self._scope_revoked = True
+            # Do not predicate this on scheduler.live: EOF may already have
+            # sealed intake while an authorized proposal is still in progress.
+            self._set_offline()
+            self.seal_input()
 
     def revoke_media_scope(self) -> None:
         """Synchronously revoke an optional observer media scope before async cleanup."""
@@ -260,7 +284,7 @@ class DecisionEngine:
                 raise ProposalScopeEnded
 
         try:
-            if self._media_route is not None:
+            if self._guard_proposal_scope:
                 require_current()
             if frozen_media is not None:
                 # Use only the pending unit claimed at scheduling. A later
@@ -275,6 +299,7 @@ class DecisionEngine:
                     return
                 request = selected
             try:
+                self._model_scope_cancel = None
                 self._model_inflight = True
                 try:
                     raw = await self._llm.propose(request)
@@ -291,7 +316,7 @@ class DecisionEngine:
             # attributed to a new session (or a now-offline room).
             if generation != self._session_generation:
                 return
-            guard = {"_require_current": require_current} if self._media_route is not None else {}
+            guard = {"_require_current": require_current} if self._guard_proposal_scope else {}
             record = await self._gate.submit(
                 proposal, room_id=self._context.room_id, capabilities=self._capabilities, **guard
             )
@@ -299,8 +324,20 @@ class DecisionEngine:
                 self._on_record(record)
         except ProposalScopeEnded:
             pass
-        except asyncio.CancelledError:
-            if self._media_route is None or generation == self._session_generation:
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            marker = self._model_scope_cancel
+            if (
+                generation == self._session_generation
+                or marker is None
+                or len(error.args) != 1
+                or error.args[0] is not marker
+                or task is None
+                or task.cancelling() > 1
+            ):
+                # A model can acknowledge an earlier cancellation and then
+                # receive a separate one with the same count. Trust only our
+                # own opaque argument, not an apparent cancellation count.
                 raise
         except Exception as error:
             # Persistence errors are observable to replay/hosting code. No timer

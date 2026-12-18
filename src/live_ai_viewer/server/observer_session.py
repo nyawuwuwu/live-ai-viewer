@@ -285,6 +285,7 @@ class ObserverSession:
             on_record=record,
             media_route=self._media_route,
             on_media_epoch=self._on_media_epoch,
+            guard_proposal_scope=True,
         )
         source: AsyncIterator[LiveEvent] | None = None
         loop = asyncio.get_running_loop()
@@ -364,11 +365,11 @@ class ObserverSession:
         finally:
             if failed or stop == "time_limit":
                 # Revoke on the owner loop before scheduling any cleanup task.
-                engine.revoke_media_scope()
-            elif self._media_route is not None:
-                # EOF or event cap ends media admission and timers synchronously.
+                engine.revoke_proposal_scope()
+            else:
+                # A normal end seals admission, but already scheduled work can finish.
                 engine.seal_input()
-            await self._finish(engine, adapter, source, discard_pending=failed)
+            await self._finish(engine, adapter, source)
         if archive is not None and confirmed_offline is not None:
             if getattr(adapter, "cleanup_not_verified", False) is not False:
                 raise ObserverCleanupError("observer disconnect was not verified")
@@ -395,28 +396,10 @@ class ObserverSession:
         engine: DecisionEngine,
         adapter: LivePlatformAdapter,
         source: AsyncIterator[LiveEvent] | None,
-        *,
-        discard_pending: bool,
     ) -> None:
         async def release() -> None:
             try:
-                try:
-                    if discard_pending:
-                        platform, room_id = self._scope
-                        # Invalidate an in-flight proposal generation on abnormal
-                        # input without inventing a viewer-facing event or record.
-                        await engine.on_event(
-                            RoomStatusEvent(
-                                platform=platform,
-                                room_id=room_id,
-                                ts=0.0,
-                                title="",
-                                host_name="",
-                                is_live=False,
-                            )
-                        )
-                finally:
-                    await engine.close()
+                await engine.close()
             finally:
                 try:
                     if (close := getattr(source, "aclose", None)) is not None:
@@ -430,7 +413,7 @@ class ObserverSession:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                engine.revoke_media_scope()
+                engine.revoke_proposal_scope()
                 cancelled = True
         task.result()
         if cancelled:
