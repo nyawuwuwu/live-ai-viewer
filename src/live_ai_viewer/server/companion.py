@@ -164,16 +164,20 @@ def _prepare_agy_settings(root: Path, base_settings: Path) -> Path:
         return base_settings
 
 
-def sync_workspace_mcp_configs(root: Path) -> None:
+def sync_workspace_mcp_configs(root: Path) -> list[str]:
     """Keep workspace MCP configs aligned with the active Python interpreter and repo root."""
     root_path = Path(root)
     bridge = (root_path / ".deployment" / "watch-mcp.py").resolve()
     if not bridge.is_file():
-        return
+        return []
     py_norm = str(Path(sys.executable)).replace("\\", "/")
     bridge_norm = str(bridge).replace("\\", "/")
     workspace = root_path / "陪看助手"
     try:
+        targets = [workspace / ".agents/mcp_config.json", workspace / ".codex/config.toml"]
+        if any(path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink > 1)
+               for path in targets):
+            return []
         agents_dir = workspace / ".agents"
         agents_dir.mkdir(parents=True, exist_ok=True)
         mcp_json = {
@@ -198,8 +202,9 @@ def sync_workspace_mcp_configs(root: Path) -> None:
             "tool_timeout_sec = 45",
         ]
         (codex_dir / "config.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
-    except OSError:
-        return
+        return [path.relative_to(root_path).as_posix() for path in targets]
+    except (OSError, RuntimeError):
+        return []
 
 
 def installed_cli(kind):

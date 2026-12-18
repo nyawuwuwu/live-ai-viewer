@@ -302,7 +302,7 @@ export class OperatorApi {
     const timer = globalThis.setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, path === '/v1/watch/stop' ? 20000 : 7000)
+    }, path === '/v1/watch/sandbox/chat' ? 55000 : path === '/v1/watch/stop' ? 20000 : 7000)
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',

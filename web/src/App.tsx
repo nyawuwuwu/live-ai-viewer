@@ -5,6 +5,9 @@ import type { ViewerStatus } from './api'
 import { startOperatorStatusFeed } from './operatorStatusFeed'
 import Dashboard from './Dashboard'
 import WatchDesk from './WatchDesk'
+import WatchSandboxStats from './WatchSandboxStats'
+import WatchMcpIntegrations from './WatchMcpIntegrations'
+import './watchTools.css'
 import Integrations from './Integrations'
 import ModelPerception from './ModelPerception'
 import WatchMediaSettings from './WatchMediaSettings'
@@ -257,7 +260,7 @@ export default function App() {
     { id: 'watch', label: '直播陪看', glyph: '◉' },
     { id: 'persona', label: '人设工作室', glyph: '✎' },
     ...tabs.filter(t => t.id !== 'persona').map(t => ({
-      ...t, label: t.id === 'dashboard' ? '模拟概览' : t.id === 'integrations' ? '模拟接入' : t.label
+      ...t, label: t.id === 'dashboard' ? '试聊与统计' : t.id === 'integrations' ? '外部接入' : t.label
     }))
   ] : tabs
   return (
@@ -295,27 +298,19 @@ export default function App() {
           {desktop && <div hidden={tab !== 'watch' && tab !== 'safety'}>
             <WatchDesk api={api} paused={status.safety.paused} budgetOnly={tab === 'safety'}
               onWatch={() => navigate('watch')} onSettings={() => navigate('perception')}
+              onIntegrations={() => navigate('integrations')}
               onRefresh={() => refresh.current()} />
           </div>}
           {desktop && tab === 'persona' && <p className="notice">保存人设后会即时同步到正在陪看的会话，无需重启。</p>}
-          {desktop && ['dashboard', 'integrations'].includes(tab) && <p className="notice">模拟演练区。直播互动与送礼上限请前往「直播陪看」或「安全与预算」。</p>}
-          {tab === 'dashboard' && <Dashboard api={api} status={status} onRefresh={() => refresh.current()} />}
-          {desktop && tab === 'perception' && <>
-            <WatchMediaSettings api={api} onWatch={() => navigate('watch')} />
-            <details className="card">
-              <summary>模拟感知草稿（仅供演练，不影响真实直播陪看）</summary>
-              <ModelPerception api={api} healthy={health === 'ready'} readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />
-            </details>
-          </>}
+          {desktop && tab === 'dashboard' && <WatchSandboxStats api={api} onNavigate={navigate} />}
+          {!desktop && tab === 'dashboard' && <Dashboard api={api} status={status} onRefresh={() => refresh.current()} />}
+          {desktop && tab === 'perception' && <WatchMediaSettings api={api} onWatch={() => navigate('watch')} />}
           {!desktop && tab === 'perception' && <ModelPerception api={api} healthy={health === 'ready'} readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />}
           {tab === 'persona' && <PersonaStudio api={api} desktop={desktop} />}
-          {desktop && tab === 'dashboard' && <details className="card">
-            <summary>模拟规则（仅供演练，不影响直播送礼额度）</summary>
-            <SafetyBudget api={api} healthy={health === 'ready'} readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />
-          </details>}
           {!desktop && tab === 'safety' && <SafetyBudget api={api} healthy={health === 'ready'}
             readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />}
-          {tab === 'integrations' && <Integrations status={status} healthy={health === 'ready'} />}
+          {desktop && tab === 'integrations' && <WatchMcpIntegrations api={api} onWatch={() => navigate('watch')} />}
+          {!desktop && tab === 'integrations' && <Integrations status={status} healthy={health === 'ready'} />}
         </main>
         <footer className="workspace-foot">LIVE AI VIEWER <span>{desktop ? 'AI 观众 · 互动权限由你设置' : '本地模拟 · 不实发'}</span></footer>
       </div>

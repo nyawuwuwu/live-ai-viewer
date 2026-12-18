@@ -11,14 +11,17 @@ import secrets
 import shutil
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from contextlib import suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 
-from .companion import CODEX_MODEL_PRESETS, Companion, discover_agy_models, installed_cli
+from .companion import (
+    CODEX_MODEL_PRESETS, Companion, discover_agy_models, installed_cli,
+    sync_workspace_mcp_configs,
+)
 from .http_api import _bounded_json, _error, _json_body, _while_connected
 from .private_state import assert_private_state_path
 from .watch_api_runner import test_llm_api
@@ -37,6 +40,7 @@ from .watch_media import (
     wav_rms,
 )
 from .watch_personas import PersonaPresetStore
+from .watch_sandbox import SandboxTurn, run_sandbox_turn
 from .watch_sessions import SessionStore, scope_for
 
 MAX_JPEG = 307200
@@ -120,6 +124,11 @@ class Watch:
         self._line_entries: deque[tuple[int, str]] = deque(maxlen=24)
         self._speech_entries: deque[tuple[int, str]] = deque(maxlen=12)
         self.replies = deque(maxlen=30)
+        self.started_at = 0.0
+        self.last_stats = None
+        self._older_replies = Counter()
+        self._speech_count = 0
+        self._session_batteries = 0
         self.version = 0
         self.note = ""
         self.allowed = False
@@ -360,6 +369,7 @@ class Watch:
         if status == "ok" and text:
             if not self.speech or self.speech[-1]["text"] != text:
                 self.speech.append({"text": text, "time": time.strftime("%H:%M:%S")})
+                self._speech_count += 1
                 self.version += 1
                 self._speech_entries.append((self.version, text))
                 self.last_input = time.monotonic()
@@ -509,6 +519,54 @@ class Watch:
                     agent_age=round(now - self.last_read) if self.last_read else None,
                     lines=list(self.lines), replies=list(self.replies))
 
+    def stats_snapshot(self):
+        # Keep today's balance live even while reviewing a previous room.
+        stats = self._session_stats() if self.started_at or not self.last_stats else self.last_stats
+        return {**stats, "outputs": {**stats["outputs"], **self.outputs.settings()}}
+
+    def _session_stats(self):
+        now = time.monotonic()
+        counts = self._older_replies + Counter(r["delivery"] for r in self.replies)
+        statuses = ("submitted", "local", "limited", "blocked", "unknown", "pending")
+        return dict(
+            active=bool(self.started_at), room=self.room, source=self.source, status=self.status,
+            duration_sec=int(now - self.started_at) if self.started_at else 0,
+            version=self.version, last_diff=self.last_diff, line_count=len(self.lines),
+            speech_count=max(self._speech_count, len(self.speech)),
+            reply_counts={"total": counts.total(), **{key: counts[key] for key in statuses}},
+            replies=list(self.replies), session_batteries=self._session_batteries,
+            outputs=dict(chat=self.outputs.chat, gift=self.outputs.gift,
+                         gift_history=list(self.outputs.gift_history), whitelist=list(self.outputs.whitelist)),
+            runner=self.runner.snapshot(),
+            agent_age=round(now - self.last_read) if self.last_read else None,
+        )
+
+    def finish_stats(self):
+        if self.started_at:
+            self.last_stats = dict(self._session_stats(), active=False, status="ended")
+            self.started_at = 0.0
+
+    def mcp_info(self):
+        runtime = self.root / ".runtime"
+        ready = False
+        try:
+            assert_private_state_path(runtime, directory=True)
+            ready = (runtime / "watch-bridge.json").is_file()
+        except (OSError, ValueError):
+            pass
+        runner = bool(self.runner.task)
+        return dict(
+            server_name="live_companion", python_path=Path(sys.executable).as_posix(),
+            bridge_path=(self.root / ".deployment/watch-mcp.py").absolute().as_posix(),
+            tools=["watch_live", "listen_live", "reply_to_live", "gift_to_live"],
+            bridge_ready=ready, source=self.source, status=self.status,
+            watch_active=bool(self.ident and self.source != "login" and self.started_at),
+            watch_id=self.ident, watch_ready=self.ready(), allowed=self.allowed,
+            external_connected=bool(self.client and not runner and self.allowed),
+            runner_active=runner, runner_kind=self.runner.kind if runner else "",
+            agent_age=round(time.monotonic() - self.last_read) if self.last_read else None,
+        )
+
     async def start(self, data: dict):
         source = data.get("source")
         if source not in INPUTS:
@@ -541,6 +599,9 @@ class Watch:
             self.runner = Companion(self.root, self.sessions)
             self.source, self.room, self.note = source, room, note
             self.ident = secrets.token_urlsafe(18)
+            self.started_at = time.monotonic() if source != "login" else 0.0
+            self._older_replies.clear()
+            self._speech_count = self._session_batteries = 0
             self.version = self.last_reply = 0
             self.replies.clear()
             self.outputs.reset()
@@ -636,6 +697,7 @@ class Watch:
                 self.outputs.disable()
                 self.permissions()
             else:
+                self.finish_stats()
                 self.clear_input()
                 self.authorize(False)
                 self.status = result
@@ -644,6 +706,7 @@ class Watch:
         async with self.lock:
             if ident is not None and ident != self.ident:
                 return
+            self.finish_stats()
             self.authorize(False)
             self.clear_input()
             self.status = "stopping"
@@ -739,6 +802,8 @@ class Watch:
                 self._recent_self_chats.append((now, text))
                 row = {"text": text, "time": time.strftime("%H:%M:%S"),
                        "version": turn[0], "delivery": "local"}
+                if len(self.replies) == self.replies.maxlen:
+                    self._older_replies[self.replies[0]["delivery"]] += 1
                 self.replies.append(row)
                 if not d.chat:
                     return {"saved": True, "sent": False}
@@ -769,6 +834,8 @@ class Watch:
             finally:
                 d.settle(ticket, result)
                 d.record_gift(name, unit, quantity, result)
+                if result != "blocked":
+                    self._session_batteries += unit * quantity
                 d.notice = f"{name} × {quantity} · {unit * quantity} 电池 · " + {
                     "blocked": "未点击，额度已释放", "submitted": "已点击，已占用额度，请以平台为准",
                     "unknown": "结果未知，保留额度并停用送礼",
@@ -921,7 +988,37 @@ class Desktop:
 
         @app.get("/v1/watch/media")
         async def get_media():
-            return _bounded_json(watch.media.public_dict())
+            settings = watch.media.get()
+            return _bounded_json(dict(settings.public_dict(), llm_api_ready=llm_api_configured(settings)))
+
+        @app.post("/v1/watch/sandbox/chat")
+        async def sandbox_chat(request: Request):
+            data = await _json_body(request, maximum=32768)
+            try:
+                turn = SandboxTurn.model_validate(data)
+                persona = turn.resolve(lambda: console.persona(owner), watch.personas.list)
+            except ValueError:
+                return _error(400, "invalid_sandbox_request")
+            except LookupError:
+                return _error(404, "preset_not_found")
+            result = await _while_connected(request, run_sandbox_turn(turn, persona, watch.media.get()))
+            return _bounded_json(result)
+
+        @app.get("/v1/watch/stats")
+        async def stats():
+            return _bounded_json(watch.stats_snapshot(), maximum=131072)
+
+        @app.get("/v1/watch/mcp-info")
+        async def mcp_info():
+            return _bounded_json(watch.mcp_info())
+
+        @app.post("/v1/watch/mcp-sync")
+        async def mcp_sync(request: Request):
+            await _json_body(request, empty=True)
+            files = sync_workspace_mcp_configs(self.root)
+            if not files:
+                return _error(500, "mcp_sync_failed")
+            return _bounded_json({"synced": True, "files": files})
 
         @app.post("/v1/watch/media")
         async def update_media(request: Request):
