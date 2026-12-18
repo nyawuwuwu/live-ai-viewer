@@ -47,7 +47,7 @@ def pinned_io(monkeypatch):
     sdk = pytest.importorskip("blivedm")
     aiohttp = pytest.importorskip("aiohttp")
     from blivedm.clients.open_live import END_URL, START_URL
-    from blivedm.clients.ws_base import Operation, ProtoVer
+    from blivedm.clients.ws_base import Operation
 
     try:
         provenance = distribution("blivedm").read_text("direct_url.json")
@@ -112,6 +112,8 @@ def pinned_io(monkeypatch):
             no_network()
 
     class _LocalSink:
+        closed = False
+
         async def send_bytes(self, _ignored):
             pass
 
@@ -122,9 +124,9 @@ def pinned_io(monkeypatch):
         await self._on_ws_connect()
 
         async def auth(code):
-            await self._parse_business_message(
-                SimpleNamespace(operation=Operation.AUTH_REPLY), json.dumps({"code": code}).encode()
-            )
+            await self._on_ws_message(aiohttp.WSMessage(
+                aiohttp.WSMsgType.BINARY, self._make_packet({"code": code}, Operation.AUTH_REPLY), "",
+            ))
 
         async def emit(tag, name, timestamp, *, room=_ROOM):
             data = dict(
@@ -137,10 +139,14 @@ def pinned_io(monkeypatch):
                 data["msg"] = "小橘，离线测试样本。"
             else:
                 data["title"] = "synthetic fixture"
-            await self._parse_business_message(
-                SimpleNamespace(operation=Operation.SEND_MSG_REPLY, ver=ProtoVer.NORMAL),
-                json.dumps({"cmd": f"LIVE_OPEN_PLATFORM_{tag}", "data": data}).encode(),
-            )
+            from blivedm.clients.ws_base import HEADER_STRUCT, ProtoVer
+
+            payload = json.dumps({"cmd": f"LIVE_OPEN_PLATFORM_{tag}", "data": data}).encode()
+            packet = HEADER_STRUCT.pack(
+                HEADER_STRUCT.size + len(payload), HEADER_STRUCT.size,
+                ProtoVer.NORMAL, Operation.SEND_MSG_REPLY, 1,
+            ) + payload
+            await self._on_ws_message(aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, packet, ""))
 
         try:
             # A Boolean is accepted as 0 by Python equality; the project wrapper

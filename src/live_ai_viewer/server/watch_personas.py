@@ -1,0 +1,166 @@
+"""Private custom persona preset library for desktop watch sessions."""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+
+from .private_state import PrivateStateError, assert_private_state_path
+
+MAX_CUSTOM_PERSONAS = 32
+MAX_LABEL_CHARS = 64
+MAX_NAME_CHARS = 128
+MAX_INSTRUCTIONS_BYTES = 4096
+_ID_RE = re.compile(r"^p-[a-f0-9]{12}$")
+
+
+def valid_preset_id(value: object) -> str:
+    if isinstance(value, str) and _ID_RE.fullmatch(value):
+        return value
+    raise ValueError("invalid persona preset id")
+
+
+def _clean_single_line(value: object, max_chars: int) -> str:
+    if not isinstance(value, str) or any(ord(ch) < 32 for ch in value):
+        raise ValueError("invalid text")
+    trimmed = value.strip()
+    if not trimmed or len(trimmed) > max_chars:
+        raise ValueError("invalid text length")
+    return trimmed
+
+
+def _clean_instructions(value: object) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError("invalid instructions")
+    if not value.strip() or len(value.encode("utf-8")) > MAX_INSTRUCTIONS_BYTES:
+        raise ValueError("instructions empty or exceeds byte limit")
+    return value
+
+
+class PersonaPresetStore:
+    """Thread-safe private store for user-saved custom watch personas."""
+
+    def __init__(self, root: Path) -> None:
+        self.path = Path(root) / ".runtime/data/watch-persona-presets.json"
+        self._lock = threading.Lock()
+        self._memory: dict[str, dict[str, object]] = {}
+
+    def _can_access_disk(self, *, create: bool = False) -> bool:
+        parent = self.path.parent
+        if not parent.exists():
+            return False
+        try:
+            assert_private_state_path(parent, directory=True)
+            if self.path.exists():
+                if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_nlink != 1:
+                    return False
+                assert_private_state_path(self.path, directory=False)
+            elif not create:
+                return False
+        except (PrivateStateError, OSError, ValueError):
+            return False
+        return True
+
+    def _load_locked(self) -> None:
+        if not self._can_access_disk(create=False):
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(raw, list):
+            return
+        loaded: dict[str, dict[str, object]] = {}
+        for item in raw[:MAX_CUSTOM_PERSONAS]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                pid = valid_preset_id(item.get("id"))
+                name = _clean_single_line(item.get("name"), MAX_NAME_CHARS)
+                label = _clean_single_line(item.get("label") or name[:MAX_LABEL_CHARS], MAX_LABEL_CHARS)
+                instructions = _clean_instructions(item.get("instructions"))
+            except ValueError:
+                continue
+            ts_raw = item.get("updated_at")
+            ts = float(ts_raw) if isinstance(ts_raw, (int, float)) else 0.0
+            loaded[pid] = {
+                "id": pid,
+                "label": label,
+                "name": name,
+                "instructions": instructions,
+                "updated_at": ts,
+            }
+        self._memory = loaded
+
+    def _ordered_locked(self) -> list[dict[str, object]]:
+        return sorted(
+            (dict(entry) for entry in self._memory.values()),
+            key=lambda entry: float(entry.get("updated_at", 0.0)),
+            reverse=True,
+        )
+
+    def _save_locked(self) -> None:
+        if not self._can_access_disk(create=True):
+            return
+        temp = self.path.parent / f"watch-personas-{secrets.token_hex(8)}.new"
+        try:
+            with temp.open("x", encoding="utf-8") as handle:
+                json.dump(self._ordered_locked(), handle, ensure_ascii=True, separators=(",", ":"))
+            temp.replace(self.path)
+            assert_private_state_path(self.path, directory=False)
+        except (PrivateStateError, OSError, ValueError):
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+    def list(self) -> list[dict[str, object]]:
+        with self._lock:
+            self._load_locked()
+            return self._ordered_locked()
+
+    def save(
+        self,
+        *,
+        name: object,
+        instructions: object,
+        label: object = "",
+        preset_id: object = "",
+    ) -> dict[str, object]:
+        clean_name = _clean_single_line(name, MAX_NAME_CHARS)
+        clean_instructions = _clean_instructions(instructions)
+        if label is None or (isinstance(label, str) and not label.strip()):
+            clean_label = _clean_single_line(clean_name[:MAX_LABEL_CHARS], MAX_LABEL_CHARS)
+        else:
+            clean_label = _clean_single_line(label, MAX_LABEL_CHARS)
+        if preset_id is None or (isinstance(preset_id, str) and not preset_id.strip()):
+            pid = f"p-{secrets.token_hex(6)}"
+        else:
+            pid = valid_preset_id(preset_id)
+
+        with self._lock:
+            self._load_locked()
+            if pid not in self._memory and len(self._memory) >= MAX_CUSTOM_PERSONAS:
+                raise RuntimeError("limit_reached")
+            entry: dict[str, object] = {
+                "id": pid,
+                "label": clean_label,
+                "name": clean_name,
+                "instructions": clean_instructions,
+                "updated_at": round(time.time(), 3),
+            }
+            self._memory[pid] = entry
+            self._save_locked()
+            return dict(entry)
+
+    def delete(self, preset_id: str) -> bool:
+        pid = valid_preset_id(preset_id)
+        with self._lock:
+            self._load_locked()
+            if pid not in self._memory:
+                return False
+            del self._memory[pid]
+            self._save_locked()
+            return True

@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import wave
+from copy import copy
 from dataclasses import replace
 
 import httpx
@@ -15,11 +16,16 @@ from live_ai_viewer.core.events import (
     AsrTranscriptEvent,
     AudioClipEvent,
     ChatMessageEvent,
+    GiftEvent,
+    MembershipEvent,
+    SuperChatEvent,
     VisionFrameEvent,
 )
 from live_ai_viewer.decision.capabilities import resolve_media_route
 from live_ai_viewer.decision.llm_client import DecisionInput, FakeLLMClient, create_llm_client
 from live_ai_viewer.decision.persona import Persona
+from live_ai_viewer.perception.base import PerceptionPayload
+from live_ai_viewer.perception.decision_media import CapturedPerception, MediaEpoch, SessionMedia
 
 _PERSONA = Persona("Demo", "Quiet and concise.")
 _SCOPE = {"platform": "mock", "room_id": "test-room", "ts": 10}
@@ -258,7 +264,8 @@ async def test_openai_asr_fallback_attaches_vision_never_wav_and_needs_text_for_
     )
     assert await client.propose(request) == SilenceProposal(reason="invalid_decision_input")
     transcript = AsrTranscriptEvent(**_SCOPE, text="合成转写", ts_start=8, ts_end=10)
-    assert isinstance(await client.propose(replace(request, delta=(transcript,))), MessageProposal)
+    paired = replace(request, delta=(transcript,))._with_asr_frame(transcript, _frame())
+    assert isinstance(await client.propose(paired), MessageProposal)
     assert len(seen) == 1
 
 
@@ -444,14 +451,16 @@ async def test_direct_provider_only_attaches_nonfuture_fresh_frames(mode):
             **(_SCOPE | {"ts": 100}), text="本次语音转写", ts_start=98, ts_end=100
         )
     for frame_ts in (1, 101, 96, 100):
+        frame = _frame(ts=frame_ts)
+        request = DecisionInput(
+            "perception_speech",
+            trigger_event=transcript,
+            audio_clip=clip,
+            vision_frame=frame,
+            room_scope=("mock", "test-room"),
+        )
         result = await client.propose(
-            DecisionInput(
-                "perception_speech",
-                trigger_event=transcript,
-                audio_clip=clip,
-                vision_frame=_frame(ts=frame_ts),
-                room_scope=("mock", "test-room"),
-            )
+            request if transcript is None else request._with_asr_frame(transcript, frame)
         )
         assert isinstance(result, MessageProposal)
     required = ["text", "input_audio"] if omni else ["text"]
@@ -479,3 +488,336 @@ async def test_omni_text_trigger_during_quiet_does_not_include_image(fallback):
     result = await client.propose(DecisionInput("mention", _chat(), vision_frame=_frame()))
     assert isinstance(result, MessageProposal)
     assert len(replies) == 1
+
+
+def _image_parts(req, provider):
+    body = json.loads(req.content)
+    if provider == "openai_compat":
+        content = body["messages"][1]["content"]
+        if isinstance(content, str):
+            return ["text"]
+        return [part["type"] for part in content]
+    return [
+        "text" if "text" in part else part["inlineData"]["mimeType"]
+        for part in body["contents"][0]["parts"]
+    ]
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.asyncio
+async def test_empty_heartbeat_or_frame_only_never_opens_asr_wire(provider):
+    def handler(_):
+        pytest.fail("standalone frame or empty heartbeat cannot reach the provider")
+
+    client = _offline(
+        handler,
+        config=_config(
+            provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+            supports_vision=True,
+        ),
+        perception=PerceptionConfig(mode="asr_plus_vision", vision_enabled=True),
+    )
+    room = ("mock", "test-room")
+    frame = _frame()
+    for request in (
+        DecisionInput("heartbeat", room_scope=room),
+        DecisionInput("heartbeat", vision_frame=frame, room_scope=room),
+        DecisionInput("heartbeat", room_scope=room, recent=(frame, _chat(is_self=True))),
+        DecisionInput("speech", trigger_event=frame, room_scope=room),
+        DecisionInput("speech", vision_frame=frame, room_scope=room),
+    ):
+        assert await client.propose(request) == SilenceProposal(reason="invalid_decision_input")
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.asyncio
+async def test_asr_provider_uses_only_current_exact_local_pair_and_keeps_text(provider):
+    packets = []
+
+    def handler(req):
+        packets.append(_image_parts(req, provider))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    client = _offline(
+        handler,
+        config=_config(
+            provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+            supports_vision=True,
+        ),
+        perception=PerceptionConfig(
+            mode="asr_plus_vision", vision_enabled=True, frame_interval_sec=2,
+        ),
+    )
+    chat = _chat(ts=103)
+    frame = _frame(ts=98)
+    speech = AsrTranscriptEvent(**(_SCOPE | {"ts": 100}), text="合成语音", ts_start=98, ts_end=100)
+    plain = DecisionInput("mention", chat, vision_frame=frame, room_scope=("mock", "test-room"))
+    same_request = replace(plain, delta=(speech,))._with_asr_frame(speech, frame)
+    for request in (
+        plain,
+        replace(plain, vision_frame=_frame(ts=1)),
+        replace(plain, recent=(speech,)),
+        replace(plain, delta=(speech,)),
+        replace(plain, trigger_event=speech),
+        replace(same_request, delta=(), recent=(speech,)),
+        replace(same_request, delta=(speech.model_copy(),)),
+        replace(same_request, vision_frame=frame.model_copy()),
+        replace(same_request, room_scope=None),
+        copy(same_request),
+        replace(same_request),
+        same_request._with_asr_frame(speech, _frame(ts=95)),
+        same_request._with_asr_frame(speech, _frame(ts=101)),
+        same_request._with_asr_frame(speech, _frame(ts=98, room_id="other")),
+    ):
+        assert isinstance(await client.propose(request), MessageProposal)
+    assert packets == [["text"]] * 14
+    assert isinstance(await client.propose(same_request), MessageProposal)
+    assert packets[-1] == ["text", "image/jpeg" if provider == "gemini_native" else "image_url"]
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.asyncio
+async def test_actual_selected_frame_requires_visible_current_text_in_final_prompt(provider, fallback):
+    packets = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        if provider == "openai_compat":
+            content = body["messages"][1]["content"]
+            prompt = content if isinstance(content, str) else content[0]["text"]
+        else:
+            prompt = body["contents"][0]["parts"][0]["text"]
+        packets.append((_image_parts(req, provider), json.loads(prompt.splitlines()[1])))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    config = PerceptionConfig(
+        mode="omni_direct" if fallback else "asr_plus_vision",
+        vision_enabled=True,
+        fallback_to_asr=fallback,
+    )
+    llm = _config(
+        provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+        supports_vision=True,
+    )
+    client = _offline(handler, config=llm, perception=config)
+    scope = ("mock", "test-room")
+    route = resolve_media_route(config, llm.capabilities)
+    real_chat = _chat(ts=104, text="当前普通追聊")
+    prior = AsrTranscriptEvent(**_SCOPE, text="过去附近有合法文字", ts_start=8, ts_end=10)
+
+    def select(transcript_text, event=None):
+        # Use the real capture offer and one-use dispatch slot, not a forged marker.
+        scope_epoch = MediaEpoch(scope, started_at=100)
+        transcript = AsrTranscriptEvent(**_SCOPE, text=transcript_text, ts_start=8, ts_end=10)
+        media = CapturedPerception(
+            scope_epoch, 104, 1,
+            PerceptionPayload(transcript=transcript, vision_frame=_frame(ts=9)),
+        )
+        slot, accepted = SessionMedia(scope_epoch, route).offer(media, now=104)
+        request = DecisionInput(
+            "heartbeat" if event is None else "mention", event, room_scope=scope
+        )
+        _, selected = slot.take_for(request, request_epoch=scope_epoch, now=104.25)
+        assert selected is not None
+        assert (selected.vision_frame is None) == (accepted is None)
+        return selected
+
+    for text in (" " * 320 + "语", " " * 400 + "语", "\u200b" * 320 + "语"):
+        paired_but_invisible = select(text)
+        for request in (paired_but_invisible, replace(paired_but_invisible, recent=(prior,))):
+            assert isinstance(await client.propose(request), SilenceProposal)
+        assert packets == []
+
+    speech_visible = select(" " * 319 + "语")
+    tail = (_chat(ts=104, text=" ", is_self=True),) * 16
+    assert isinstance(await client.propose(
+        replace(speech_visible, delta=(*speech_visible.delta, *tail), recent=(prior,))
+    ), SilenceProposal)
+    assert packets == []
+
+    with_chat = select(" " * 400 + "语", real_chat)
+    assert isinstance(await client.propose(with_chat), MessageProposal)
+    assert packets[-1][0] == ["text"]
+    assert packets[-1][1]["trigger_event"]["text"] == "当前普通追聊"
+    assert packets[-1][1]["delta"] == []
+
+    assert isinstance(await client.propose(
+        DecisionInput("mention", real_chat, recent=(prior,), room_scope=scope)
+    ), MessageProposal)
+    assert packets[-1][0] == ["text"]
+
+    assert speech_visible.vision_frame is not None
+    # Make the complete bounded request first, then stamp at trusted selection.
+    # Replacing an already selected request must not inherit image evidence.
+    selected_speech = speech_visible.delta[0]
+    assert type(selected_speech) is AsrTranscriptEvent
+    inside_last_slot = replace(
+        speech_visible, delta=(*speech_visible.delta, *tail[:-1])
+    )._with_asr_frame(selected_speech, speech_visible.vision_frame)
+    assert isinstance(await client.propose(inside_last_slot), MessageProposal)
+    assert packets[-1][0] == ["text", "image/jpeg" if provider == "gemini_native" else "image_url"]
+    assert packets[-1][1]["delta"][0]["text"].strip() == "语"
+    assert len(packets) == 3
+
+
+def _offer_asr_fixture(route, text, event=None):
+    scope = ("mock", "test-room")
+    epoch = MediaEpoch(scope, started_at=100)
+    sentence = AsrTranscriptEvent(**_SCOPE, text=text, ts_start=8, ts_end=10)
+    capture = CapturedPerception(
+        epoch, 104, 1, PerceptionPayload(transcript=sentence, vision_frame=_frame(ts=9))
+    )
+    slot, accepted = SessionMedia(epoch, route).offer(capture, now=104)
+    kind = "heartbeat" if event is None else "mention"
+    _, request = slot.take_for(DecisionInput(kind, event, room_scope=scope), request_epoch=epoch, now=104)
+    assert request is not None
+    assert (request.vision_frame is None) == (accepted is None)
+    return request
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.parametrize(
+    "nonbase",
+    ["\ufe0f", "\u034f", "\u0301", "\u200b", "\u2060", "\u115f", "\u1160", "\u3164",
+     "\uffa0", "\u2800", "\u3000", "\U00013441", "\U00013442"],
+    ids=lambda char: f"U+{ord(char):04X}",
+)
+@pytest.mark.asyncio
+async def test_asr_nonbase_prefix_never_wakes_model_or_pairs_jpeg(provider, nonbase):
+    packets = []
+
+    def handler(req):
+        packets.append(_image_parts(req, provider))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    cfg = PerceptionConfig(mode="asr_plus_vision", vision_enabled=True)
+    llm = _config(
+        provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+        supports_vision=True,
+    )
+    client = _offline(handler, config=llm, perception=cfg)
+    route = resolve_media_route(cfg, llm.capabilities)
+    # The one genuine base letter is beyond the actual 320-codepoint projection.
+    text = nonbase * 320 + "语"
+    discarded = _offer_asr_fixture(route, text)
+    assert discarded.vision_frame is None and discarded.delta == ()
+    assert isinstance(await client.propose(discarded), SilenceProposal)
+    # Defense in depth: the HTTP client also revalidates the projected source
+    # even if a trusted future selector stamps a malformed typed observation.
+    bare = AsrTranscriptEvent(**_SCOPE, text=text, ts_start=8, ts_end=10)
+    forged_fixture = replace(discarded, trigger_event=bare)._with_asr_frame(bare, _frame())
+    assert isinstance(await client.propose(forged_fixture), SilenceProposal)
+    assert packets == []
+    assert isinstance(
+        await client.propose(_offer_asr_fixture(route, text, _chat(ts=104, text="真实当前聊天"))),
+        MessageProposal,
+    )
+    assert packets == [["text"]]
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.asyncio
+async def test_asr_base_characters_keep_accents_and_multiscript_content(provider):
+    packets = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        content = (
+            body["messages"][1]["content"][0]["text"] if provider == "openai_compat"
+            else body["contents"][0]["parts"][0]["text"]
+        )
+        packets.append((json.loads(content.splitlines()[1])["delta"][0]["text"], _image_parts(req, provider)))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    cfg = PerceptionConfig(mode="asr_plus_vision", vision_enabled=True)
+    llm = _config(
+        provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+        supports_vision=True,
+    )
+    client = _offline(handler, config=llm, perception=cfg)
+    route = resolve_media_route(cfg, llm.capabilities)
+    real_transcripts = (
+        "cafe\u0301", "é", "نَعَمْ", "नमस्ते", "한글 답변", "日本語", "中文", "๓",
+        "\ufe0f" * 319 + "语", "\u115fᄀ", "Ａ",
+    )
+    for transcript in real_transcripts:
+        assert isinstance(
+            await client.propose(_offer_asr_fixture(route, transcript)), MessageProposal,
+        )
+    expect = ["text", "image/jpeg" if provider == "gemini_native" else "image_url"]
+    assert packets == [(text, expect) for text in real_transcripts]
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.asyncio
+async def test_asr_nonbase_still_allows_current_director_and_superchat_text(provider, fallback):
+    packets = []
+
+    def handler(req):
+        packets.append(_image_parts(req, provider))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    cfg = PerceptionConfig(
+        mode="omni_direct" if fallback else "asr_plus_vision",
+        fallback_to_asr=fallback, vision_enabled=True,
+    )
+    llm = _config(
+        provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+        supports_vision=True,
+    )
+    client = _offline(handler, config=llm, perception=cfg)
+    route = resolve_media_route(cfg, llm.capabilities)
+    invisible = "\ufe0f" * 320 + "语"
+    weak = _offer_asr_fixture(route, invisible)
+    assert isinstance(await client.propose(weak), SilenceProposal)
+    assert packets == []
+    director = replace(weak, trigger_reason="human_steer", human_instruction="看看刚才文字")
+    superchat = SuperChatEvent(
+        **(_SCOPE | {"ts": 104}), user_id="synthetic", username="fixture",
+        amount_cents=1, currency="CNY", message="合成文字追问",
+    )
+    for current in (director, _offer_asr_fixture(route, invisible, superchat)):
+        assert isinstance(await client.propose(current), MessageProposal)
+    assert packets == [["text"], ["text"]]
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "gemini_native"])
+@pytest.mark.asyncio
+async def test_current_structured_social_observations_remain_text_only_without_pair(provider):
+    appearances = []
+
+    def handler(req):
+        appearances.append(_image_parts(req, provider))
+        return (_gemini_reply if provider == "gemini_native" else _openai_reply)()
+
+    client = _offline(
+        handler,
+        config=_config(
+            provider, base_url=None if provider == "gemini_native" else "http://127.0.0.1:8097/v1",
+            supports_vision=True,
+        ),
+        perception=PerceptionConfig(mode="asr_plus_vision", vision_enabled=True),
+    )
+    scope = ("mock", "test-room")
+    events = (
+        GiftEvent(
+            **_SCOPE, user_id="fixture", username="fixture",
+            gift_id="paper", gift_name="纸星", count=1,
+            total_amount_cents=0, currency="CNY", is_free=True,
+        ),
+        MembershipEvent(
+            **_SCOPE, user_id="fixture", username="fixture", tier_name="合成", tier_level=1, count=1,
+        ),
+    )
+    for event in events:
+        for request in (
+            DecisionInput("social", event, vision_frame=_frame(), room_scope=scope),
+            DecisionInput("heartbeat", delta=(event,), vision_frame=_frame(), room_scope=scope),
+        ):
+            assert isinstance(await client.propose(request), MessageProposal)
+        assert await client.propose(
+            DecisionInput("heartbeat", recent=(event,), vision_frame=_frame(), room_scope=scope)
+        ) == SilenceProposal(reason="invalid_decision_input")
+    assert appearances == [["text"]] * 4

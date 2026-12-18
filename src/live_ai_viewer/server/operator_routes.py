@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from hmac import compare_digest
 from typing import TYPE_CHECKING, Annotated
 
@@ -19,6 +20,12 @@ from .http_api import (
     _LoopbackBoundary,
     _while_connected,
 )
+from .manual_battery_value import (
+    MAX_NOTE_BODY,
+    MAX_NOTE_RESPONSE,
+    manual_battery_note,
+    read_manual_battery,
+)
 from .operator_console import (
     OperatorConsole,
     OperatorStorageError,
@@ -26,6 +33,7 @@ from .operator_console import (
     Provider,
     Revision,
 )
+from .unknown_review import UnknownReviewStorageError
 
 if TYPE_CHECKING:
     from .rule_reload import OwnerRuleReload
@@ -55,6 +63,8 @@ def install_operator_routes(
     *,
     operator_token: str,
     rule_reload: OwnerRuleReload | None = None,
+    mount_manual_battery_note: bool = False,
+    on_persona_saved: Callable[[dict[str, object]], None] | None = None,
 ) -> None:
     """Attach only to the authenticated mock app, never to the agent RPC route."""
     console.protect_owner_token(operator_token)
@@ -71,6 +81,10 @@ def install_operator_routes(
     async def draft_unavailable(_: Request, __: OperatorStorageError) -> Response:
         return _error(503, "operator_draft_storage_unavailable")
 
+    @app.exception_handler(UnknownReviewStorageError)
+    async def review_unavailable(_: Request, __: UnknownReviewStorageError) -> Response:
+        return _error(503, "operator_review_storage_unavailable")
+
     if rule_reload is not None:
         @app.post("/v1/operator/reload-config")
         async def reload_config(request: Request) -> Response:
@@ -84,6 +98,27 @@ def install_operator_routes(
             status, response = rule_reload.apply(result, operator_token=operator_token)
             return _bounded_json(response, status_code=status)
 
+    if mount_manual_battery_note:
+        # Scope and storage live in these operator routes. No reference in console export,
+        # room/session snapshots, notification callbacks, or the money/approval ledger.
+        note = manual_battery_note()
+
+        @app.get("/v1/operator/manual-battery-note")
+        async def get_manual_battery_note(request: Request) -> Response:
+            await _json_body(request, empty=True, maximum=MAX_NOTE_BODY)
+            console.authorize_human(operator_token)
+            return _bounded_json(note, maximum=MAX_NOTE_RESPONSE)
+
+        @app.put("/v1/operator/manual-battery-note")
+        async def put_manual_battery_note(request: Request) -> Response:
+            nonlocal note
+            battery = await read_manual_battery(request)
+            if await request.is_disconnected():
+                raise _BadRequest(499, "client_disconnected")
+            console.authorize_human(operator_token)
+            note = manual_battery_note(battery)
+            return _bounded_json(note, maximum=MAX_NOTE_RESPONSE)
+
     @app.get("/v1/persona")
     async def persona() -> Response:
         return _bounded_json(console.persona(operator_token))
@@ -91,7 +126,10 @@ def install_operator_routes(
     @app.put("/v1/persona")
     async def save_persona(request: Request) -> Response:
         draft = _PersonaUpdate.model_validate(await _json_body(request, maximum=32_768))
-        return _bounded_json(console.save_persona(operator_token, draft))
+        saved = console.save_persona(operator_token, draft)
+        if on_persona_saved is not None:
+            on_persona_saved(saved)
+        return _bounded_json(saved)
 
     @app.post("/v1/persona/preview")
     async def preview(request: Request) -> Response:
@@ -134,4 +172,7 @@ def install_operator_routes(
     @app.post("/v1/safety/unknown/acknowledge")
     async def acknowledge(request: Request) -> Response:
         item = _Ack.model_validate(await _json_body(request))
-        return _bounded_json(await console.acknowledge(operator_token, item.execution_id))
+        result = await _while_connected(
+            request, console.acknowledge(operator_token, item.execution_id), disconnect_first=True
+        )
+        return _bounded_json(result)

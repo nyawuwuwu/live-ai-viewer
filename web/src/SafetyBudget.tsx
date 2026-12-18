@@ -1,9 +1,11 @@
 import { useCallback, useState, type FormEvent } from 'react';
 import type { OperatorApi } from './api';
+import OperatorManualBatteryNote, { type OperatorNoteHealth } from './OperatorManualBatteryNote';
 import {
   Field, friendlyError, LoadingOrError, SaveStatus, usePanelData,
 } from './operatorForms';
 import { decimalValue, exactUnits, integerValue, utf8Length } from './operatorFormValues';
+import { decodeReviewSnapshot, validSeenTime, type Unknown } from './operatorUnknownReview';
 
 type ExecutionMode = 'proposal_only' | 'dry_run';
 type Rules = {
@@ -29,18 +31,6 @@ type Gift = {
   allowlisted: boolean;
 };
 type Catalog = { platform: 'mock'; persistence: 'process_only'; gifts: Gift[] };
-type Unknown = {
-  execution_id: string;
-  proposal_type: 'send_gift' | 'send_message' | 'silence';
-  status: 'UNKNOWN_TIMEOUT';
-  created_at: number;
-  reserved_amount_cents: number;
-  currency: string | null;
-  manual_review_required: true;
-  retry_allowed: false;
-  seen_locally_at: number | null;
-};
-
 const amountFields = [
   ['max_single_gift_amount_cents', '单笔礼物上限（分）', true, 0],
   ['max_daily_gift_amount_cents', '每日礼物额度（分）', true, 0],
@@ -100,7 +90,7 @@ function RecordTime({ timestamp }: { timestamp: number }) {
 
 function UnknownRecords({ api }: { api: OperatorApi }) {
   const load = useCallback(
-    (signal: AbortSignal) => api.get<{ records: Unknown[]; persistence: 'process_only' }>('/v1/safety/review', signal),
+    async (signal: AbortSignal) => decodeReviewSnapshot(await api.get<unknown>('/v1/safety/review', signal)),
     [api],
   );
   const { state, reload } = usePanelData(load);
@@ -108,21 +98,23 @@ function UnknownRecords({ api }: { api: OperatorApi }) {
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [seen, setSeen] = useState<Record<string, number>>({});
   async function markSeen(executionId: string) {
-    if (busyId !== null) return;
+    if (busyId !== null || state.kind !== 'ready') return;
+    const persistence = state.value.persistence;
     setBusyId(executionId);
     setToast('');
     setError('');
     try {
-      const result = await api.post<Pick<Unknown, 'execution_id' | 'seen_locally_at' | 'manual_review_required' | 'retry_allowed'>>(
+      const result = await api.post<Pick<Unknown, 'execution_id' | 'seen_locally_at'
+        | 'manual_review_required' | 'retry_allowed'> & { persistence: typeof persistence }>(
         '/v1/safety/unknown/acknowledge', { execution_id: executionId },
       );
       const timestamp = result.seen_locally_at;
-      if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || result.execution_id !== executionId
-          || result.manual_review_required !== true || result.retry_allowed !== false) throw new Error('Unconfirmed review acknowledgement');
-      setSeen((old) => ({ ...old, [executionId]: timestamp }));
-      setToast('已标为本地查看。不代表结果已确认，保留额度没有变化。');
+      if (!validSeenTime(timestamp) || result.execution_id !== executionId || result.persistence !== persistence
+        || result.manual_review_required !== true || result.retry_allowed !== false)
+        throw new Error('Unconfirmed review acknowledgement');
+      reload(); // The shown marker comes from current scoped audit data, not an optimistic overlay.
+      setToast('已收到查看回执。以当前列表显示为准。');
     } catch (issue) {
       setError(friendlyError(issue, true));
     } finally {
@@ -135,12 +127,18 @@ function UnknownRecords({ api }: { api: OperatorApi }) {
       <div className="section-header">
         <h2 id="unknown-heading">结果未知 · 人工核对</h2>
         {state.kind === 'ready' && (
-          <button type="button" className="button secondary" disabled={busyId !== null} onClick={() => { setSeen({}); setToast(''); setError(''); reload(); }}>刷新记录</button>
+          <button type="button" className="button secondary" disabled={busyId !== null} onClick={() => { setToast(''); setError(''); reload(); }}>刷新记录</button>
         )}
       </div>
       <p className="muted">
-        请凭执行编号对照你自己的记录。可以标为本地已查看，但该标记在重启后清除，不会确认结果、释放额度或重试。
+        列表优先显示未查看记录，最多 20 条。请凭执行编号对照你自己的记录。已查看只记录查看时间，不会确认结果、释放额度或重试。
+        {state.kind === 'ready' && (state.value.persistence === 'private_local_audit'
+          ? ' 继续使用同一原审计文件与本机数据目录重启后，仍可看到原记录的查看标记。'
+          : ' 当前服务不提供持久查看标记。')}
       </p>
+      {state.kind === 'ready' && state.value.has_more_unreviewed === true && (
+        <p className="notice" role="status">还有未查看的记录，标为已查看后可见下一条。</p>
+      )}
       {toast && <p role="status" className="notice">{toast}</p>}
       {error && <p role="alert" className="notice error">{error}</p>}
       <LoadingOrError state={state} reload={reload} />
@@ -149,7 +147,7 @@ function UnknownRecords({ api }: { api: OperatorApi }) {
           ? <p className="notice">当前 Mock 房间没有待核对记录。</p>
           : <ul className="grid gap-3">
               {state.value.records.map((row) => {
-                const viewed = Object.prototype.hasOwnProperty.call(seen, row.execution_id) ? seen[row.execution_id] : row.seen_locally_at;
+                const viewed = row.seen_locally_at;
                 return <li key={row.execution_id} className="border border-current/15 rounded-md p-3">
                   <span className="tag">结果未知</span>{' '}
                   <strong>{row.proposal_type === 'send_gift' ? '礼物建议' : row.proposal_type === 'send_message' ? '消息建议' : '静默建议'}</strong>
@@ -358,7 +356,7 @@ function GiftAllowlist({ api }: { api: OperatorApi }) {
   );
 }
 
-export default function SafetyBudget({ api }: { api: OperatorApi }) {
+export default function SafetyBudget({ api, ...noteHealth }: { api: OperatorApi } & OperatorNoteHealth) {
   const load = useCallback((signal: AbortSignal) => api.get<Rules>('/v1/settings', signal), [api]);
   const { state, reload } = usePanelData(load);
   return (
@@ -371,6 +369,7 @@ export default function SafetyBudget({ api }: { api: OperatorApi }) {
       <LoadingOrError state={state} reload={reload} />
       {state.kind === 'ready' && <BudgetEditor api={api} initial={state.value} reload={reload} />}
       <GiftAllowlist api={api} />
+      <OperatorManualBatteryNote api={api} {...noteHealth} />
       <UnknownRecords api={api} />
     </section>
   );

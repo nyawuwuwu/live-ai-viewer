@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from threading import Event
 from typing import Any, BinaryIO
 
 from pydantic import TypeAdapter
@@ -35,6 +36,15 @@ _OPTIONAL_ID = TypeAdapter(Identifier | None)
 
 class MockFixtureError(ValueError):
     """A fixture is missing, malformed, nonmonotonic, or over the bounded size."""
+
+
+class _FixtureReadAborted(Exception):
+    """The opted-in worker stopped cooperatively and exited its file context."""
+
+
+def _require_reading(abort: Event | None) -> None:
+    if abort is not None and abort.is_set():
+        raise _FixtureReadAborted
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -84,17 +94,27 @@ def _fixture_stream(path: Path, *, pin_regular_file: bool) -> Iterator[BinaryIO]
 
 
 def _load_fixture(
-    path: Path, room_id: str, *, pin_regular_file: bool = False
+    path: Path,
+    room_id: str,
+    *,
+    pin_regular_file: bool = False,
+    abort: Event | None = None,
 ) -> tuple[LiveEvent, ...]:
     selected: list[LiveEvent] = []
     number = 0
     seen_bytes = 0
     last_ts = -1.0
     try:
+        _require_reading(abort)
         with _fixture_stream(path, pin_regular_file=pin_regular_file) as stream:
-            while line := stream.readline(
-                min(_MAX_LINE_BYTES, _MAX_FIXTURE_BYTES - seen_bytes) + 1
-            ):
+            def read_if_current(size: int) -> bytes:
+                _require_reading(abort)
+                line = stream.readline(size)
+                _require_reading(abort)
+                return line
+
+            read = stream.readline if abort is None else read_if_current
+            while line := read(min(_MAX_LINE_BYTES, _MAX_FIXTURE_BYTES - seen_bytes) + 1):
                 number += 1
                 seen_bytes += len(line)
                 if len(line) > _MAX_LINE_BYTES:
@@ -139,6 +159,7 @@ def _load_fixture(
                     selected.append(event)
     except OSError:
         raise MockFixtureError("could not read local fixture") from None
+    _require_reading(abort)
     if not selected:
         raise MockFixtureError("fixture contains no events for the selected room")
     return tuple(selected)
@@ -151,6 +172,12 @@ class _Session:
     status: RoomStatusEvent
     offset: int = 0
     iterating: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PinnedLoad:
+    abort: Event
+    worker: asyncio.Task[tuple[LiveEvent, ...]]
 
 
 class MockPlatformAdapter:
@@ -185,23 +212,58 @@ class MockPlatformAdapter:
         self.send_gift_calls = 0
         self._connection: object | None = None
         self._session: _Session | None = None
+        self._pinned_load: _PinnedLoad | None = None
+        self._pinned_release_failed = False
+
+    def _retire_abandoned_load(self, load: _PinnedLoad) -> None:
+        if not load.worker.done():
+            return
+        cancelled = load.worker.cancelled()
+        error = None if cancelled else load.worker.exception()
+        # Retrieve even late exceptions without logging fixture details. An active
+        # connect() still owns an ordinary successful or failed read's result.
+        if not load.abort.is_set() or self._pinned_load is not load:
+            return
+        self._pinned_load = None
+        if cancelled or (error is not None and not isinstance(error, _FixtureReadAborted)):
+            self._pinned_release_failed = True
 
     async def connect(self, room_id: str) -> None:
         room_id = _ID.validate_python(room_id)
-        if self._connection is not None:
+        if self._connection is not None or self._pinned_load is not None:
             raise RuntimeError("mock adapter is already connected or connecting")
+        if self._pinned_release_failed:
+            raise MockFixtureError("pinned fixture release was not verified")
         token = self._connection = object()
+        pending = None
         try:
             if self._pin_regular_file:
-                history = await asyncio.to_thread(
-                    _load_fixture, self._path, room_id, pin_regular_file=True
+                abort = Event()
+                worker = asyncio.create_task(
+                    asyncio.to_thread(
+                        _load_fixture, self._path, room_id, pin_regular_file=True, abort=abort
+                    )
                 )
+                pending = self._pinned_load = _PinnedLoad(abort, worker)
+                worker.add_done_callback(lambda _, load=pending: self._retire_abandoned_load(load))
+                # A cancelled waiter must not lose the still-running file owner.
+                history = await asyncio.shield(worker)
             else:
                 history = await asyncio.to_thread(_load_fixture, self._path, room_id)
-        except BaseException:
+        except BaseException as error:
             if self._connection is token:
                 self._connection = None
+            if pending is not None and isinstance(error, asyncio.CancelledError):
+                pending.abort.set()
+            if isinstance(error, _FixtureReadAborted):
+                raise RuntimeError("mock adapter disconnected while loading the fixture") from None
             raise
+        finally:
+            if pending is not None:
+                if pending.abort.is_set():
+                    self._retire_abandoned_load(pending)
+                elif self._pinned_load is pending and pending.worker.done():
+                    self._pinned_load = None
         if self._connection is not token:
             raise RuntimeError("mock adapter disconnected while loading the fixture")
         self._session = _Session(
@@ -220,6 +282,20 @@ class MockPlatformAdapter:
     async def disconnect(self) -> None:
         self._connection = None
         self._session = None
+        if (pending := self._pinned_load) is not None:
+            pending.abort.set()
+            try:
+                # The observer bounds this wait separately from its input window.
+                # An already blocked OS read cannot be killed by asyncio.
+                await asyncio.shield(pending.worker)
+            except _FixtureReadAborted:
+                pass
+            except Exception:
+                raise MockFixtureError("pinned fixture release was not verified") from None
+            finally:
+                self._retire_abandoned_load(pending)
+        if self._pinned_release_failed:
+            raise MockFixtureError("pinned fixture release was not verified")
 
     def _connected(self, room_id: str | None = None) -> _Session:
         session = self._session

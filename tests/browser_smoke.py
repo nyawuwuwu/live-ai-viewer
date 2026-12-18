@@ -21,6 +21,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -280,12 +281,85 @@ def dashboard(page, http, owner: str, agent: str) -> None:
 
 def integrations(page, owner, agent):
     navigate(page, "接入配置")
-    page.get_by_role("button", name="复制 MCP 配置").click()
-    hits = page.evaluate("navigator.clipboard.readText()")
-    wire = json.loads(hits)
-    assert "mcpServers" in wire and "live-ai-viewer" in wire["mcpServers"]
-    assert "LIVE_AI_VIEWER_AGENT_TOKEN" in hits
-    assert "LIVE_AI_VIEWER_API_TOKEN" not in hits and owner not in hits and agent not in hits
+    selector = page.get_by_label("客户端模板")
+    copy = page.get_by_role("button", name="复制 MCP 配置")
+    area = page.get_by_label("本地服务状态")
+    expect(area).to_contain_text("已启用")
+    expect(area).to_contain_text("无绑定")
+    expect(page.get_by_text(re.compile("不能确认 Codex、Antigravity"))).to_be_visible()
+    initial_tools = [
+        "bind_agent_session", "join_room", "get_live_context", "get_safety_status",
+        "unbind_agent_session",
+    ]
+    origin = page.evaluate("window.location.origin")
+    common = {"command": "live-ai-viewer", "args": ["serve-mcp", "--api-origin", origin]}
+    expect(selector).to_have_value("codex")
+    copy.click()
+    expect(page.get_by_text(re.compile("TOML 模板已复制"))).to_be_visible()
+    toml = page.evaluate("navigator.clipboard.readText()")
+    assert page.get_by_label("MCP 配置 TOML").input_value() == toml
+    assert tomllib.loads(toml) == {
+        "mcp_servers": {"live_ai_viewer": {
+            **common, "env_vars": ["LIVE_AI_VIEWER_AGENT_TOKEN"], "enabled_tools": initial_tools,
+        }},
+    }
+
+    selector.select_option("antigravity")
+    expect(page.get_by_text(re.compile("TOML 模板已复制"))).to_have_count(0)
+    expect(page.get_by_text(re.compile("仍需实测"))).to_be_visible()
+    copy.click()
+    expect(page.get_by_text(re.compile("JSON 模板已复制"))).to_be_visible()
+    wire = page.evaluate("navigator.clipboard.readText()")
+    assert page.get_by_label("MCP 配置 JSON").input_value() == wire
+    assert json.loads(wire) == {
+        "mcpServers": {"live_ai_viewer": {**common, "enabledTools": initial_tools}},
+    }
+    for snippet in (toml, wire):
+        assert owner not in snippet and agent not in snippet
+        assert "LIVE_AI_VIEWER_API_TOKEN" not in snippet
+
+    # Controlled browser promise: a pending native write cannot be canceled.
+    # Switching formats or remounting the panel must not start another write.
+    page.evaluate("""() => {
+      window.qaCopyCalls = [];
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        writeText(text) {
+          window.qaCopyCalls.push(text);
+          return new Promise((resolve, reject) => {
+            window.qaFinishCopy = resolve;
+            window.qaRefuseCopy = reject;
+          });
+        }
+      }});
+    }""")
+    selector.select_option("codex")
+    copy.click()
+    expect(copy).to_be_disabled()
+    selector.select_option("antigravity")
+    expect(copy).to_be_disabled()
+    expect(page.get_by_text(re.compile("模板复制尚未结束"))).to_be_visible()
+    assert page.get_by_label("MCP 配置 JSON").input_value() == wire
+    navigate(page, "概览")
+    navigate(page, "接入配置")
+    expect(copy).to_be_disabled()
+    assert page.evaluate("window.qaCopyCalls") == [toml]
+    page.evaluate("window.qaFinishCopy()")
+    expect(copy).to_be_enabled()
+    expect(page.get_by_text(re.compile("模板已复制"))).to_have_count(0)
+    assert page.evaluate("window.qaCopyCalls") == [toml]
+    page.evaluate("""() => {
+      window.qaFallbackCalls = 0;
+      window.qaOriginalCopy = document.execCommand;
+      document.execCommand = () => { window.qaFallbackCalls++; return false; };
+    }""")
+    copy.click()
+    expect(copy).to_be_disabled()
+    navigate(page, "概览")
+    page.evaluate("window.qaRefuseCopy(new DOMException('', 'NotAllowedError'))")
+    navigate(page, "接入配置")
+    expect(copy).to_be_enabled()
+    assert page.evaluate("window.qaFallbackCalls") == 0
+    page.evaluate("document.execCommand = window.qaOriginalCopy; delete navigator.clipboard")
 
 
 def main() -> None:

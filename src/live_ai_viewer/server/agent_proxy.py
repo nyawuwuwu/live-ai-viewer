@@ -18,7 +18,33 @@ _STATUS_CODES = {
     404: {"unknown_tool"},
     409: {"scope_unavailable", "conflict"},
 }
+_PROXY_DIAGNOSTICS = {
+    401: ("unauthorized", "agent_auth_rejected"),
+    404: ("not_found", "agent_rpc_not_found"),
+}
+_PROXY_DIAGNOSTIC_CODES = frozenset(code for _, code in _PROXY_DIAGNOSTICS.values())
+_DIAGNOSTIC_JSON = re.compile(
+    r'[ 	]*application/json(?:[ 	]*;[ 	]*charset[ 	]*=[ 	]*(?:utf-8|"utf-8"))?[ 	]*',
+    re.ASCII | re.IGNORECASE,
+)
 _AGENT_DEADLINE = 48.0  # an allowed 40s event wait plus loopback request/cleanup
+
+
+class AgentProxyDiagnostic(RuntimeError):
+    """Local HTTP admission diagnostics only; never forwards response contents."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code if code in _PROXY_DIAGNOSTIC_CODES else "operation_failed"
+        super().__init__(self.code)
+
+
+def _exact_diagnostic(headers: httpx.Headers, body: bytearray, error: str) -> bool:
+    types = headers.get_list("content-type")
+    if len(types) != 1 or not _DIAGNOSTIC_JSON.fullmatch(types[0]):
+        return False
+    # Unlike json.loads(bytes), this doesn't admit implicit UTF-16/32 or BOMs.
+    # Preserve member occurrences rather than silently shadowing duplicate keys.
+    return json.loads(body.decode("utf-8"), object_pairs_hook=list) == [("error", error)]
 
 
 def valid_token(value: str | None) -> bool:
@@ -71,7 +97,7 @@ class AgentHTTPProxy:
             ):
                 status = r.status_code
                 limit = agent_output_limit(tool_name) if status == 200 else 256
-                if status != 200 and status not in _STATUS_CODES:
+                if status != 200 and status not in _STATUS_CODES and status not in _PROXY_DIAGNOSTICS:
                     raise AgentDispatchError("operation_failed")
                 if (
                     r.headers.get("Content-Type", "").split(";")[0].lower() != "application/json"
@@ -89,9 +115,14 @@ class AgentHTTPProxy:
                     type(reply) is dict
                     and set(reply) == {"error"}
                     and type(reply["error"]) is str
-                    and reply["error"] in _STATUS_CODES[status]
                 ):
-                    raise AgentDispatchError(reply["error"])
+                    error = reply["error"]
+                    diagnostic = _PROXY_DIAGNOSTICS.get(status)
+                    if diagnostic and error == diagnostic[0]:
+                        if _exact_diagnostic(r.headers, parts, error):
+                            raise AgentProxyDiagnostic(diagnostic[1])
+                    elif error in _STATUS_CODES.get(status, ()):
+                        raise AgentDispatchError(error)
                 raise AgentDispatchError("operation_failed")
             if (
                 type(reply) is not dict

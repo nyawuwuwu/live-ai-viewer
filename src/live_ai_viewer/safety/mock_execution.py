@@ -209,6 +209,27 @@ def _digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
+def _mock_execution_key(room: str, session: str, request_id: str) -> str:
+    if type(request_id) is not str or not re.fullmatch(_ID, request_id):
+        raise ValueError("invalid local mock request ID")
+    return hashlib.sha256("\x00".join((room, session, request_id)).encode("ascii")).hexdigest()
+
+
+async def _require_mock_room_reconciled(db: aiosqlite.Connection, room: str) -> None:
+    unresolved = await db.execute_fetchall(
+        "SELECT 1 FROM executions WHERE platform=? AND room_id=?"
+        " AND status IN ('PENDING','UNKNOWN_TIMEOUT') LIMIT 1",
+        (_PLATFORM, room),
+    )
+    if unresolved:
+        raise MockExecutionBlocked("mock_requires_manual_reconciliation")
+
+
+def _require_daily_mock_budget(spent: int, amount: int, daily_cap: int) -> None:
+    if spent + amount > daily_cap:
+        raise MockExecutionBlocked("mock_daily_gift_limit")
+
+
 def _ensure_private_audit(parent: Path) -> Path:
     """Use only one existing private data directory and fixed, ordinary SQLite files."""
     assert_local_state_location(parent)
@@ -307,11 +328,7 @@ class MockExecution:
             raise PermissionError("action is outside the explicitly allowed mock room/session")
 
     def _execution_key(self, request_id: str) -> str:
-        if type(request_id) is not str or not re.fullmatch(_ID, request_id):
-            raise ValueError("invalid local mock request ID")
-        return hashlib.sha256(
-            "\x00".join((self._policy.room_id, self._policy.session_id, request_id)).encode("ascii")
-        ).hexdigest()
+        return _mock_execution_key(self._policy.room_id, self._policy.session_id, request_id)
 
     def _time(self) -> float:
         now = self._monotonic()
@@ -554,13 +571,7 @@ class MockExecution:
                 ):
                     raise MockExecutionBlocked("mock_request_quote_conflicts")
                 return existing
-            unresolved = await db.execute_fetchall(
-                "SELECT 1 FROM executions WHERE platform=? AND room_id=?"
-                " AND status IN ('PENDING','UNKNOWN_TIMEOUT') LIMIT 1",
-                (_PLATFORM, room),
-            )
-            if unresolved:
-                raise MockExecutionBlocked("mock_requires_manual_reconciliation")
+            await _require_mock_room_reconciled(db, room)
             now = checked_utc_timestamp(self._wall())
             day = utc_day(now)
             # The currency budget is shared by every mock room in this DB.
@@ -585,8 +596,7 @@ class MockExecution:
             else:
                 interval = self._policy.min_gift_interval_sec
                 spent = await self._ledger._gift_total(db, day, _CURRENCY)
-                if spent + review.amount_cents > self._policy.max_daily_gift_cents:
-                    raise MockExecutionBlocked("mock_daily_gift_limit")
+                _require_daily_mock_budget(spent, review.amount_cents, self._policy.max_daily_gift_cents)
             if recent and now - recent[0].created_at < interval:
                 raise MockExecutionBlocked("mock_action_cooldown")
             if not self._active(review.generation, review.expires_at):

@@ -21,7 +21,12 @@ from .core.context_window import ContextWindow
 from .decision.engine import DecisionEngine
 from .decision.llm_client import FakeLLMClient
 from .decision.persona import Persona, load_persona
-from .perception_cli import add_perceive_arguments, perceive_from_args
+from .perception_cli import (
+    add_media_check_arguments,
+    add_perceive_arguments,
+    media_check_from_args,
+    perceive_from_args,
+)
 from .platforms.mock.adapter import MockPlatformAdapter
 from .platforms.registry import PlatformRegistry
 from .safety import SafetyGate, SQLiteLedger
@@ -148,7 +153,25 @@ async def run_replay(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="live-ai-viewer")
+    from .local_model_check import (
+        add_local_model_check_arguments,
+        has_local_protocol_option,
+        local_model_argument_parser,
+        local_model_check_from_args,
+    )
+    from .local_proposal_cli import (
+        LocalProposalArgumentParser,
+        add_local_propose_arguments,
+        local_propose_from_args,
+    )
+
+    argv = sys.argv[1:] if argv is None else argv
+    parser_type: type[argparse.ArgumentParser] = argparse.ArgumentParser
+    if argv and argv[0] == "local-model-check":
+        parser_type = local_model_argument_parser(argv[1:])
+    elif argv and argv[0] == "local-propose" and has_local_protocol_option(argv[1:]):
+        parser_type = LocalProposalArgumentParser
+    parser = parser_type(prog="live-ai-viewer")
     sub = parser.add_subparsers(dest="command", required=True)
     replay = sub.add_parser("replay", help="replay a local, validated JSONL file; never sends")
     replay.add_argument("--events", required=True, type=Path, help="local JSONL replay fixture")
@@ -165,24 +188,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_run_arguments(run)
     perceive = sub.add_parser("perceive", help="aggregate-only diagnostics for local audio/video")
     add_perceive_arguments(perceive)
-    from .local_proposal_cli import add_local_propose_arguments, local_propose_from_args
+    media_check = sub.add_parser(
+        "media-check", help="verify first samples from a trusted local file; no live/device access"
+    )
+    add_media_check_arguments(media_check)
+    from .hybrid_replay_cli import add_hybrid_replay_arguments, hybrid_replay_from_args
+    from .memory.retention_cli import add_memory_retention_arguments, memory_retention_from_args
+
+    memory_retention = sub.add_parser(
+        "inspect-memory-retention", help="count one stopped local mock room's retained memory; read only"
+    )
+    add_memory_retention_arguments(memory_retention)
+
+    hybrid_replay = sub.add_parser(
+        "replay-hybrid-mock", help="rehearse two synthetic decision roles locally; never sends"
+    )
+    add_hybrid_replay_arguments(hybrid_replay)
     from .server_cli import add_server_parsers, serve_from_args
 
     local_propose = sub.add_parser(
-        "local-propose", help="suggest from one file using an explicitly approved loopback model"
+        "local-propose", help="suggest from one file using an explicitly approved loopback model",
+        allow_abbrev=parser_type is not LocalProposalArgumentParser,
     )
     add_local_propose_arguments(local_propose)
+    model_check = sub.add_parser(
+        "local-model-check",
+        help="check one approved local text endpoint without media",
+        allow_abbrev=False,
+    )
+    add_local_model_check_arguments(model_check)
 
     add_server_parsers(sub)
     args = parser.parse_args(argv)
-    if args.command in {"serve-api", "serve-mcp", "ui"}:
+    if args.command in {"serve-api", "serve-mcp", "ui", "ui-mock-mao-lab"}:
         return serve_from_args(args)
     if args.command == "run":
         return run_from_args(args)
     if args.command == "perceive":
         return perceive_from_args(args)
+    if args.command == "media-check":
+        return media_check_from_args(args)
+    if args.command == "inspect-memory-retention":
+        return memory_retention_from_args(args)
+    if args.command == "replay-hybrid-mock":
+        return hybrid_replay_from_args(args)
     if args.command == "local-propose":
         return local_propose_from_args(args)
+    if args.command == "local-model-check":
+        return local_model_check_from_args(args)
     try:
         cfg = load_config(args.config) if args.config is not None else None
         rules = load_rules(args.rules) if args.rules is not None else None

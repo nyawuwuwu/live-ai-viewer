@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
+from enum import Enum
 from pathlib import Path
 
 import aiosqlite
@@ -93,6 +94,54 @@ def _record(row: aiosqlite.Row) -> ActionExecutionRecord:
         currency=row["currency"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+class _AuditAmountColumns(Enum):
+    """Fixed physical layouts, never identifiers supplied by a caller or config."""
+
+    LEGACY = ("reserved_amount_cents", "simulated_amount_cents")
+    CNY_MAO = ("reserved_amount_mao", "simulated_amount_mao")
+
+
+async def _audit_gift_total(
+    db: aiosqlite.Connection, day: str, currency: str, *, columns: _AuditAmountColumns
+) -> int:
+    reserved, simulated = columns.value
+    async with db.execute(
+        f"SELECT e.{reserved} AS reserved, e.{simulated} AS simulated"
+        " FROM proposals p JOIN executions e USING (platform, room_id, execution_id)"
+        " WHERE p.utc_day = ? AND e.currency = ?"
+        " AND p.proposal_type = 'send_gift' AND e.status IN (?, ?, ?, ?)",
+        (day, currency, *_GIFT_USAGE_STATUSES),
+    ) as rows:
+        # Accumulate in Python to avoid signed SQLite SUM overflow.
+        total = 0
+        async for row in rows:
+            total += row["reserved"] + row["simulated"]
+    return total
+
+
+async def _update_pending_terminal(
+    db: aiosqlite.Connection,
+    platform: str,
+    room_id: str,
+    execution_id: str,
+    outcome: ExecutionStatus,
+    *,
+    current_reserve: int,
+    updated_at: float,
+    columns: _AuditAmountColumns,
+) -> None:
+    if not isinstance(outcome, ExecutionStatus) or outcome not in _TERMINAL:
+        raise ValueError("invalid terminal outcome")
+    reserved, _ = columns.value
+    # Only a confirmed failure releases a reservation; unknown remains held.
+    reserve = 0 if outcome is ExecutionStatus.FAILED else current_reserve
+    await db.execute(
+        f"UPDATE executions SET status = ?, {reserved} = ?, updated_at = ?"
+        " WHERE platform = ? AND room_id = ? AND execution_id = ? AND status = 'PENDING'",
+        (outcome.value, reserve, updated_at, platform, room_id, execution_id),
     )
 
 
@@ -234,19 +283,7 @@ class SQLiteLedger:
         return rows[0]["n"]
 
     async def _gift_total(self, db: aiosqlite.Connection, day: str, currency: str) -> int:
-        async with db.execute(
-            "SELECT e.reserved_amount_cents, e.simulated_amount_cents"
-            " FROM proposals p JOIN executions e USING (platform, room_id, execution_id)"
-            " WHERE p.utc_day = ? AND e.currency = ?"
-            " AND p.proposal_type = 'send_gift' AND e.status IN (?, ?, ?, ?)",
-            (day, currency, *_GIFT_USAGE_STATUSES),
-        ) as rows:
-            # Python's accumulator cannot overflow a signed SQLite integer if operator
-            # limits are changed and multiple reservation classes share an audit file.
-            total = 0
-            async for row in rows:
-                total += row["reserved_amount_cents"] + row["simulated_amount_cents"]
-        return total
+        return await _audit_gift_total(db, day, currency, columns=_AuditAmountColumns.LEGACY)
 
     async def _latest_unknown(
         self, db: aiosqlite.Connection, platform: str, room_id: str
@@ -331,11 +368,15 @@ class SQLiteLedger:
             raise ValueError("execution has already settled or was never pending")
         if updated_at < record.updated_at:
             raise ValueError("settlement cannot precede reservation")
-        reserve = 0 if outcome is ExecutionStatus.FAILED else record.reserved_amount_cents
-        await db.execute(
-            "UPDATE executions SET status = ?, reserved_amount_cents = ?, updated_at = ?"
-            " WHERE platform = ? AND room_id = ? AND execution_id = ? AND status = 'PENDING'",
-            (outcome.value, reserve, updated_at, platform, room_id, execution_id),
+        await _update_pending_terminal(
+            db,
+            platform,
+            room_id,
+            execution_id,
+            outcome,
+            current_reserve=record.reserved_amount_cents,
+            updated_at=updated_at,
+            columns=_AuditAmountColumns.LEGACY,
         )
         settled = await self._find(db, platform, room_id, execution_id)
         assert settled is not None

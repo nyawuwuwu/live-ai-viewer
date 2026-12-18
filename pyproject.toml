@@ -36,7 +36,13 @@ where = ["src"]
 live_ai_viewer = ["web_dist/index.html", "web_dist/assets/*.js", "web_dist/assets/*.css"]
 
 [tool.setuptools.data-files]
-"share/live-ai-viewer" = ["configs/personas/default.example.md", "web/THIRD_PARTY_NOTICES.md"]
+"share/live-ai-viewer" = [
+    "configs/config.example.yaml",
+    "configs/rules.example.yaml",
+    "configs/personas/default.example.md",
+    "tests/fixtures/sample_events.jsonl",
+    "web/THIRD_PARTY_NOTICES.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

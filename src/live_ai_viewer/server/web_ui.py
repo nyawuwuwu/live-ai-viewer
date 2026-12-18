@@ -53,8 +53,15 @@ def _assets(directory: Path) -> dict[str, tuple[bytes, str]]:
     return blobs
 
 
-def mount_web_ui(app: FastAPI, *, directory: Path | None = None) -> None:
+def mount_web_ui(
+    app: FastAPI, *, directory: Path | None = None, required_js_markers: tuple[bytes, ...] = ()
+) -> None:
     blobs = _assets(directory or _ROOT / "web_dist")
+    if any(
+        not any(marker in data for data, kind in blobs.values() if kind == "text/javascript")
+        for marker in required_js_markers
+    ):
+        raise RuntimeError("rebuild the local UI assets for this opt-in mode")
 
     @app.get("/", include_in_schema=False)
     @app.get("/ui", include_in_schema=False)

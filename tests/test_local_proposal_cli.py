@@ -305,6 +305,35 @@ async def test_stale_and_future_frames_never_attach(monkeypatch, tmp_path, ts):
 
 
 @pytest.mark.asyncio
+async def test_wire_image_count_is_zero_when_authoritative_pair_drops_candidate(monkeypatch, tmp_path):
+    clip = AsrTranscriptEvent(
+        platform="mock", room_id="local-proposal", ts=6, ts_start=3, ts_end=6, text=_TRANSCRIPT
+    )
+    foreign = VisionFrameEvent(
+        platform="mock", room_id="foreign-fixture", ts=5, width=8, height=8,
+        jpeg_bytes=_jpeg(), diff_score=0,
+    )
+
+    async def capture(*_args, **_kw):
+        # Right local file-relative timing; a proposed frame still lacks the room.
+        return 48000, 1, [PerceptionPayload(transcript=clip, vision_frame=foreign)]
+
+    monkeypatch.setattr(implementation, "_capture", capture)
+    seen = []
+
+    def reply(req):
+        seen.append(_valid_body(req))
+        return _packet({"proposal_type": "silence", "reason": "no response"})
+
+    result = await implementation.run_local_proposal(
+        tmp_path / "fixture.mp4", vision=True, **_kwargs(reply)
+    )
+    assert result.requests_with_image == 0 and len(seen) == result.model_calls == 1
+    assert isinstance(seen[0], str) and "foreign-fixture" not in seen[0]
+    assert len(result.records) == 1
+
+
+@pytest.mark.asyncio
 async def test_oversized_source_rejected_before_process_or_model(tmp_path, monkeypatch):
     async def unexpected(*_):
         pytest.fail("oversized file must not start a decoder")

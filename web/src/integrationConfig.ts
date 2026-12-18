@@ -1,26 +1,39 @@
-export const AGENT_PLACEHOLDER = '<在本地替换为你的代理令牌>'
+export type IntegrationClient = 'codex' | 'antigravity'
+
 const DEFAULT_ORIGIN = 'http://127.0.0.1:8765'
+const LOOPBACK = /^http:\/\/(127\.0\.0\.1|\[::1\])(?::([1-9][0-9]{0,4}))?\/?$/
+const COMMAND = 'live-ai-viewer'
+const ENTRY = 'live_ai_viewer'
+const INITIAL_TOOLS = [
+  'bind_agent_session',
+  'join_room',
+  'get_live_context',
+  'get_safety_status',
+  'unbind_agent_session',
+]
 
-export function integrationConfig(origin: string): string {
-  let localOrigin = DEFAULT_ORIGIN
-  try {
-    const candidate = new URL(origin)
-    if (candidate.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(candidate.hostname)
-        && !candidate.username && !candidate.password && !candidate.search && !candidate.hash
-        && candidate.pathname === '/') {
-      localOrigin = `http://${candidate.hostname}:${candidate.port || "80"}`
-    }
-  } catch { /* keep the explicit local default */ }
+function numericLoopbackOrigin(origin: string): string {
+  const match = LOOPBACK.exec(origin)
+  if (match?.[0] !== origin) return DEFAULT_ORIGIN
+  const [, host, port = '80'] = match
+  return Number(port) <= 65535 ? `http://${host}:${port}` : DEFAULT_ORIGIN
+}
 
-  return JSON.stringify({
-    mcpServers: {
-      'live-ai-viewer': {
-        command: 'live-ai-viewer',
-        args: ['serve-mcp', '--api-origin', localOrigin],
-        env: {
-          LIVE_AI_VIEWER_AGENT_TOKEN: AGENT_PLACEHOLDER,
-        },
+export function integrationConfig(client: IntegrationClient, origin: string): string {
+  const args = ['serve-mcp', '--api-origin', numericLoopbackOrigin(origin)]
+  if (client === 'antigravity') {
+    return JSON.stringify({
+      mcpServers: {
+        [ENTRY]: { command: COMMAND, args, enabledTools: INITIAL_TOOLS },
       },
-    },
-  }, null, 2)
+    }, null, 2)
+  }
+  return [
+    `[mcp_servers.${ENTRY}]`,
+    `command = ${JSON.stringify(COMMAND)}`,
+    `args = ${JSON.stringify(args)}`,
+    'env_vars = ["LIVE_AI_VIEWER_AGENT_TOKEN"]',
+    `enabled_tools = ${JSON.stringify(INITIAL_TOOLS)}`,
+    '',
+  ].join('\n')
 }

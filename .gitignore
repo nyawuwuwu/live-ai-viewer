@@ -37,3 +37,17 @@ node_modules/
 *.mkv
 *.mp4
 private-evaluation/
+.runtime/
+.deployment/temp/
+.deployment/npm-cache/
+.deployment/*.zip
+.deployment/library_file_transfer.py
+.deployment/library_hosted_apps.py
+.deployment/deployment-source.json
+.deployment/windows-casing-fix.txt
+.antigravity-readonly/
+.tonight-*/
+陪看助手/.agents/mcp_config.json
+陪看助手/.codex/config.toml
+陪看助手/.live-frame.jpg
+陪看助手/.live-frame-*.tmp

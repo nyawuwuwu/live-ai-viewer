@@ -24,6 +24,8 @@ Windows 默认把运行数据写到当前用户的 `%LOCALAPPDATA%\live-ai-viewe
 
 ## 2. Codex CLI
 
+控制台的「接入配置」可选 Codex CLI 的 TOML 或 Antigravity 桌面端的 JSON，再复制所选模板。页面不写配置文件，且不会复制任何令牌值、邀请码或自动启用客户端。页面示例的 `command = "live-ai-viewer"` 要求客户端进程能找到程序；否则按以下示例改用已安装的绝对路径，只修改程序路径，不填令牌值。
+
 把配置合并进项目的 `.codex/config.toml`，将 `<PROJECT>` 换成安装该虚拟环境的绝对路径。命令和参数分别传递，不拼接 shell 命令。首次只放行绑定、加入本机房间、两项只读检查和释放自己的租约：
 
 ```toml
@@ -52,7 +54,7 @@ enabled_tools = ["bind_agent_session", "join_room", "get_live_context", "get_saf
 }
 ```
 
-这个配置没有令牌。完全退出已运行的桌面 App，再在仅持有 **Agent 令牌** 的干净 PowerShell 中启动新进程。[`Start-Process`](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/start-process) 默认把当前进程的环境传给新进程；这是传给桌面 App 的步骤，桌面到 MCP 子进程还须另验：
+这个配置不含 `env` 字段，也没有令牌值或变量展开语法。完全退出已运行的桌面 App，再在仅持有 **Agent 令牌** 的干净 PowerShell 中启动新进程。[`Start-Process`](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/start-process) 默认把当前进程的环境传给新进程；这是传给桌面 App 的步骤，桌面到 MCP 子进程还须另验：
 
 ```powershell
 # 仅从本 PowerShell 进程清除常用凭据，不修改系统或用户环境设置。
@@ -77,5 +79,12 @@ Remove-Item Env:LIVE_AI_VIEWER_AGENT_TOKEN
 - 首先只确认工具发现，**不使用真实直播数据或发出模型提示**。MCP 客户端接本机 `serve-mcp` 的标准输入输出；浏览器设置页同源、带操作员授权的 `/v1/events` SSE 是另一条线路，不能填作 Agent 的 MCP URL。
 - 如需验收租约，仅用 `mock` 数据和临时凭据；通过可信本机工具交接一次性邀请，绑定后只加入操作员授权的房间。先查 `get_safety_status` 查看 `proposal_only`。切换客户端前释放旧租约或由操作员解除绑定，再签发新邀请。不要把操作员令牌、Agent 令牌、邀请码或租约贴进云端聊天、命令行参数、截图、日志或仓库。
 - **已验证**：Codex CLI `0.172.0-alpha.2` 在隔离 Linux 环境用 `mcp add/list` 注册，真实 App Server 经 stdio 发现 15 个工具；启用上述 `enabled_tools` 后恰好显示 5 个。未执行模型请求；实际 Codex 工具调用被该环境的线程沙箱启动条件挡住。单独用 MCP Python SDK `1.29.0` 对真实本机 stdio 与 mock API 验证了邀请、绑定和进房，跨房及撤销后访问均被拒绝。**未验证**：Antigravity App 原生连接、Windows 桌面继承和现场真实 Agent 推理。
+
+### 如果工具出现但无法使用
+
+- `codex mcp list` 只检查配置是否被读取：已用面板导出的原样 TOML 验证受信的临时项目可读取该条目。另在一个空的临时 Codex 配置目录中，实际 App Server 的 stdio 工具发现恰好返回上述五项；不传 Agent 环境变量时，条目仍能列出，但握手失败，一个工具也未发现。这个无会话检查不验证项目层的实际工具调用；本次没有启动模型或运行 Codex 工具。Antigravity 桌面端仍未现场验证。
+- 工具已发现，但调用显示 `agent_auth_rejected`：配置的本机地址拒绝了 Agent 的认证。先核对端口，再确认服务和客户端启动进程设置的是同一枚独立 Agent 令牌，而不是操作员令牌。不要把令牌贴进配置、聊天或日志。
+- 调用显示 `agent_rpc_not_found`：配置的本机地址没有提供代理 RPC 入口。核对端口和预期服务是否启用代理接入；这不证明回应该端口的是本项目。
+- `lease_invalid` 仍指当前会话租约不可用，不是上述 HTTP 认证失败。其他连接或响应故障仍可能只显示 `operation_failed`。客户端工具发现、本机服务的 Agent 认证、有效房间租约是三件事。
 
 参考：[Codex MCP](https://developers.openai.com/codex/mcp)、[Codex App Server](https://developers.openai.com/codex/app-server/)、[Antigravity App MCP](https://antigravity.google/docs/mcp/)、[Antigravity 工作区信任](https://antigravity.google/docs/workspace-trust/)。

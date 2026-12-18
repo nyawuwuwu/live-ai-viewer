@@ -294,26 +294,41 @@ class BilibiliPlatformAdapter:
         return self._events(self._connected())
 
     async def _events(self, mapper: BilibiliEventMapper) -> AsyncIterator[LiveEvent]:
+        from contextlib import aclosing
+
+        from .open_live import OpenLiveEventSource
+
         if mapper is not self._mapper:
             return
         if self._iterator_active:
             raise RuntimeError("Bilibili Open Live adapter permits one event reader")
         self._iterator_active = True
-        raw: AsyncIterator[OpenLiveEnvelope] | None = None
         try:
-            raw = self._source.events()
-            async for envelope in raw:
-                if self._mapper is not mapper:
-                    return
-                if (event := mapper.map(envelope)) is not None:
-                    yield event
-        finally:
+            source = self._source
+            if type(source) is OpenLiveEventSource and source._readiness is not None:
+                # Same sole source iterator, and no change to public LiveEvent.
+                async with aclosing(source._queued_events(mapper)) as queue:
+                    async for entry in queue:
+                        if self._mapper is not mapper:
+                            return
+                        event = source._map_current_delivery(entry, mapper)
+                        if event is not None and self._mapper is mapper:
+                            yield event
+                return
+
+            raw = source.events()
             try:
+                async for envelope in raw:
+                    if self._mapper is not mapper:
+                        return
+                    if (event := mapper.map(envelope)) is not None:
+                        yield event
+            finally:
                 close = getattr(raw, "aclose", None)
                 if close is not None:
                     await close()
-            finally:
-                self._iterator_active = False
+        finally:
+            self._iterator_active = False
 
     def _room_lookup(self, room_id: str) -> BilibiliEventMapper:
         if not isinstance(room_id, str) or room_number(room_id) != room_id:

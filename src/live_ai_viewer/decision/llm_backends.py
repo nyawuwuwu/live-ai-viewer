@@ -34,7 +34,15 @@ from ..perception.audio_slicer import MAX_CLIP_SEC
 from ..perception.base import MAX_JPEG_BYTES, MAX_JPEG_SIDE, PCM_SAMPLE_RATE
 from .capabilities import MediaRoute, resolve_media_route
 from .llm_client import DecisionInput, _reject_constant, _unique_object, parse_proposal
-from .persona import Persona, PersonaPrompt, build_prompt
+from .persona import (
+    Persona,
+    PersonaPrompt,
+    _project,
+    bounded_prompt_observations,
+    build_prompt,
+    has_projected_asr_anchor,
+    has_projected_observation_text,
+)
 
 _MAX_BODY = 64 * 1024
 _MAX_AUDIO = MAX_CLIP_SEC * PCM_SAMPLE_RATE * 2 + 4096
@@ -43,6 +51,13 @@ _LOOPBACK = {"127.0.0.1", "::1"}
 _GEMINI_ORIGIN = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _SAFE_PATH = re.compile(r"[A-Za-z0-9._~/-]*")
+_HTTP_TOKEN = r"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+"
+_HTTP_QUOTED = r'"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e]|\\[\t\x20-\x7e])*"'
+_STRICT_JSON_MIME = re.compile(
+    rf"application/(?:json|[a-z0-9][a-z0-9!#$&^_.+-]{{0,121}}\+json)"
+    rf"(?:[ \t]*;[ \t]*{_HTTP_TOKEN}=(?:{_HTTP_TOKEN}|{_HTTP_QUOTED}))*",
+    re.ASCII | re.IGNORECASE,
+)
 _SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -90,6 +105,12 @@ class _RejectedInput(ValueError):
 
 class _BadResponse(ValueError):
     pass
+
+
+class _HttpRejected(_BadResponse):
+    def __init__(self, status_code: int):
+        super().__init__()
+        self.status_code = status_code
 
 
 def _endpoint(config: LLMConfig) -> tuple[httpx.URL, bool]:
@@ -159,11 +180,18 @@ class _BoundedHttp:
         auth: dict[str, str],
         transport: httpx.AsyncBaseTransport | None,
         timeout: float,
+        *,
+        max_body: int = _MAX_BODY,
+        max_headers: int | None = None,
+        strict_json_mime: bool = False,
     ) -> None:
         self._endpoint = endpoint
         self._auth = auth
         self._transport = transport
         self._timeout = timeout
+        self._max_body = max_body
+        self._max_headers = max_headers
+        self._strict_json_mime = strict_json_mime
 
     async def post(self, body: dict[str, object]) -> dict:
         # Dependency debug logs can include remote response headers/cookies.
@@ -193,10 +221,20 @@ class _BoundedHttp:
             ) as response,
         ):
             if response.status_code != 200:
+                raise _HttpRejected(response.status_code)
+            if self._max_headers is not None and sum(
+                len(key) + len(value) + 4 for key, value in response.headers.raw
+            ) > self._max_headers:
                 raise _BadResponse
-            kind = response.headers.get("Content-Type", "").partition(";")[0].strip().casefold()
-            if kind != "application/json" and not kind.endswith("+json"):
-                raise _BadResponse
+            if self._strict_json_mime:
+                # A quoted MIME parameter may contain a comma; a second field/value is not JSON.
+                types = response.headers.get_list("Content-Type")
+                if len(types) != 1 or _STRICT_JSON_MIME.fullmatch(types[0].strip(" \t")) is None:
+                    raise _BadResponse
+            else:
+                kind = response.headers.get("Content-Type", "").partition(";")[0].strip().casefold()
+                if kind != "application/json" and not kind.endswith("+json"):
+                    raise _BadResponse
             if (
                 response.headers.get("Content-Encoding", "identity").strip().casefold()
                 != "identity"
@@ -204,12 +242,12 @@ class _BoundedHttp:
                 raise _BadResponse
             declared = response.headers.get("Content-Length")
             if declared is not None and (
-                re.fullmatch(r"[0-9]{1,8}", declared) is None or int(declared) > _MAX_BODY
+                re.fullmatch(r"[0-9]{1,8}", declared) is None or int(declared) > self._max_body
             ):
                 raise _BadResponse
             buf = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=8192):
-                if len(buf) + len(chunk) > _MAX_BODY:
+                if len(buf) + len(chunk) > self._max_body:
                     raise _BadResponse
                 buf.extend(chunk)
         value = json.loads(
@@ -301,13 +339,48 @@ def _scope(item: ContextItem) -> tuple[str, str]:
 
 
 def _text_trigger(event: LiveEvent | None, instruction: str | None) -> bool:
-    if isinstance(event, ChatMessageEvent) and not event.is_self:
-        return bool(event.text.strip())
-    if isinstance(event, SuperChatEvent):
-        return bool(event.message.strip())
-    if isinstance(event, AsrTranscriptEvent):
-        return bool(event.text.strip())
-    return bool(instruction and instruction.strip())
+    return bool(
+        (isinstance(event, ChatMessageEvent) and not event.is_self
+         and has_projected_observation_text(event.text))
+        or (isinstance(event, SuperChatEvent) and has_projected_observation_text(event.message))
+        or (isinstance(event, AsrTranscriptEvent) and has_projected_asr_anchor(event.text))
+        or (instruction is not None and has_projected_observation_text(instruction))
+    )
+
+
+def _context_has_input(item: ContextItem | None) -> bool:
+    if isinstance(item, (ChatMessageEvent, SuperChatEvent, AsrTranscriptEvent)):
+        return _text_trigger(item, None)
+    # Preserve real typed current events (including gifts, memberships and
+    # room status), not unknown values or raw attachments the prompt omits.
+    return _project(item) is not None
+
+
+def _paired_asr_frame(request: DecisionInput, route: MediaRoute) -> VisionFrameEvent | None:
+    pair = request._asr_frame_pair
+    if (
+        pair is None or pair.request() is not request
+        or pair.frame is not request.vision_frame or request.room_scope is None
+    ):
+        return None
+    transcript, frame = pair.transcript, pair.frame
+    if (
+        type(transcript) is not AsrTranscriptEvent
+        or type(frame) is not VisionFrameEvent
+        or _scope(transcript) != request.room_scope
+        or _scope(frame) != request.room_scope
+        or (
+            transcript is not request.trigger_event
+            and not any(item is transcript for item in bounded_prompt_observations(request.delta))
+        )
+        or not has_projected_asr_anchor(transcript.text)
+        or transcript.ts != transcript.ts_end
+        or not 0 <= transcript.ts_start < transcript.ts_end
+        or not 0 < transcript.ts_end - transcript.ts_start <= MAX_CLIP_SEC
+        or not route.allows_frame(frame.ts, transcript.ts_end)
+    ):
+        return None
+    return frame
 
 
 def _prepare(
@@ -331,45 +404,57 @@ def _prepare(
         or any(type(piece) is not str or not piece.strip() for piece in scope)
     ):
         raise _RejectedInput
+    recent = bounded_prompt_observations(request.recent)
+    delta = bounded_prompt_observations(request.delta)
     if scope is not None and (
-        any(_scope(item) != scope for item in (*request.recent[-16:], *request.delta[-16:]))
+        any(_scope(item) != scope for item in (*recent, *delta))
         or (request.trigger_event is not None and _scope(request.trigger_event) != scope)
     ):
         raise _RejectedInput
 
     audio = request.audio_clip if route.include_audio else None
     image = request.vision_frame if route.include_vision else None
+    if image is not None and route.mode == "asr_plus_vision":
+        # Old context, even a typed ASR row, cannot authorize an arbitrary
+        # picture. The local seam must have selected this exact pair together.
+        image = _paired_asr_frame(request, route)
     for item in (audio, image):
         if item is not None and (scope is None or _scope(item) != scope):
             raise _RejectedInput
-    transcripts = [
-        item
-        for item in request.delta[-16:]
-        if isinstance(item, AsrTranscriptEvent) and item.text.strip()
-    ]
-    transcript = request.trigger_event
-    speech_end = (
-        audio.ts_end
-        if audio is not None
-        else transcript.ts_end
-        if isinstance(transcript, AsrTranscriptEvent)
-        else max((item.ts_end for item in transcripts), default=None)
-    )
-    if image is not None and (
-        (route.include_audio and audio is None)
-        or (route.fell_back_to_asr and speech_end is None)
-        or (speech_end is not None and not route.allows_frame(image.ts, speech_end))
+    if image is not None and route.include_audio and (
+        audio is None or not route.allows_frame(image.ts, audio.ts_end)
     ):
-        # A text trigger can still be answered during quiet periods, but must
-        # not spend omni vision tokens until VAD/ASR supplied a speech anchor.
+        # A quiet-period text trigger must not attach an omni image.
         image = None
-    fallback_transcript = route.fell_back_to_asr and bool(transcripts)
+    explicitly_textual = _text_trigger(request.trigger_event, request.human_instruction)
+    fallback_transcript = route.fell_back_to_asr and any(
+        isinstance(item, AsrTranscriptEvent) and has_projected_asr_anchor(item.text)
+        for item in delta
+    )
     if (route.include_audio or route.fell_back_to_asr) and audio is None:
-        explicitly_textual = _text_trigger(request.trigger_event, request.human_instruction)
         if not explicitly_textual and not fallback_transcript:
             # A frame alone must not wake an omni model, including its ASR fallback.
             raise _RejectedInput
     if isinstance(request.trigger_event, ChatMessageEvent) and request.trigger_event.is_self:
+        raise _RejectedInput
+    media_only_or_idle = (
+        request.trigger_reason == "heartbeat"
+        or request.vision_frame is not None
+        or request.audio_clip is not None
+        or isinstance(request.trigger_event, (AudioClipEvent, VisionFrameEvent))
+    )
+    if route.mode == "asr_plus_vision":
+        # The bounded prompt must carry current text, not history, an invisible
+        # transcript suffix, or a dropped row. Actual current chat can still
+        # continue as text when its paired speech becomes unusable.
+        if not (explicitly_textual or _context_has_input(request.trigger_event)
+                or any(_context_has_input(item) for item in delta)):
+            raise _RejectedInput
+    elif (
+        media_only_or_idle and audio is None and not explicitly_textual
+        and not any(_context_has_input(item) for item in (*recent, *delta))
+    ):
+        # Discarded attachments and empty heartbeats must not wake a model.
         raise _RejectedInput
     prompt = build_prompt(
         persona,
@@ -537,12 +622,17 @@ class RemoteProposalClient:
         )
 
     async def propose(self, request: DecisionInput) -> ActionProposal:
+        result, _ = await self._propose_observed(request)
+        return result
+
+    async def _propose_observed(self, request: DecisionInput) -> tuple[ActionProposal, bool]:
+        """Also report whether the successfully completed request serialized a JPEG."""
         try:
             prompt, media = _prepare(
                 self._persona, request, self.route, self._perception, self._active_key_bytes
             )
         except (ValueError, TypeError, AttributeError):
-            return SilenceProposal(reason="invalid_decision_input")
+            return SilenceProposal(reason="invalid_decision_input"), False
 
         system = prompt.system
         if media.audio or media.image:
@@ -552,7 +642,7 @@ class RemoteProposalClient:
         try:
             body = self._provider.body(system, prompt.user, media)
             if self._request_secrets and _contains_active_key(body, self._request_secrets):
-                return SilenceProposal(reason="invalid_decision_input")
+                return SilenceProposal(reason="invalid_decision_input"), False
             packet = await self._wire.post(body)
             text = self._provider.extract(packet)
             proposal = parse_proposal(text, structured=self.capabilities.supports_structured_output)
@@ -560,11 +650,11 @@ class RemoteProposalClient:
                 "\n" + proposal.text if isinstance(proposal, MessageProposal) else ""
             )
             if any(secret in visible for secret in self._secrets):
-                return SilenceProposal(reason="model_response_contains_credential")
-            return proposal
+                return SilenceProposal(reason="model_response_contains_credential"), False
+            return proposal, media.image is not None
         except (TimeoutError, httpx.HTTPError, OSError, ValueError, TypeError, RecursionError):
             # No error bodies, URLs, headers or live contents enter audit reasons.
-            return SilenceProposal(reason="model_response_unavailable")
+            return SilenceProposal(reason="model_response_unavailable"), False
 
 
 def make_http_backend(

@@ -6,6 +6,7 @@ import json
 import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
+from unicodedata import category
 
 from ..core.context_window import ContextItem, GiftCombo
 from ..core.events import (
@@ -21,6 +22,11 @@ from ..core.events import (
 _MAX_PERSONA_BYTES = 8192
 _MAX_ROWS = 16
 _MAX_ITEM_CHARS = 320
+# Only base letter and number categories, not modifier letters or combining marks.
+_ASR_BASE_CATEGORIES = frozenset({"Lu", "Ll", "Lt", "Lo", "Nd", "Nl", "No"})
+# Six Lo exceptions from the Unicode Character Database: default-ignorable
+# Hangul fillers and the Egyptian full/half blank (deliberately empty cells).
+_ASR_BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0\U00013441\U00013442")
 _START = "<untrusted_live_data>"
 _END = "</untrusted_live_data>"
 _INSTRUCTIONS = """You are an assistant that proposes responses without executing them.
@@ -148,8 +154,26 @@ def _project(item: ContextItem | None) -> dict[str, _Primitive] | None:
     return None
 
 
+def bounded_prompt_observations(items: tuple[ContextItem, ...]) -> tuple[ContextItem, ...]:
+    return items[-_MAX_ROWS:]
+
+
+def has_projected_observation_text(value: str) -> bool:
+    return any(char.isprintable() and not char.isspace() for char in _text(value))
+
+
+def has_projected_asr_anchor(value: str) -> bool:
+    """Require a base letter or number in the actual prompt slice, not a glyph test."""
+    return any(
+        char not in _ASR_BLANK_LETTERS and category(char) in _ASR_BASE_CATEGORIES
+        for char in _text(value)
+    )
+
+
 def _window(items: tuple[ContextItem, ...]) -> list[dict[str, _Primitive]]:
-    return [row for item in items[-_MAX_ROWS:] if (row := _project(item)) is not None]
+    return [
+        row for item in bounded_prompt_observations(items) if (row := _project(item)) is not None
+    ]
 
 
 def build_prompt(

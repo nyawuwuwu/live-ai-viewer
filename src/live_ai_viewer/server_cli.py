@@ -55,6 +55,10 @@ def add_server_parsers(sub: argparse._SubParsersAction) -> None:
         api.add_argument("--host", choices=("127.0.0.1", "::1"))
         api.add_argument("--port", type=int)
         api.add_argument("--data-dir", type=Path, default=_default_data_directory())
+    lab = sub.add_parser(
+        "ui-mock-mao-lab", help="serve the separate local in-memory CNY-MAO mock lab"
+    )
+    lab.add_argument("--port", type=int, default=8783)
     mcp = sub.add_parser(
         "serve-mcp", help="launch a stdio agent proxy to the local running control plane"
     )
@@ -122,7 +126,7 @@ def _data_directory(path: Path) -> Path:
     return root
 
 
-async def _serve_api(args: argparse.Namespace) -> int:
+async def _serve_api(args: argparse.Namespace, *, desktop=None) -> int:
     import uvicorn
 
     from .memory.store import MemoryStore
@@ -169,34 +173,38 @@ async def _serve_api(args: argparse.Namespace) -> int:
     ):
         raise ValueError("rule reload files must not contain role token values")
     fixture = args.observe_fixture
+    read_only_bridge = cfg.runtime.mode == "agent_bridge"
+    if read_only_bridge and fixture is None:
+        raise ValueError("agent_bridge requires an explicit --observe-fixture")
     if fixture is not None:
         if (
-            cfg.runtime.mode != "standalone"
+            cfg.runtime.mode not in {"standalone", "agent_bridge"}
             or cfg.llm.provider != "fake"
             or cfg.llm.base_url is not None
             or cfg.perception.mode != "text_only"
             or cfg.perception.vision_enabled
             or rules.execution_mode != "proposal_only"
-            or agent is not None
+            or (agent is not None) != read_only_bridge
             or cfg.server.agent_webhook_url is not None
         ):
-            raise ValueError("mock observation requires the standalone local fake preset")
+            raise ValueError("mock observation requires local proposal-only rules and matching role")
         assert_local_state_location(fixture)
     hook = WebhookPusher(cfg.server.agent_webhook_url)
     data_dir = _data_directory(args.data_dir)
-    db = await MemoryStore.open(data_dir / "memory.sqlite")
+    db = None if read_only_bridge else await MemoryStore.open(data_dir / "memory.sqlite")
     service = None
     try:
-        ledger = SQLiteLedger(data_dir / "audit.sqlite")
+        ledger = None if read_only_bridge else SQLiteLedger(data_dir / "audit.sqlite")
         service = ViewerService(
             room_id=cfg.target.room_id,
             owner_token=owner,
             rules=rules,
             ledger=ledger,
             memory=db,
-            gift_catalog=MOCK_GIFT_CATALOG,
+            gift_catalog=None if read_only_bridge else MOCK_GIFT_CATALOG,
             on_change=hook.offer,
-            _standalone_observer=fixture is not None,
+            _standalone_observer=fixture is not None and not read_only_bridge,
+            _read_only_bridge=read_only_bridge,
         )
         if args.events is not None:
             await _prime_mock_fixture(service, args.events, cfg.target.room_id)
@@ -213,17 +221,28 @@ async def _serve_api(args: argparse.Namespace) -> int:
             agent_token=agent,
             host=host,
             port=port,
+            watch_token=desktop.agent if desktop else None,
         )
+        reload_hook = None
         if reader is not None:
             from .server.rule_reload import OwnerRuleReload
 
-            install_operator_routes(
-                app, console, operator_token=owner, rule_reload=OwnerRuleReload(reader, service)
-            )
-        else:
-            install_operator_routes(app, console, operator_token=owner)
+            reload_hook = OwnerRuleReload(reader, service)
+        install_operator_routes(
+            app, console, operator_token=owner, rule_reload=reload_hook,
+            mount_manual_battery_note=args.command == "ui" and fixture is None,
+            on_persona_saved=(
+                (lambda saved: desktop.watch.sync_persona(
+                    {k: saved[k] for k in ("name", "instructions") if k in saved}
+                ))
+                if desktop is not None
+                else None
+            ),
+        )
         if args.command == "ui":
             mount_web_ui(app)
+            if desktop:
+                desktop.mount(app, owner, service, console)
         server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -243,10 +262,21 @@ async def _serve_api(args: argparse.Namespace) -> int:
 
         if fixture is None:
             show_console()
-            await server.serve()
+            if desktop:
+                await desktop.run(server)
+            else:
+                await server.serve()
+        elif read_only_bridge:
+            from .server.fixture_bridge import serve_with_read_only_fixture
+
+            assert agent is not None
+            await serve_with_read_only_fixture(
+                server, service, fixture, owner_token=owner, agent_token=agent, on_ready=show_console
+            )
         else:
             from .server.fixture_host import serve_with_fixture
 
+            assert ledger is not None
             await serve_with_fixture(
                 server, service, ledger, fixture, cfg, owner_token=owner, on_ready=show_console
             )
@@ -257,10 +287,22 @@ async def _serve_api(args: argparse.Namespace) -> int:
                 service.close()
         finally:
             await hook.close()
-            await db.close()
+            if db is not None:
+                await db.close()
 
 
 def serve_from_args(args: argparse.Namespace) -> int:
+    if args.command == "ui-mock-mao-lab":
+        try:
+            from .server.mock_mao_lab import serve_mock_mao_lab
+
+            return asyncio.run(serve_mock_mao_lab(args.port))
+        except (ValueError, OSError, RuntimeError, ImportError):
+            print(
+                "mock mao lab: could not start; check rebuilt UI assets, the dedicated local token and port",
+                file=sys.stderr,
+            )
+            return 2
     try:
         if args.command in {"serve-api", "ui"}:
             return asyncio.run(_serve_api(args))

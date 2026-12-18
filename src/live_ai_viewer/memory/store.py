@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Self
 
@@ -156,14 +157,21 @@ class MemoryStore:
         async with self._db.execute(query, params):
             pass
 
-    async def save_note(self, note: MemoryNote) -> None:
+    async def save_note(
+        self, note: MemoryNote, *, _require_current: Callable[[], None] | None = None
+    ) -> None:
+        """Save and apply retention; a trusted scope guard may refuse the transaction."""
         # Validate model_construct/model_copy inputs too, without trusting caller internals.
         note = MemoryNote.model_validate(note.model_dump())
         scope = (note.platform, note.room_id, note.session_id or "")
         async with self._lock:
             self._ensure_open()
+            if _require_current is not None:
+                _require_current()
             try:
                 await self._execute("BEGIN IMMEDIATE")
+                if _require_current is not None:
+                    _require_current()
                 await self._execute(
                     """
                     INSERT INTO memory_notes (platform, room_id, session_id, note_id, text, created_at)
@@ -209,6 +217,11 @@ class MemoryStore:
                         """,
                         (*scope[:2], *scope[:2], self._max_sessions),
                     )
+                # No await between the check and enqueueing native COMMIT.
+                # Earlier revocation rolls back both the note and retention;
+                # a commit already handed to SQLite is not undone on receipt loss.
+                if _require_current is not None:
+                    _require_current()
                 await self._db.commit()
             except BaseException:
                 await self._db.rollback()

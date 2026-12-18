@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
-
-from pydantic import ValidationError
 
 from live_ai_viewer.config import ModelCapabilities, PerceptionConfig, RulesConfig, TriggerConfig
 from live_ai_viewer.core.actions import (
@@ -18,19 +16,9 @@ from live_ai_viewer.core.actions import (
     MessageProposal,
     SilenceProposal,
 )
-from live_ai_viewer.core.bus import EventScopeMismatch
 from live_ai_viewer.core.clock import Clock, IdFactory, SystemClock, random_id
 from live_ai_viewer.core.context_window import ContextWindow
-from live_ai_viewer.core.events import (
-    LIVE_EVENT_ADAPTER,
-    BaseLiveEvent,
-    ChatMessageEvent,
-    GiftEvent,
-    LiveEvent,
-    MembershipEvent,
-    RoomStatusEvent,
-    SuperChatEvent,
-)
+from live_ai_viewer.core.events import LiveEvent, RoomStatusEvent
 from live_ai_viewer.core.time_bounds import checked_utc_timestamp
 from live_ai_viewer.decision.capabilities import resolve_media_route
 from live_ai_viewer.decision.engine import DecisionEngine, OnMediaEpoch
@@ -42,30 +30,20 @@ from live_ai_viewer.platforms.registry import PlatformRegistry
 from live_ai_viewer.safety.gate import SafetyGate
 from live_ai_viewer.safety.ledger import SQLiteLedger
 
-# Native media needs its own admission and provenance. Do not accept it from the
-# adapter or attach it to a model request merely because it is a valid LiveEvent.
-_PLATFORM_EVENTS = (
-    RoomStatusEvent,
-    ChatMessageEvent,
-    GiftEvent,
-    SuperChatEvent,
-    MembershipEvent,
+from .observer_input import (
+    _MAX_FIELD_CHARS,
+    ObserverCleanupError,
+    _observation,
+    _ObservationWatermark,
+    _release_source,
 )
+from .observer_input import ObserverInputError as ObserverInputError
+
 _AUDIT_RULES = RulesConfig(execution_mode="proposal_only")
 _MODEL_TIMEOUT = 10.0
-_RELEASE_TIMEOUT = 5.0
-_MAX_FIELD_CHARS = 4096
 StopReason = Literal[
     "source_eof", "event_limit", "time_limit", "confirmed_offline", "unconfirmed_offline"
 ]
-
-
-class ObserverInputError(ValueError):
-    """The configured source did not supply a bounded supported observation."""
-
-
-class ObserverCleanupError(RuntimeError):
-    """Release could not be confirmed. Do not report a successful observation."""
 
 
 class ObserverArchiveError(RuntimeError):
@@ -123,35 +101,6 @@ def _session_ids(scope: ArchiveSessionScope, source: IdFactory) -> IdFactory:
         return hashlib.sha256(value.encode("ascii")).hexdigest()
 
     return next_id
-
-
-def _observation(raw: LiveEvent, scope: tuple[str, str]) -> LiveEvent:
-    if not isinstance(raw, BaseLiveEvent):
-        raise ObserverInputError("observer requires a typed observation")
-    if (raw.platform, raw.room_id) != scope:
-        raise EventScopeMismatch("observation did not match its authorized platform and room")
-    if type(raw) not in _PLATFORM_EVENTS:
-        raise ObserverInputError("observer does not accept this observation kind")
-    try:
-        payload = raw.model_dump(warnings=False)
-        if any(type(value) is str and len(value) > _MAX_FIELD_CHARS for value in payload.values()):
-            raise ObserverInputError("observer field exceeds its local size limit")
-        checked = LIVE_EVENT_ADAPTER.validate_python(payload, strict=True)
-        checked_utc_timestamp(checked.ts)
-    except (AttributeError, ValidationError):
-        raise ObserverInputError("observer received invalid typed data") from None
-    return checked
-
-
-async def _verified_release(step: str, release: Callable[[], Awaitable[None]]) -> None:
-    limit = asyncio.timeout(_RELEASE_TIMEOUT)
-    try:
-        async with limit:
-            await release()
-    except Exception:
-        raise ObserverCleanupError(f"observer {step} was not verified") from None
-    if limit.expired():
-        raise ObserverCleanupError(f"observer {step} exceeded its cleanup deadline")
 
 
 class ObserverSession:
@@ -277,8 +226,7 @@ class ObserverSession:
             raise PermissionError("the configured adapter does not advertise read observations")
 
         events_seen = events_used = audit_records = stale_events = 0
-        latest_ts: float | None = None
-        offline_at_latest = False
+        watermark = _ObservationWatermark()
         last_online: float | None = None
         accepted_in_session = 0
         confirmed_offline: RoomStatusEvent | None = None
@@ -336,18 +284,7 @@ class ObserverSession:
                             predates_session = (
                                 archive is not None and event.ts < archive.scope.started_at
                             )
-                            if predates_session or (
-                                latest_ts is not None
-                                and (
-                                    event.ts < latest_ts
-                                    or (
-                                        event.ts == latest_ts
-                                        and offline_at_latest
-                                        and status is not None
-                                        and status.is_live
-                                    )
-                                )
-                            ):
+                            if predates_session or watermark.stale(event):
                                 stale_events += 1
                             elif await engine.on_event(event):
                                 # A rejected self-echo, offline chat or ordinary
@@ -358,11 +295,7 @@ class ObserverSession:
                                     # newly scheduled model coroutine can start.
                                     _on_accepted_event(event)
                                 events_used += 1
-                                if event.ts != latest_ts:
-                                    latest_ts = event.ts
-                                    offline_at_latest = False
-                                if status is not None and not status.is_live:
-                                    offline_at_latest = True
+                                watermark.accept(event)
                                 if archive is not None:
                                     if status is not None and status.is_live:
                                         last_online = status.ts
@@ -432,11 +365,7 @@ class ObserverSession:
             try:
                 await engine.close()
             finally:
-                try:
-                    if (close := getattr(source, "aclose", None)) is not None:
-                        await _verified_release("iterator close", close)
-                finally:
-                    await _verified_release("disconnect", adapter.disconnect)
+                await _release_source(adapter, source)
 
         task = asyncio.create_task(release())
         cancelled = False

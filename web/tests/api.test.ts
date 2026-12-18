@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ApiError, OperatorApi, apiErrorMessage } from '../src/api.ts'
-import { AGENT_PLACEHOLDER, integrationConfig } from '../src/integrationConfig.ts'
+import { integrationConfig } from '../src/integrationConfig.ts'
 
 const token = 'syntheticoperator1234567890abcdef'
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), {
@@ -83,21 +83,58 @@ test('structured failures are actionable without exposing raw response details',
   await assert.rejects(oversized.get('/v1/status'), { code: 'invalid_response' })
 })
 
-test('MCP snippet contains only an agent placeholder and an explicit literal loopback port', () => {
+const initialTools = [
+  'bind_agent_session', 'join_room', 'get_live_context',
+  'get_safety_status', 'unbind_agent_session',
+]
+
+function parseTemplateFields(text: string) {
+  const [heading, ...lines] = text.trimEnd().split('\n')
+  assert.equal(heading, '[mcp_servers.live_ai_viewer]')
+  return Object.fromEntries(lines.map(line => {
+    const match = /^(command|args|env_vars|enabled_tools) = (.+)$/.exec(line)
+    assert.ok(match)
+    return [match[1], JSON.parse(match[2]!)]
+  }))
+}
+
+test('both MCP templates pin the command, arguments and five initial tools without credentials', () => {
+  const origin = 'http://127.0.0.1:9123'
+  const codex = integrationConfig('codex', origin)
+  const antigravity = integrationConfig('antigravity', origin)
+  const common = { command: 'live-ai-viewer', args: ['serve-mcp', '--api-origin', origin] }
+  assert.deepEqual(parseTemplateFields(codex), {
+    ...common, env_vars: ['LIVE_AI_VIEWER_AGENT_TOKEN'], enabled_tools: initialTools,
+  })
+  assert.deepEqual(JSON.parse(antigravity), {
+    mcpServers: { live_ai_viewer: { ...common, enabledTools: initialTools } },
+  })
+  assert.ok(!antigravity.includes('LIVE_AI_VIEWER_AGENT_TOKEN'))
+  for (const text of [codex, antigravity]) {
+    assert.doesNotMatch(text, /API_TOKEN|INVITE|\$\{|占位|替换为/)
+  }
+})
+
+test('MCP templates use only canonical literal loopback and an explicit valid port', () => {
   for (const [input, expected] of [
     ['http://127.0.0.1:9123', 'http://127.0.0.1:9123'],
     ['http://127.0.0.1:80', 'http://127.0.0.1:80'],
+    ['http://127.0.0.1/', 'http://127.0.0.1:80'],
     ['http://[::1]', 'http://[::1]:80'],
-    ['http://[::1]:8766', 'http://[::1]:8766'],
-    ['https://remote.invalid:4321', 'http://127.0.0.1:8765'],
-    ['http://127.0.0.1:8787?secret=unknown', 'http://127.0.0.1:8765'],
+    ['http://[::1]:65535', 'http://[::1]:65535'],
+    ...[
+      'https://remote.invalid:4321', 'http://remote.invalid',
+      'http://127.0.0.1:8787?secret=unknown', 'http://127.0.0.1:8787/path',
+      'http://127.0.0.1:8787#secret', 'http://user:pass@127.0.0.1:8787',
+      'http://localhost:8787', 'http://127.1:8787', 'http://2130706433:8787',
+      'http://[0:0:0:0:0:0:0:1]:8787', 'http://[::1]:0', 'http://[::1]:65536',
+      ' http://[::1]:8787', 'http://[::1]:8787\n', '',
+    ].map(candidate => [candidate, 'http://127.0.0.1:8765']),
   ]) {
-    const text = integrationConfig(input!)
-    const component = JSON.parse(text).mcpServers['live-ai-viewer']
-    assert.equal(component.command, 'live-ai-viewer')
-    assert.deepEqual(component.args, ['serve-mcp', '--api-origin', expected])
-    assert.deepEqual(component.env, { LIVE_AI_VIEWER_AGENT_TOKEN: AGENT_PLACEHOLDER })
-    assert.ok(!/INVITE|API_TOKEN|unknown|remote\.invalid/.test(text))
+    const codex = parseTemplateFields(integrationConfig('codex', input!))
+    const anti = JSON.parse(integrationConfig('antigravity', input!))
+    assert.equal(codex.args[2], expected)
+    assert.equal(anti.mcpServers.live_ai_viewer.args[2], expected)
   }
 })
 

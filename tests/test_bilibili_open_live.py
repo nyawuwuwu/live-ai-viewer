@@ -3,7 +3,6 @@
 import asyncio
 import logging
 from contextlib import aclosing as _closing
-from types import SimpleNamespace
 
 import pytest
 
@@ -289,6 +288,7 @@ async def test_pinned_sdk_offline_hooks_verify_reinitialization_without_reattach
     monkeypatch,
 ):
     blivedm = pytest.importorskip("blivedm")
+    from aiohttp import WSMessage, WSMsgType
     from blivedm.clients.ws_base import Operation
 
     calls = []
@@ -318,6 +318,8 @@ async def test_pinned_sdk_offline_hooks_verify_reinitialization_without_reattach
         return True
 
     class _Ws:
+        closed = False
+
         async def send_bytes(self, packet):
             pass
 
@@ -326,21 +328,22 @@ async def test_pinned_sdk_offline_hooks_verify_reinitialization_without_reattach
             assert not self._need_init_room
             self._websocket = _Ws()
             await self._on_ws_connect()
-            await self._parse_business_message(
-                SimpleNamespace(operation=Operation.AUTH_REPLY), b'{"code":0}'
-            )
+            await self._on_ws_message(WSMessage(
+                WSMsgType.BINARY, self._make_packet(b'{"code":0}', Operation.AUTH_REPLY), "",
+            ))
             await allow_recovery.wait()
             await self._on_ws_close()
             self._need_init_room = True
             await self._on_before_ws_connect(1)
+            self._websocket = _Ws()
             await self._on_ws_connect()
-            await self._parse_business_message(
-                SimpleNamespace(operation=Operation.AUTH_REPLY), b'{"code":false}'
-            )
+            await self._on_ws_message(WSMessage(
+                WSMsgType.BINARY, self._make_packet(b'{"code":false}', Operation.AUTH_REPLY), "",
+            ))
             assert not source.websocket_authenticated and source.recovery_count == 0
-            await self._parse_business_message(
-                SimpleNamespace(operation=Operation.AUTH_REPLY), b'{"code":0}'
-            )
+            await self._on_ws_message(WSMessage(
+                WSMsgType.BINARY, self._make_packet(b'{"code":0}', Operation.AUTH_REPLY), "",
+            ))
             second_attempt.set()
             await allow_foreign.wait()
             await self._on_ws_close()
@@ -441,3 +444,16 @@ async def test_cancelled_initial_connect_keeps_failed_cleanup_evidence():
     assert not source.websocket_authenticated
     await source.disconnect()
     assert source.cleanup_not_verified
+
+
+async def test_injected_sdk_never_owns_normalized_readiness():
+    source, clients, _ = _fixture()
+    await source.connect(_ROOM)
+    try:
+        assert source.websocket_authenticated and source._readiness_candidate() is None
+        expected = clients[0].emit(text="simulated only")
+        async with _closing(source.events()) as stream:
+            assert await asyncio.wait_for(anext(stream), 1) == expected
+        assert source._readiness_candidate() is None
+    finally:
+        await source.disconnect()

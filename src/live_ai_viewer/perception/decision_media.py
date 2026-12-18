@@ -9,6 +9,7 @@ from enum import Enum, auto
 from ..core.events import AsrTranscriptEvent, AudioClipEvent, VisionFrameEvent
 from ..decision.capabilities import MediaRoute
 from ..decision.llm_client import DecisionInput
+from ..decision.persona import has_projected_asr_anchor
 from .audio_slicer import MAX_CLIP_SEC
 from .base import MAX_JPEG_BYTES, MAX_JPEG_SIDE, PCM_SAMPLE_RATE, PerceptionPayload
 
@@ -77,7 +78,7 @@ def _align(
             or type(transcript) is not AsrTranscriptEvent
             or type(transcript.text) is not str
             or not 0 < len(transcript.text) <= _MAX_TRANSCRIPT
-            or not transcript.text.strip()
+            or not has_projected_asr_anchor(transcript.text)
         ):
             return None
         speech = transcript
@@ -242,7 +243,7 @@ class SessionMedia:
         ):
             return current, None
         if isinstance(request.trigger_event, AsrTranscriptEvent) and (
-            media is None or request.trigger_event != media.transcript
+            media is None or request.trigger_event is not media.transcript
         ):
             return current, None
         if media is None:
@@ -253,14 +254,17 @@ class SessionMedia:
         delta = request.delta
         if (
             media.transcript is not None
-            and media.transcript != request.trigger_event
-            and media.transcript not in delta
+            and media.transcript is not request.trigger_event
+            and not any(item is media.transcript for item in delta)
         ):
             # The existing model boundary still caps the projected rows.
             delta = (*delta, media.transcript)
-        return replace(current, _pending=None), replace(
+        selected = replace(
             request,
             delta=delta,
             audio_clip=media.audio_clip,
             vision_frame=frame,
         )
+        if frame is not None and media.transcript is not None:
+            selected = selected._with_asr_frame(media.transcript, frame)
+        return replace(current, _pending=None), selected

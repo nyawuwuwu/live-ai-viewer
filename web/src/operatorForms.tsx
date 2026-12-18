@@ -10,6 +10,9 @@ export function friendlyError(error: unknown, writing = false): string {
     typeof error === 'object' && error !== null && 'status' in error ? error.status : undefined;
   if (status === 401 || status === 403) return '当前操作者权限已失效，请返回连接页重新授权。';
   if (status === 409) return '配置与当前状态冲突。请重新读取后再手动保存。';
+  if (status === 503 && typeof error === 'object' && error !== null && 'code' in error
+    && error.code === 'operator_review_storage_unavailable')
+    return '本机查看标记暂不可用，请重新读取核对记录。结果和保留额度不受此标记影响。';
   if (status === 503) return '本地服务或草稿存储暂不可用，请先重新读取确认当前状态。';
   if (status === 413) return '内容超出本地接口的大小限制，请缩短后再试。';
   if (status === 400 || status === 422)

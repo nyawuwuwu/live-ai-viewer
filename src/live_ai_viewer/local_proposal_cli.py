@@ -22,8 +22,24 @@ from typing import TYPE_CHECKING
 
 from .config import LLMConfig, ModelCapabilities, PerceptionConfig, RulesConfig
 from .core.actions import ActionExecutionRecord, MessageProposal, SilenceProposal
-from .decision.llm_client import DecisionInput, create_llm_client
-from .decision.persona import Persona, read_bundled_persona
+from .core.events import AsrTranscriptEvent
+from .decision.llm_client import DecisionInput, _parse_proposal_strict, create_llm_client
+from .decision.persona import (
+    Persona,
+    PersonaPrompt,
+    build_prompt,
+    has_projected_asr_anchor,
+    read_bundled_persona,
+)
+from .local_model_check import (
+    _PROTOCOLS,
+    _anthropic_text,
+    _local_messages_request,
+    _local_messages_url,
+    _WireProtocol,
+    add_local_model_protocol_argument,
+    validate_local_model_target,
+)
 from .perception.asr_sensevoice import SenseVoiceASR
 from .perception.audio_slicer import AudioSlicer, FrameVAD, SileroVAD
 from .perception.base import PCM_SAMPLE_RATE, AudioChunk, PerceptionPayload
@@ -44,8 +60,6 @@ _MAX_UTTERANCES = 8
 _CAPTURE_SEC = 45
 _MODEL_SEC = 60
 _REQUEST_SEC = 15
-_ENDPOINT = re.compile(r"http://(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})/v1")
-_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _APPROVED_PERSONA_HASH = "92439896d601c705799195e96e6692c99d6deaa1ec444091c60b3e3ec32b9e43"
 _UNAVAILABLE = (
     "local model unavailable or incompatible; start your OpenAI-compatible server on the "
@@ -88,26 +102,29 @@ class LocalProposalReport:
 
 
 def _config(
-    endpoint: str, model: str, *, allow_local_model: bool, vision: bool
-) -> tuple[LLMConfig, PerceptionConfig, PerceptionConfig]:
+    endpoint: str, model: str, *, allow_local_model: bool, vision: bool,
+    protocol: _WireProtocol = "openai_compat",
+) -> tuple[LLMConfig | None, PerceptionConfig, PerceptionConfig]:
     if allow_local_model is not True:
         raise LocalProposalError(
             "pass --allow-local-model to share approved file observations with your local model"
         )
-    match = _ENDPOINT.fullmatch(endpoint) if type(endpoint) is str else None
-    if match is None or int(match[1]) > 65535:
-        raise LocalProposalError(
-            "endpoint must be literal http://127.0.0.1:<port>/v1 or http://[::1]:<port>/v1"
-        )
-    if type(model) is not str or _MODEL.fullmatch(model) is None:
-        raise LocalProposalError("supply the local server's model identifier with --model")
+    try:
+        validate_local_model_target(endpoint, model)
+    except ValueError as exc:
+        raise LocalProposalError(str(exc)) from None
     if type(vision) is not bool:
         raise LocalProposalError("vision must be explicitly enabled")
-    model_config = LLMConfig(
-        provider="openai_compat",
-        base_url=endpoint,
-        model=model,
-        capabilities=ModelCapabilities(supports_vision=vision),
+    if protocol not in _PROTOCOLS:
+        raise LocalProposalError("select one supported local model protocol")
+    if protocol == "anthropic_messages" and vision:
+        raise LocalProposalError("Anthropic Messages accepts transcript text only; remove --vision")
+    model_config = (
+        LLMConfig(
+            provider="openai_compat", base_url=endpoint, model=model,
+            capabilities=ModelCapabilities(supports_vision=vision),
+        )
+        if protocol == "openai_compat" else None
     )
     # The capture stage always uses ASR. The model's text-only route is real:
     # it never receives audio, and vision is a separate explicit choice.
@@ -288,8 +305,10 @@ async def _audit(
     return records, f"{run_dir.name}/{target.name}"
 
 
-def _bounded_result(proposal: object) -> MessageProposal | SilenceProposal:
-    if isinstance(proposal, SilenceProposal):
+def _bounded_result(
+    proposal: object, *, legacy_failure_reasons: bool = True,
+) -> MessageProposal | SilenceProposal:
+    if legacy_failure_reasons and isinstance(proposal, SilenceProposal):
         if proposal.reason == "model_response_unavailable":
             raise LocalProposalError(_UNAVAILABLE)
         if proposal.reason in {
@@ -310,6 +329,65 @@ def _bounded_result(proposal: object) -> MessageProposal | SilenceProposal:
     return proposal
 
 
+def _messages_prompt(row: PerceptionPayload, persona: Persona) -> PersonaPrompt:
+    event = row.transcript
+    error = "local Messages requires a same-file transcript without attachments"
+    if (
+        type(event) is not AsrTranscriptEvent or row.audio_clip is not None
+        or row.vision_frame is not None
+    ):
+        raise LocalProposalError(error)
+    try:
+        event = AsrTranscriptEvent.model_validate(event.model_dump(warnings=False))
+    except (TypeError, ValueError):
+        raise LocalProposalError(error) from None
+    if (
+        (event.platform, event.room_id) != _SCOPE
+        or not 0 <= event.ts_start < event.ts == event.ts_end <= _MEDIA_SECONDS
+    ):
+        raise LocalProposalError(error)
+    if not has_projected_asr_anchor(event.text):
+        raise LocalProposalError("no usable text in the bounded local transcript")
+    # Use the same disjoint trusted policy and delimiter-safe projection as the existing route.
+    return build_prompt(persona, trigger_event=event)
+
+
+async def _messages_proposal(
+    endpoint: str, model: str, prompt: PersonaPrompt, transport: httpx.MockTransport | None,
+) -> MessageProposal | SilenceProposal:
+    import httpx
+
+    from .decision.llm_backends import _MAX_TOKENS, _BoundedHttp, _HttpRejected
+
+    url = _local_messages_url(endpoint, model)
+    headers, body = _local_messages_request(model, prompt.system, prompt.user, max_tokens=_MAX_TOKENS)
+    try:
+        packet = await _BoundedHttp(
+            url, headers, transport, _REQUEST_SEC, max_body=8192, max_headers=8192,
+            strict_json_mime=True,
+        ).post(body)
+        text = _anthropic_text(packet)
+    except _HttpRejected as exc:
+        if exc.status_code in {401, 403}:
+            raise LocalProposalError("local Messages rejected the keyless request; no audit saved") from None
+        raise LocalProposalError("local Messages returned an HTTP failure; no audit saved") from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise LocalProposalError("local Messages request timed out; no audit saved") from None
+    except (httpx.ProtocolError, ValueError, TypeError, RecursionError):
+        raise LocalProposalError("invalid local Messages envelope; no audit saved") from None
+    except (httpx.HTTPError, OSError):
+        raise LocalProposalError("local Messages endpoint unavailable; no audit saved") from None
+    if type(packet.get("model")) is not str or packet["model"] != model:
+        raise LocalProposalError("local Messages did not confirm the selected model; no audit saved")
+    if text is None:
+        raise LocalProposalError("local Messages refused the request; no audit saved")
+    try:
+        proposal = _parse_proposal_strict(text)
+    except (ValueError, TypeError, RecursionError):
+        raise LocalProposalError("local Messages did not return a valid text proposal; no audit saved") from None
+    return _bounded_result(proposal, legacy_failure_reasons=False)
+
+
 async def run_local_proposal(
     path: str | Path,
     *,
@@ -317,6 +395,7 @@ async def run_local_proposal(
     model: str,
     allow_local_model: bool = False,
     vision: bool = False,
+    protocol: _WireProtocol = "openai_compat",
     vad: FrameVAD,
     asr: SenseVoiceASR,
     audit_dir: str | Path | None = None,
@@ -327,7 +406,7 @@ async def run_local_proposal(
     import httpx
 
     model_cfg, capture, inference = _config(
-        endpoint, model, allow_local_model=allow_local_model, vision=vision
+        endpoint, model, allow_local_model=allow_local_model, vision=vision, protocol=protocol
     )
     persona = _approved_persona()
     local = _local_path(path)
@@ -351,7 +430,7 @@ async def run_local_proposal(
     if not candidates:
         return LocalProposalReport(inference.mode, samples, frames, 0, 0, (), None)
 
-    client = create_llm_client(
+    client = None if model_cfg is None else create_llm_client(
         model_cfg,
         inference,
         persona=persona,
@@ -364,25 +443,35 @@ async def run_local_proposal(
     with_image = 0
     try:
         async with asyncio.timeout(_MODEL_SEC):
-            for row in candidates:
-                text = row.transcript
-                assert text is not None
-                frame = row.vision_frame if vision else None
-                if frame is not None and (
-                    frame.ts > text.ts_end
-                    or text.ts_end - frame.ts > 2 * inference.frame_interval_sec
-                ):
-                    frame = None
-                result = await client.propose(
-                    DecisionInput(
-                        trigger_reason="local_media_observation",
-                        trigger_event=text,
-                        vision_frame=frame,
-                        room_scope=_SCOPE,
+            if protocol == "anthropic_messages":
+                # Validate all observations before sending any of them to the selected server.
+                if frames or len(candidates) > _MAX_UTTERANCES:
+                    raise LocalProposalError("unexpected observations on the local text-only route")
+                prompts = tuple(_messages_prompt(row, persona) for row in candidates)
+                for prompt in prompts:
+                    proposals.append(await _messages_proposal(endpoint, model, prompt, transport))
+            else:
+                from .decision.llm_backends import RemoteProposalClient
+
+                if type(client) is not RemoteProposalClient:
+                    raise LocalProposalError("expected the selected local OpenAI-compatible client")
+                for row in candidates:
+                    text = row.transcript
+                    assert text is not None
+                    frame = row.vision_frame if vision else None
+                    if frame is not None and (
+                        frame.ts > text.ts_end
+                        or text.ts_end - frame.ts > 2 * inference.frame_interval_sec
+                    ):
+                        frame = None
+                    request = DecisionInput(
+                        trigger_reason="local_media_observation", trigger_event=text, room_scope=_SCOPE
                     )
-                )
-                proposals.append(_bounded_result(result))
-                with_image += int(frame is not None)
+                    if frame is not None:
+                        request = request._with_asr_frame(text, frame)
+                    result, serialized_image = await client._propose_observed(request)
+                    proposals.append(_bounded_result(result))
+                    with_image += int(serialized_image)
     except TimeoutError:
         raise LocalProposalError(
             "local model run exceeded sixty seconds; no audit was saved"
@@ -394,9 +483,17 @@ async def run_local_proposal(
     )
 
 
+class LocalProposalArgumentParser(argparse.ArgumentParser):
+    """Used only with a newly explicit protocol; don't echo mistaken key arguments."""
+
+    def error(self, message: str) -> None:
+        self.exit(2, "local-propose: invalid arguments; check --help\n")
+
+
 def add_local_propose_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input", required=True, help="approved local media file, no URLs")
-    parser.add_argument("--endpoint", required=True, help="literal loopback /v1 OpenAI API base")
+    parser.add_argument("--endpoint", required=True, help="literal loopback /v1 API base")
+    add_local_model_protocol_argument(parser)
     parser.add_argument("--model", required=True, help="model already loaded in your local server")
     parser.add_argument("--silero-model", required=True, help="local supported Silero ONNX")
     parser.add_argument("--sensevoice-model", required=True, help="local supported SenseVoice ONNX")
@@ -417,9 +514,11 @@ def add_local_propose_arguments(parser: argparse.ArgumentParser) -> None:
 
 def local_propose_from_args(args: argparse.Namespace) -> int:
     started = time.monotonic()
+    protocol = args.protocol or "openai_compat"
     try:
         _config(
-            args.endpoint, args.model, allow_local_model=args.allow_local_model, vision=args.vision
+            args.endpoint, args.model, allow_local_model=args.allow_local_model, vision=args.vision,
+            protocol=protocol,
         )
         media = _local_path(args.input)
         assets = [
@@ -443,6 +542,7 @@ def local_propose_from_args(args: argparse.Namespace) -> int:
                 model=args.model,
                 allow_local_model=args.allow_local_model,
                 vision=args.vision,
+                protocol=protocol,
                 vad=vad,
                 asr=asr,
                 audit_dir=args.audit_dir,

@@ -6,7 +6,7 @@ import pytest
 
 from live_ai_viewer.server import agent_proxy
 from live_ai_viewer.server.agent_dispatch import AgentDispatchError
-from live_ai_viewer.server.agent_proxy import AgentHTTPProxy, valid_token
+from live_ai_viewer.server.agent_proxy import AgentHTTPProxy, AgentProxyDiagnostic, valid_token
 
 ORIGIN = "http://127.0.0.1:8765"
 KEY = "Z" * 48  # synthetic test credential
@@ -77,6 +77,75 @@ async def test_only_known_exact_errors_exposed(status, body, expected):
     with pytest.raises(AgentDispatchError) as err:
         await p.call("get_live_context", {})
     assert str(err.value) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "media", "error_type", "expected"),
+    [
+        (401, b'{"error":"unauthorized"}', "application/json", AgentProxyDiagnostic, "agent_auth_rejected"),
+        (404, b'{ "error": "not_found" }', "application/json", AgentProxyDiagnostic, "agent_rpc_not_found"),
+        (404, b'{"error":"unknown_tool"}', "application/json", AgentDispatchError, "unknown_tool"),
+        (401, b'{"error":"not_found"}', "application/json", AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"unauthorized"}', "application/json", AgentDispatchError, "operation_failed"),
+        (403, b'{"error":"unauthorized"}', "application/json", AgentDispatchError, "operation_failed"),
+        (500, b'{"error":"not_found"}', "application/json", AgentDispatchError, "operation_failed"),
+        (401, b'{"error":"agent_auth_rejected"}', "application/json", AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found","other":null}', "application/json", AgentDispatchError, "operation_failed"),
+        (401, b'{"error":"unauthorized","error":"unauthorized"}', "application/json", AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"unknown_tool","error":"not_found"}', "application/json", AgentDispatchError, "operation_failed"),
+        (401, b'[["error","unauthorized"]]', "application/json", AgentDispatchError, "operation_failed"),
+        (401, b'{"error":"unauthorized"}', "text/plain", AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}' + b" " * 256, "application/json", AgentDispatchError, "operation_failed"),
+    ],
+)
+async def test_new_diagnostics_require_exact_bounded_local_error_object(
+    status, body, media, error_type, expected,
+):
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, str(request.url)))
+        return httpx.Response(status, content=body, headers={"Content-Type": media})
+
+    proxy = AgentHTTPProxy(ORIGIN, KEY, transport=httpx.MockTransport(respond))
+    with pytest.raises(error_type) as probe:
+        await proxy.call("get_live_context", {})
+    assert str(probe.value) == expected
+    assert seen == [("POST", ORIGIN + "/v1/agent-rpc/get_live_context")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "media", "error_type", "expected"),
+    [
+        (401, b'{"error":"unauthorized"}', ("application/json", "application/json"), AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}', ("application/json; charset=utf-8, text/plain",), AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}', ("application/json; profile=example",), AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}', ("application/json; charset=utf-8; charset=utf-8",), AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}', ("application/json; charset=UTF-16",), AgentDispatchError, "operation_failed"),
+        (401, b'\xef\xbb\xbf{"error":"unauthorized"}', ("application/json",), AgentDispatchError, "operation_failed"),
+        (401, '{"error":"unauthorized"}'.encode("utf-32"), ("application/json",), AgentDispatchError, "operation_failed"),
+        (404, b'{"error":"not_found"}\xff', ("application/json",), AgentDispatchError, "operation_failed"),
+        (401, b'{"error":"unauthorized"}', ("application/json; charset=UTF-8",), AgentProxyDiagnostic, "agent_auth_rejected"),
+        (403, '{"error":"lease_invalid"}'.encode("utf-16"), ("application/json",), AgentDispatchError, "lease_invalid"),
+        (404, b'{"error":"unknown_tool"}', ("application/json; charset=utf-8", "text/plain"), AgentDispatchError, "unknown_tool"),
+    ],
+)
+async def test_new_diagnostic_mime_and_encoding_guard_does_not_change_legacy(
+    status, body, media, error_type, expected,
+):
+    seen = []
+
+    def respond(request):
+        seen.append((request.method, str(request.url)))
+        return httpx.Response(status, content=body, headers=[("Content-Type", x) for x in media])
+
+    proxy = AgentHTTPProxy(ORIGIN, KEY, transport=httpx.MockTransport(respond))
+    with pytest.raises(error_type) as probe:
+        await proxy.call("get_live_context", {})
+    assert str(probe.value) == expected
+    assert seen == [("POST", ORIGIN + "/v1/agent-rpc/get_live_context")]
 
 
 @pytest.mark.asyncio

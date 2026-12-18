@@ -7,6 +7,7 @@ from ..core.context_window import ContextItem
 from ..core.events import AsrTranscriptEvent, AudioClipEvent, ChatMessageEvent, VisionFrameEvent
 from ..decision.capabilities import MediaRoute
 from ..decision.llm_client import DecisionInput, LLMClient
+from ..decision.persona import has_projected_asr_anchor
 from .base import PerceptionPayload
 
 _CONTEXT_LIMIT = 16
@@ -74,7 +75,10 @@ async def propose_perception(
             return SilenceProposal(reason="no_perception_proposal")
         end = audio.ts_end
     elif route.mode == "asr_plus_vision":
-        if route.include_audio or transcript is None or not transcript.text.strip():
+        if (
+            route.include_audio or transcript is None
+            or not has_projected_asr_anchor(transcript.text)
+        ):
             return SilenceProposal(reason="no_perception_proposal")
         # Never forward audio on the local ASR route, even with a malformed mixed payload.
         audio = None
@@ -86,17 +90,18 @@ async def propose_perception(
         history, fresh = _timeline(recent, delta, transcript)
     except (TypeError, ValueError):
         return SilenceProposal(reason="invalid_perception_scope")
-    result = await client.propose(
-        DecisionInput(
-            trigger_reason="perception_speech",
-            trigger_event=transcript,
-            recent=history,
-            delta=fresh,
-            audio_clip=audio,
-            vision_frame=frame,
-            room_scope=scope,
-        )
+    request = DecisionInput(
+        trigger_reason="perception_speech",
+        trigger_event=transcript,
+        recent=history,
+        delta=fresh,
+        audio_clip=audio,
+        vision_frame=frame,
+        room_scope=scope,
     )
+    if transcript is not None and frame is not None:
+        request = request._with_asr_frame(transcript, frame)
+    result = await client.propose(request)
     if isinstance(result, (MessageProposal, SilenceProposal)):
         return result
     return SilenceProposal(reason="unsupported_perception_proposal")

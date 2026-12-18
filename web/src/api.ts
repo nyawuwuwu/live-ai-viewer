@@ -302,7 +302,7 @@ export class OperatorApi {
     const timer = globalThis.setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, 7000)
+    }, path === '/v1/watch/stop' ? 20000 : 7000)
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',
@@ -361,6 +361,8 @@ export interface ViewerStatus {
   platform: 'mock'
   room_id: string
   agent_rpc_enabled?: boolean
+  mock_observer?: unknown
+  mock_observer_mode?: unknown
   binding: {
     bound: boolean
     joined: boolean

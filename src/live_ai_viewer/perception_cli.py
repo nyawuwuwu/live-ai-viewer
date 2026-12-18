@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import re
 import sys
 from collections.abc import Iterable
 from contextlib import aclosing
@@ -14,12 +16,25 @@ from pathlib import Path
 from .config import ModelCapabilities, PerceptionConfig
 from .perception.asr_sensevoice import SenseVoiceASR
 from .perception.audio_slicer import AudioSlicer, FrameVAD, SileroVAD
-from .perception.base import PCM_SAMPLE_RATE, AudioChunk, PerceptionPayload
+from .perception.base import PCM_SAMPLE_RATE, AudioChunk, ImageChunk, PerceptionPayload
 from .perception.media_pipeline import MediaPipeline, MediaPipelineError
 from .perception.session import PerceptionSession
 
 _LOCAL_ROOM = "local-fixture"
 _MAX_SECONDS = 120
+_STARTUP_TIMEOUT = 12.0
+_STARTUP_MAX_BYTES = 128 * 1024 * 1024
+_LOCATOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_WINDOWS_FILE = re.compile(r"^[a-zA-Z]:[/\\]")
+_STARTUP_MESSAGES = {
+    "ready": "Requested local samples decoded; this is a startup check only.",
+    "not_local_file": "Choose a supported local regular file, not a URL, device, or playlist.",
+    "ffmpeg_missing": "FFmpeg is unavailable; install an fd-capable FFmpeg suite.",
+    "ffprobe_missing": "FFprobe is unavailable; install an fd-capable FFmpeg suite.",
+    "timed_out": "The local decode startup deadline was reached.",
+    "too_large": "The local sample exceeds the 128 MiB startup limit.",
+    "decode_failed": "Could not verify all selected tracks; check the file or choose audio/video alone.",
+}
 
 
 @dataclass(slots=True)
@@ -174,3 +189,104 @@ def perceive_from_args(args: argparse.Namespace) -> int:
         return 130
     print(json.dumps(report.summary(), ensure_ascii=False, allow_nan=False, sort_keys=True))
     return 0
+
+
+@dataclass(slots=True)
+class StartupMediaReport:
+    audio: str
+    video: str
+    diagnostic: str = "ready"
+
+    def summary(self) -> dict[str, object]:
+        return {
+            "scope": "local_file_startup",
+            "ready": self.diagnostic == "ready",
+            **asdict(self),
+            "message": _STARTUP_MESSAGES[self.diagnostic],
+        }
+
+
+def _startup_input_syntax(source: str) -> bool:
+    """Reject known locator syntaxes before any attempt to open the input."""
+    name = source.strip()
+    if not name or "\0" in source or "://" in name or name.replace("\\", "/").startswith("//"):
+        return False
+    if _LOCATOR.match(name):
+        return os.name == "nt" and _WINDOWS_FILE.match(name) is not None
+    return True
+
+
+def _startup_failure(error: MediaPipelineError) -> str:
+    # Map only our executable's fixed diagnostics, never print decoder output.
+    message = str(error)
+    if message in (
+        "media input must be a local regular file",
+        "media input must be a local regular file, not a URL/share",
+        "unsupported local media format; playlists are disabled",
+        "could not open a local media file",
+    ):
+        return "not_local_file"
+    if message == "local media exceeds the input file size limit":
+        return "too_large"
+    if message == "FFmpeg is unavailable; install an fd-capable FFmpeg suite":
+        return "ffmpeg_missing"
+    if message == "FFprobe is unavailable; install an fd-capable FFmpeg suite":
+        return "ffprobe_missing"
+    if message == "timed out verifying local video timing":
+        return "timed_out"
+    return "decode_failed"
+
+
+async def _check_startup_samples(
+    source: str, *, audio: bool, video: bool, report: StartupMediaReport
+) -> str:
+    if not _startup_input_syntax(source):
+        return "not_local_file"
+    config = PerceptionConfig(vision_enabled=video, frame_interval_sec=0.25)
+    stream = MediaPipeline(config).stream(
+        source, include_audio=audio, include_vision=video, max_source_bytes=_STARTUP_MAX_BYTES
+    )
+    try:
+        async with asyncio.timeout(_STARTUP_TIMEOUT):
+            async with aclosing(stream) as chunks:
+                async for chunk in chunks:
+                    if isinstance(chunk, AudioChunk):
+                        report.audio = "sample_decoded"
+                    elif isinstance(chunk, ImageChunk):
+                        report.video = "sample_decoded"
+                    if (not audio or report.audio == "sample_decoded") and (
+                        not video or report.video == "sample_decoded"
+                    ):
+                        return "ready"  # aclosing ensures the shared pipeline reaps its child.
+    except TimeoutError:
+        return "timed_out"
+    except MediaPipelineError as error:
+        return _startup_failure(error)
+    except (OSError, ValueError, RuntimeError):
+        return "decode_failed"
+    return "decode_failed"
+
+
+def add_media_check_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--input", required=True, help="trusted, stable local file only; no URL, share, or device"
+    )
+    parser.add_argument("--tracks", choices=("both", "audio", "video"), default="both")
+
+
+def media_check_from_args(args: argparse.Namespace) -> int:
+    audio = args.tracks in ("both", "audio")
+    video = args.tracks in ("both", "video")
+    report = StartupMediaReport(
+        audio="not_verified" if audio else "not_requested",
+        video="not_verified" if video else "not_requested",
+    )
+    try:
+        report.diagnostic = asyncio.run(
+            _check_startup_samples(args.input, audio=audio, video=video, report=report)
+        )
+    except KeyboardInterrupt:
+        print("media-check: stopped", file=sys.stderr)
+        return 130
+    print(json.dumps(report.summary(), ensure_ascii=False, allow_nan=False, sort_keys=True))
+    return 0 if report.diagnostic == "ready" else 2

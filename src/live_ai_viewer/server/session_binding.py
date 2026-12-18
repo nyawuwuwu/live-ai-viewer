@@ -122,16 +122,22 @@ class SessionBinding:
         self._lease: _Lease | None = None
         self._closed = False
 
-    def issue_invite(self) -> IssuedCapability:
+    def issue_invite(
+        self, *, _require_available: Callable[[], None] | None = None
+    ) -> IssuedCapability:
         self._ensure_open()
         self._current()
+        if _require_available is not None:
+            _require_available()
         if self._lease is not None:
             raise BindingConflictError("an agent is already bound")
         raw = secrets.token_urlsafe(32)
         self._invite = _Invite(token_digest(raw), _deadline(self._clock.now(), self._invite_ttl))
         return IssuedCapability(raw, self._invite_ttl)
 
-    def bind(self, invite_token: str, session_id: str) -> IssuedCapability:
+    def bind(
+        self, invite_token: str, session_id: str, *, initially_joined: bool = True
+    ) -> IssuedCapability:
         # Session labels do not confer authority or become a storage scope.
         if type(session_id) is not str or not 1 <= len(session_id) <= 128 or not session_id.strip():
             raise ValueError("session_id must be a nonempty label of at most 128 characters")
@@ -145,7 +151,9 @@ class SessionBinding:
         # Validate/schedule before consumption, so a bad clock can't create a
         # half-bound session or accidentally leave an orphaned capability.
         raw = secrets.token_urlsafe(32)
-        state = _Lease(secrets.token_hex(16), token_digest(raw), self._clock.now())
+        state = _Lease(
+            secrets.token_hex(16), token_digest(raw), self._clock.now(), joined=initially_joined
+        )
         self._renew(state)
         self._invite = None
         self._lease = state
@@ -155,6 +163,43 @@ class SessionBinding:
     def require(self, token: str, *, joined: bool = False, renew: bool = True) -> str:
         """Return the internal random lease ID, distinct from the agent's label/token."""
         return self._authenticate(token, joined=joined, renew=renew).key
+
+    def _capture_joined_scope(self, token: str) -> tuple[str, Callable[[], None]]:
+        """Pin a joined lease generation for a pending local SQLite mutation."""
+        return self._pin_joined(self._authenticate(token, joined=True))
+
+    def _snapshot_joined_scope(self) -> tuple[str, Callable[[], None]] | None:
+        """Snapshot an existing joined generation for trusted intake, without renewal."""
+        state = self._current()
+        return self._pin_joined(state) if state is not None and state.joined else None
+
+    def _capture_joined_transport_close(self, token: str) -> Callable[[], bool]:
+        """Pin the current synthetic host connection's joined generation."""
+        state = self._authenticate(token, joined=True, renew=False)
+        _, require_current = self._pin_joined(state)
+
+        def close_transport() -> bool:
+            try:
+                require_current()
+            except (AuthorityError, RoomNotJoinedError):
+                return False
+            self._revoke(state)
+            return True
+
+        return close_transport
+
+    def _pin_joined(self, state: _Lease) -> tuple[str, Callable[[], None]]:
+        generation = state.generation
+
+        def require_current() -> None:
+            # No bearer secret retained in the guard and no lease renewal
+            # from a waiting or completing storage operation.
+            if self._current() is not state:
+                raise AuthorityError("invalid, expired or revoked agent capability")
+            if not state.joined or state.generation != generation:
+                raise RoomNotJoinedError("agent subscription changed during the operation")
+
+        return state.key, require_current
 
     def join(self, token: str) -> None:
         state = self._authenticate(token)
@@ -216,6 +261,13 @@ class SessionBinding:
     def discard_events(self) -> None:
         if (state := self._current()) is not None:
             state.events.clear()
+
+    def clear_delivery(self) -> None:
+        """Drop pending deliveries and wake a local wait without reviving a lease."""
+        if (state := self._current()) is not None:
+            state.events.clear()
+            state.steers.clear()
+            self._wake(state)
 
     def steer(self, text: str) -> None:
         state = self._current()

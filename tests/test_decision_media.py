@@ -245,6 +245,9 @@ def test_explicitly_selected_asr_trigger_does_not_duplicate_or_swap_utterance():
     state, chosen = _put(_new(), PerceptionPayload(transcript=_speech(), vision_frame=_frame()))
     old = replace(_INPUT, trigger_event=chosen.transcript.model_copy(update={"text": "other"}))
     assert state.take_for(old, request_epoch=state.epoch, now=1008)[1] is None
+    equal_copy = replace(_INPUT, trigger_event=chosen.transcript.model_copy())
+    assert equal_copy.trigger_event == chosen.transcript
+    assert state.take_for(equal_copy, request_epoch=state.epoch, now=1008)[1] is None
     selected = replace(_INPUT, trigger_reason="asr_question", trigger_event=chosen.transcript)
     assert state.take_for(selected, request_epoch=state.epoch, now=1038)[1] is None
     used, helped = state.take_for(selected, request_epoch=state.epoch, now=1008)

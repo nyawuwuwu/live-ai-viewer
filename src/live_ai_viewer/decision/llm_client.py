@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
+from weakref import ReferenceType, ref
 
 from ..config import LLMConfig, PerceptionConfig
 from ..core.actions import PROPOSAL_ADAPTER, ActionProposal, MessageProposal, SilenceProposal
 from ..core.context_window import ContextItem
 from ..core.events import (
+    AsrTranscriptEvent,
     AudioClipEvent,
     ChatMessageEvent,
     LiveEvent,
@@ -27,7 +29,15 @@ _MAX_RESPONSE_CHARS = 8192
 _ALLOWED_OUTPUTS = {"send_message", "silence"}
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
+class _ASRFramePair:
+    # Local selection evidence, not a wire type or authorization of the source.
+    request: ReferenceType[DecisionInput]
+    transcript: AsrTranscriptEvent
+    frame: VisionFrameEvent
+
+
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class DecisionInput:
     """Trusted trigger classification and the bounded cohort of untrusted observations."""
 
@@ -40,6 +50,19 @@ class DecisionInput:
     audio_clip: AudioClipEvent | None = None
     vision_frame: VisionFrameEvent | None = None
     room_scope: tuple[str, str] | None = None
+    _asr_frame_pair: _ASRFramePair | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _with_asr_frame(
+        self, transcript: AsrTranscriptEvent, frame: VisionFrameEvent
+    ) -> DecisionInput:
+        """Bind the same selected objects to only this actual local request."""
+        selected = replace(self, vision_frame=frame)
+        object.__setattr__(
+            selected, "_asr_frame_pair", _ASRFramePair(ref(selected), transcript, frame)
+        )
+        return selected
 
 
 class LLMClient(Protocol):
@@ -66,26 +89,31 @@ def parse_proposal(response: str, *, structured: bool = False) -> MessageProposa
     duplicate keys, gifts, and fullwidth pseudo-JSON are not accepted.
     """
     try:
-        if not isinstance(response, str) or len(response) > _MAX_RESPONSE_CHARS:
-            raise ValueError("not a bounded text response")
-        data = json.loads(
-            response, object_pairs_hook=_unique_object, parse_constant=_reject_constant
-        )
-        if not isinstance(data, dict) or data.get("proposal_type") not in _ALLOWED_OUTPUTS:
-            raise ValueError("not a supported text proposal")
-        if structured:
-            if set(data) != {"proposal_type", "reason", "text"}:
-                raise ValueError("invalid structured response fields")
-            if data["proposal_type"] == "silence":
-                if data["text"] is not None:
-                    raise ValueError("structured silence forbids message text")
-                del data["text"]
-        proposal = PROPOSAL_ADAPTER.validate_python(data, strict=True)
-        if isinstance(proposal, (MessageProposal, SilenceProposal)):
-            return proposal
+        return _parse_proposal_strict(response, structured=structured)
     except (TypeError, ValueError, RecursionError):
-        pass
-    return SilenceProposal(reason="invalid_model_output")
+        return SilenceProposal(reason="invalid_model_output")
+
+
+def _parse_proposal_strict(
+    response: str, *, structured: bool = False,
+) -> MessageProposal | SilenceProposal:
+    """Validate the actual reply; never represent a parse failure as model silence."""
+    if not isinstance(response, str) or len(response) > _MAX_RESPONSE_CHARS:
+        raise ValueError("not a bounded text response")
+    data = json.loads(response, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    if not isinstance(data, dict) or data.get("proposal_type") not in _ALLOWED_OUTPUTS:
+        raise ValueError("not a supported text proposal")
+    if structured:
+        if set(data) != {"proposal_type", "reason", "text"}:
+            raise ValueError("invalid structured response fields")
+        if data["proposal_type"] == "silence":
+            if data["text"] is not None:
+                raise ValueError("structured silence forbids message text")
+            del data["text"]
+    proposal = PROPOSAL_ADAPTER.validate_python(data, strict=True)
+    if not isinstance(proposal, (MessageProposal, SilenceProposal)):
+        raise ValueError("not a supported text proposal")
+    return proposal
 
 
 def _chinese_or_unspecified(text: str) -> bool:

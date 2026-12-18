@@ -17,6 +17,7 @@ from .agent_dispatch import (
     agent_tool_specs,
     validate_agent_arguments,
 )
+from .agent_proxy import AgentProxyDiagnostic
 
 _STDIO_ONLY = (
     "Live AI Viewer MCP supports stdio only; use the separately secured local control plane."
@@ -138,7 +139,7 @@ class StdioViewerMCP(FastMCP):
             # low-level MCP serialization or surface arbitrary exception detail.
             json.dumps(result, allow_nan=False)
             return _media_result(name, result)
-        except AgentDispatchError as exc:
+        except (AgentDispatchError, AgentProxyDiagnostic) as exc:
             raise ToolError(exc.code) from None
         except Exception:
             raise ToolError("operation_failed") from None

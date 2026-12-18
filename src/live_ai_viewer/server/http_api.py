@@ -87,7 +87,8 @@ def _error(status: int, code: str) -> JSONResponse:
 
 class _LoopbackBoundary:
     def __init__(
-        self, app: ASGIApp, *, host: str, port: int, operator_token: str, agent_token: str | None
+        self, app: ASGIApp, *, host: str, port: int, operator_token: str, agent_token: str | None,
+        watch_token: str | None = None,
     ):
         if (
             host not in {"localhost", "127.0.0.1", "::1"}
@@ -103,6 +104,9 @@ class _LoopbackBoundary:
         self._origins = {f"http://{entry}" for entry in self._hosts}
         self._operator = _parse_token(operator_token)
         self._agent = _parse_token(agent_token) if agent_token is not None else None
+        self._watch = _parse_token(watch_token) if watch_token is not None else None
+        if self._watch is not None and self._watch in (self._agent, self._operator):
+            raise ValueError("watch credential must be independent")
         if self._agent is not None and secrets.compare_digest(self._operator, self._agent):
             raise ValueError("agent and operator tokens must be distinct")
 
@@ -155,6 +159,8 @@ class _LoopbackBoundary:
                 return
             agent_route = path == "/v1/agent-rpc" or path.startswith("/v1/agent-rpc/")
             target = self._agent if agent_route else self._operator
+            if path.startswith("/v1/watch-agent/"):
+                target = self._watch
             if target is None:
                 await _error(404, "not_found")(scope, receive, secured)
                 return
@@ -398,6 +404,7 @@ def create_http_app(
     host: str = "127.0.0.1",
     port: int = 8765,
     agent_token: str | None = None,
+    watch_token: str | None = None,
 ) -> FastAPI:
     """Bind only to this host/port with proxy headers and access logging disabled."""
     from .agent_dispatch import AGENT_TOOL_NAMES, AgentDispatchError, dispatch_agent_tool
@@ -415,6 +422,7 @@ def create_http_app(
         port=port,
         operator_token=operator_token,
         agent_token=agent_token,
+        watch_token=watch_token,
     )
     service.authorize_human(operator_token)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -424,6 +432,7 @@ def create_http_app(
         port=port,
         operator_token=operator_token,
         agent_token=agent_token,
+        watch_token=watch_token,
     )
 
     @app.exception_handler(_BadRequest)

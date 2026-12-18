@@ -11,8 +11,6 @@ import os
 import re
 import stat
 import tempfile
-import time
-from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -23,7 +21,6 @@ from pydantic import Field, field_validator, model_validator
 
 from live_ai_viewer.config import ConfigModel, PerceptionConfig, RulesConfig
 from live_ai_viewer.core.events import ChatMessageEvent
-from live_ai_viewer.core.time_bounds import checked_utc_timestamp
 from live_ai_viewer.decision.llm_client import DecisionInput, FakeLLMClient
 from live_ai_viewer.decision.persona import Persona
 from live_ai_viewer.platforms.base import GiftSpec
@@ -31,6 +28,7 @@ from live_ai_viewer.platforms.base import GiftSpec
 from .private_state import assert_local_state_location, assert_private_state_path
 from .service import ViewerService
 from .session_binding import BindingConflictError
+from .unknown_review import REVIEW_PERSISTENCE
 
 MOCK_GIFT_CATALOG = MappingProxyType(
     {
@@ -47,7 +45,6 @@ _NAME = "operator-drafts.json"
 _LOCK = ".operator-drafts.lock"
 _MAX_FILE_BYTES = 16384
 _MAX_PERSONA_BYTES = 4096
-_MAX_SEEN = 200
 _MAX_REVISION = 2**53 - 1
 Provider = Literal["fake", "openai_compat", "gemini_native"]
 Revision = Annotated[int, Field(ge=0, le=_MAX_REVISION)]
@@ -172,10 +169,12 @@ class OperatorConsole:
         )
         self._check_persona_privacy(self._state.persona)
         self._root = None if data_dir is None else self._checked_dir(data_dir)
-        self._seen: OrderedDict[str, float] = OrderedDict()
+
+    def authorize_human(self, owner_token: str) -> None:
+        self._service.authorize_human(owner_token)
 
     def protect_owner_token(self, owner_token: str) -> None:
-        self._service.authorize_human(owner_token)
+        self.authorize_human(owner_token)
         if owner_token not in self._credentials:
             self._credentials += (owner_token,)
         self._check_persona_privacy(self._state.persona)
@@ -468,26 +467,14 @@ class OperatorConsole:
         return self.gifts(operator_token)
 
     async def safety_review(self, operator_token: str) -> dict[str, object]:
-        rows = await self._service.list_unknown_executions(operator_token, limit=20)
-        return {
-            "records": [
-                {**row, "seen_locally_at": self._seen.get(str(row["execution_id"]))} for row in rows
-            ],
-            "persistence": "process_only",
-        }
+        return await self._service.human_unknown_review(operator_token)
 
     async def acknowledge(self, operator_token: str, execution_id: str) -> dict[str, object]:
-        receipt = await self._service.human_unknown_execution(operator_token, execution_id)
-        if receipt is None:
-            raise BindingConflictError("there is no matching local UNKNOWN review item")
-        if execution_id not in self._seen:
-            self._seen[execution_id] = checked_utc_timestamp(time.time())
-            if len(self._seen) > _MAX_SEEN:
-                self._seen.popitem(last=False)
+        seen_at = await self._service.human_acknowledge_unknown(operator_token, execution_id)
         return {
             "execution_id": execution_id,
-            "seen_locally_at": self._seen[execution_id],
+            "seen_locally_at": seen_at,
             "manual_review_required": True,
             "retry_allowed": False,
-            "persistence": "process_only",
+            "persistence": REVIEW_PERSISTENCE,
         }
