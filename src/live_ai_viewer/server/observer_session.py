@@ -1,0 +1,308 @@
+"""A supervised, single-room mock observer. No production platform or sender is wired."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+from pydantic import ValidationError
+
+from live_ai_viewer.config import RulesConfig, TriggerConfig
+from live_ai_viewer.core.actions import (
+    ActionExecutionRecord,
+    ActionProposal,
+    MessageProposal,
+    SilenceProposal,
+)
+from live_ai_viewer.core.bus import EventScopeMismatch
+from live_ai_viewer.core.clock import Clock, IdFactory, SystemClock, random_id
+from live_ai_viewer.core.context_window import ContextWindow
+from live_ai_viewer.core.events import (
+    LIVE_EVENT_ADAPTER,
+    BaseLiveEvent,
+    ChatMessageEvent,
+    GiftEvent,
+    LiveEvent,
+    MembershipEvent,
+    RoomStatusEvent,
+    SuperChatEvent,
+)
+from live_ai_viewer.core.time_bounds import checked_utc_timestamp
+from live_ai_viewer.decision.engine import DecisionEngine
+from live_ai_viewer.decision.llm_client import DecisionInput, LLMClient
+from live_ai_viewer.platforms.base import LivePlatformAdapter
+from live_ai_viewer.platforms.registry import PlatformRegistry
+from live_ai_viewer.safety.gate import SafetyGate
+from live_ai_viewer.safety.ledger import SQLiteLedger
+
+# Native media needs its own admission and provenance. Do not accept it from the
+# adapter or attach it to a model request merely because it is a valid LiveEvent.
+_PLATFORM_EVENTS = (
+    RoomStatusEvent,
+    ChatMessageEvent,
+    GiftEvent,
+    SuperChatEvent,
+    MembershipEvent,
+)
+_AUDIT_RULES = RulesConfig(execution_mode="proposal_only")
+_MODEL_TIMEOUT = 10.0
+_RELEASE_TIMEOUT = 5.0
+_MAX_FIELD_CHARS = 4096
+StopReason = Literal["source_eof", "event_limit", "time_limit"]
+
+
+class ObserverInputError(ValueError):
+    """The configured source did not supply a bounded supported observation."""
+
+
+class ObserverCleanupError(RuntimeError):
+    """Release could not be confirmed. Do not report a successful observation."""
+
+
+@dataclass(frozen=True, slots=True)
+class ObserverReport:
+    """Only aggregate evidence; read the existing scoped ledger for proposal content."""
+
+    stop_reason: StopReason
+    events_seen: int
+    events_used: int
+    audit_records: int
+    stale_events: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundedModel:
+    model: LLMClient
+
+    async def propose(self, request: DecisionInput) -> ActionProposal:
+        deadline = asyncio.timeout(_MODEL_TIMEOUT)
+        async with deadline:
+            proposal = await self.model.propose(request)
+        if deadline.expired():
+            raise TimeoutError("observer model exceeded its local deadline")
+        if isinstance(proposal, (MessageProposal, SilenceProposal)) and (
+            len(proposal.reason) > 1024
+            or (isinstance(proposal, MessageProposal) and len(proposal.text) > _MAX_FIELD_CHARS)
+        ):
+            raise ValueError("observer proposal exceeds its local size limit")
+        return proposal
+
+
+def _observation(raw: LiveEvent, scope: tuple[str, str]) -> LiveEvent:
+    if not isinstance(raw, BaseLiveEvent):
+        raise ObserverInputError("observer requires a typed observation")
+    if (raw.platform, raw.room_id) != scope:
+        raise EventScopeMismatch("observation did not match its authorized platform and room")
+    if type(raw) not in _PLATFORM_EVENTS:
+        raise ObserverInputError("observer does not accept this observation kind")
+    try:
+        payload = raw.model_dump(warnings=False)
+        if any(type(value) is str and len(value) > _MAX_FIELD_CHARS for value in payload.values()):
+            raise ObserverInputError("observer field exceeds its local size limit")
+        checked = LIVE_EVENT_ADAPTER.validate_python(payload, strict=True)
+        checked_utc_timestamp(checked.ts)
+    except (AttributeError, ValidationError):
+        raise ObserverInputError("observer received invalid typed data") from None
+    return checked
+
+
+async def _verified_release(step: str, release: Callable[[], Awaitable[None]]) -> None:
+    limit = asyncio.timeout(_RELEASE_TIMEOUT)
+    try:
+        async with limit:
+            await release()
+    except Exception:
+        raise ObserverCleanupError(f"observer {step} was not verified") from None
+    if limit.expired():
+        raise ObserverCleanupError(f"observer {step} exceeded its cleanup deadline")
+
+
+class ObserverSession:
+    """One owner-authorized adapter, ordinary text observations, one inert audit.
+
+    Host code fixes the source, scope, clock and text model before reading input.
+    The observer can neither select a provider from an event nor mount a sender
+    or an agent endpoint. Only mock is eligible in this release. A future real
+    source needs a separately verified authorization and deployment path.
+
+    The wall-duration and count budgets bound input, not the final cooperative
+    cleanup of the registered adapter/model and one already-started local audit.
+    The injected clock drives the existing decision scheduler; never advance it
+    or read another platform observation just to make a due timer fire.
+    """
+
+    def __init__(
+        self,
+        registry: PlatformRegistry,
+        *,
+        platform: str,
+        room_id: str,
+        ledger: SQLiteLedger,
+        llm: LLMClient,
+        trigger_config: TriggerConfig | None = None,
+        clock: Clock | None = None,
+        id_factory: IdFactory = random_id,
+        source_options: Mapping[str, object] | None = None,
+    ) -> None:
+        if type(platform) is not str or platform != "mock":
+            raise PermissionError("observer currently accepts only the trusted mock registration")
+        if (
+            type(room_id) is not str
+            or not 1 <= len(room_id) <= 128
+            or not room_id.isprintable()
+            or room_id != room_id.strip()
+        ):
+            raise ValueError("observer requires an explicit, bounded room")
+        self._registry = registry
+        self._scope = (platform, room_id)
+        self._source_options = dict(source_options or {})
+        self._clock = clock if clock is not None else SystemClock()
+        self._trigger = TriggerConfig.model_validate(
+            trigger_config.model_dump() if trigger_config is not None else {}
+        )
+        self._llm = _BoundedModel(llm)
+        self._gate = SafetyGate(ledger, _AUDIT_RULES, clock=self._clock.now, id_factory=id_factory)
+        self._used = False
+
+    async def run(
+        self, *, consent: bool, duration_sec: float = 60.0, max_events: int = 10_000
+    ) -> ObserverReport:
+        """Connect/consume/close exactly once. Never advance time to drain EOF timers."""
+        if consent is not True:
+            raise PermissionError("explicit local mock observation consent is required")
+        if type(duration_sec) not in (int, float) or not 0 < duration_sec <= 3600:
+            raise ValueError("observer duration must be in (0, 3600] seconds")
+        if type(max_events) is not int or not 1 <= max_events <= 10_000:
+            raise ValueError("observer event cap must be in 1..10000")
+        if self._used:
+            raise RuntimeError("observer session cannot be run twice")
+        self._used = True
+        platform, room_id = self._scope
+        adapter = self._registry.create(platform, **self._source_options)
+        if not adapter.capabilities.supports_read_events:
+            raise PermissionError("the configured adapter does not advertise read observations")
+
+        events_seen = events_used = audit_records = stale_events = 0
+        latest_ts: float | None = None
+        offline_at_latest = False
+
+        def record(_: ActionExecutionRecord) -> None:
+            nonlocal audit_records
+            audit_records += 1
+
+        engine = DecisionEngine(
+            clock=self._clock,
+            trigger_config=self._trigger,
+            context=ContextWindow(platform, room_id, self_user_id=adapter.self_user_id),
+            llm=self._llm,
+            gate=self._gate,
+            capabilities=adapter.capabilities.model_copy(
+                update={"supports_message_send": False, "supports_gift_send": False}
+            ),
+            on_record=record,
+        )
+        source: AsyncIterator[LiveEvent] | None = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + duration_sec
+        observation = asyncio.timeout_at(deadline)
+        stop: StopReason = "time_limit"
+        failed = True
+        try:
+            try:
+                async with observation:
+                    await adapter.connect(room_id)
+                    if loop.time() < deadline:
+                        source = aiter(adapter.events())
+                        while loop.time() < deadline:
+                            try:
+                                raw = await anext(source)
+                            except StopAsyncIteration:
+                                stop = "source_eof" if loop.time() < deadline else "time_limit"
+                                break
+                            if loop.time() >= deadline:
+                                break
+                            event = _observation(raw, self._scope)
+                            events_seen += 1
+                            # Stale observations cannot change the generation or
+                            # enter its context. At a tie keep source order, but
+                            # an explicit offline status dominates any later
+                            # same-timestamp online status.
+                            status = event if isinstance(event, RoomStatusEvent) else None
+                            if latest_ts is not None and (
+                                event.ts < latest_ts
+                                or (
+                                    event.ts == latest_ts
+                                    and offline_at_latest
+                                    and status is not None
+                                    and status.is_live
+                                )
+                            ):
+                                stale_events += 1
+                            elif await engine.on_event(event):
+                                # A rejected self-echo, offline chat or ordinary
+                                # cooldown input cannot advance the watermark.
+                                events_used += 1
+                                if event.ts != latest_ts:
+                                    latest_ts = event.ts
+                                    offline_at_latest = False
+                                if status is not None and not status.is_live:
+                                    offline_at_latest = True
+                            if events_seen == max_events:
+                                stop = "event_limit"
+                                break
+                            # A synchronous fixture may otherwise monopolize the loop.
+                            await asyncio.sleep(0)
+            except TimeoutError:
+                if not observation.expired():
+                    raise
+            failed = False
+        finally:
+            await self._finish(engine, adapter, source, discard_pending=failed)
+        return ObserverReport(stop, events_seen, events_used, audit_records, stale_events)
+
+    async def _finish(
+        self,
+        engine: DecisionEngine,
+        adapter: LivePlatformAdapter,
+        source: AsyncIterator[LiveEvent] | None,
+        *,
+        discard_pending: bool,
+    ) -> None:
+        async def release() -> None:
+            try:
+                try:
+                    if discard_pending:
+                        platform, room_id = self._scope
+                        # Invalidate an in-flight proposal generation on abnormal
+                        # input without inventing a viewer-facing event or record.
+                        await engine.on_event(
+                            RoomStatusEvent(
+                                platform=platform,
+                                room_id=room_id,
+                                ts=0.0,
+                                title="",
+                                host_name="",
+                                is_live=False,
+                            )
+                        )
+                finally:
+                    await engine.close()
+            finally:
+                try:
+                    if (close := getattr(source, "aclose", None)) is not None:
+                        await _verified_release("iterator close", close)
+                finally:
+                    await _verified_release("disconnect", adapter.disconnect)
+
+        task = asyncio.create_task(release())
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
