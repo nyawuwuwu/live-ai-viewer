@@ -157,7 +157,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     add_run_arguments(run)
     perceive = sub.add_parser("perceive", help="aggregate-only diagnostics for local audio/video")
     add_perceive_arguments(perceive)
+    from .local_proposal_cli import add_local_propose_arguments, local_propose_from_args
     from .server_cli import add_server_parsers, serve_from_args
+
+    local_propose = sub.add_parser(
+        "local-propose", help="suggest from one file using an explicitly approved loopback model"
+    )
+    add_local_propose_arguments(local_propose)
 
     add_server_parsers(sub)
     args = parser.parse_args(argv)
@@ -167,6 +173,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_from_args(args)
     if args.command == "perceive":
         return perceive_from_args(args)
+    if args.command == "local-propose":
+        return local_propose_from_args(args)
     try:
         cfg = load_config(args.config) if args.config is not None else None
         rules = load_rules(args.rules) if args.rules is not None else None

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-import sysconfig
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import RedirectResponse, Response
+
+from ..decision.persona import read_bundled_persona
 
 _ASSET = re.compile(r"[A-Za-z0-9_-]+-[A-Za-z0-9_-]{6,}\.(?:js|css)")
 _ROOT = Path(__file__).resolve().parents[1]
@@ -16,25 +17,7 @@ _MAX_TOTAL = 16_000_000
 
 
 def read_default_persona() -> str:
-    # Wheels install the same canonical source as a data file; editable checkouts
-    # read that source directly. No current-working-directory or user path lookup.
-    candidates: list[Path] = []
-    if _ROOT.parent.name == "src" and (_ROOT.parents[1] / "pyproject.toml").is_file():
-        candidates.append(_ROOT.parents[1] / "configs" / "personas" / "default.example.md")
-    candidates.extend(
-        [
-            _ROOT.parent / "share" / "live-ai-viewer" / "default.example.md",
-            Path(sysconfig.get_path("data")) / "share" / "live-ai-viewer" / "default.example.md",
-        ]
-    )
-    for candidate in candidates:
-        if candidate.is_file() and not candidate.is_symlink():
-            with candidate.open("rb") as f:
-                raw = f.read(8193)
-            if not raw or len(raw) > 8192:
-                raise ValueError("invalid packaged persona")
-            return raw.decode("utf-8")
-    raise RuntimeError("packaged default persona unavailable")
+    return read_bundled_persona()
 
 
 def _assets(directory: Path) -> dict[str, tuple[bytes, str]]:

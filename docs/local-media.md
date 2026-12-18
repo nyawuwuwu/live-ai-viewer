@@ -30,3 +30,26 @@ The model SHA-256 is published in the upstream weight pointer; the token SHA-256
 
 Download the vocabulary as bytes, not a copy of its web preview. Text editors can change its line endings.
 The application checks both files before loading the native recognizer. Matching hashes identify the supported assets; they are not evidence of a successful speech test.
+
+## Optional local-file inference smoke
+
+`perceive` still calls no model. For a one-shot check of the playback → perception →
+proposal path, use an approved short **local** file and an OpenAI-compatible model
+server you control:
+
+```sh
+live-ai-viewer local-propose --allow-local-model --input synthetic.wav \
+  --endpoint http://127.0.0.1:8097/v1 --model LOCAL_MODEL \
+  --silero-model silero_vad.onnx --sensevoice-model model.int8.onnx --sensevoice-tokens tokens.txt
+```
+
+Only a literal IPv4/IPv6 loopback URL is accepted. This checks the approved bundled
+小橘 template and refuses a missing or modified copy. ASR text alone is the default;
+`--vision` additionally permits fresh bounded JPEGs. Neither mode sends WAVs,
+credentials, or platform actions. Use a server you control: it may log or relay
+what it receives. Input is capped at 64 MiB, 60 decoded seconds and eight speech
+requests. Media processing fails closed on its time budget, checked between
+synchronous native calls; individual HTTP requests have a 15-second deadline.
+Inspect local suggestions with `--show-proposals`, or keep an audit with
+`--audit-dir` pointing to an existing private directory. Only completed runs are
+kept; this check does not establish real-room access or text quality.

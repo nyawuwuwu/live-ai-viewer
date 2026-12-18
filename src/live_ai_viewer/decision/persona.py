@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,6 +62,28 @@ def load_persona(path: str | Path) -> Persona:
     if len(payload) > _MAX_PERSONA_BYTES:
         raise ValueError("persona exceeds its size limit")
     return Persona(name=source.stem, instructions=payload.decode("utf-8"))
+
+
+def read_bundled_persona() -> str:
+    """Read only the distribution's trusted persona, never a workdir or user filename."""
+    root = Path(__file__).resolve().parents[1]
+    candidates: list[Path] = []
+    if root.parent.name == "src" and (root.parents[1] / "pyproject.toml").is_file():
+        candidates.append(root.parents[1] / "configs" / "personas" / "default.example.md")
+    candidates.extend(
+        [
+            root.parent / "share" / "live-ai-viewer" / "default.example.md",
+            Path(sysconfig.get_path("data")) / "share" / "live-ai-viewer" / "default.example.md",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            with candidate.open("rb") as source:
+                raw = source.read(_MAX_PERSONA_BYTES + 1)
+            if not raw or len(raw) > _MAX_PERSONA_BYTES:
+                raise ValueError("invalid packaged persona")
+            return raw.decode("utf-8")
+    raise RuntimeError("packaged default persona unavailable")
 
 
 _Primitive = str | int | float | bool

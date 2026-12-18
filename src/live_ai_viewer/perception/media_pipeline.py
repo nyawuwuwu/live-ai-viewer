@@ -44,7 +44,9 @@ class MediaPipelineError(RuntimeError):
 
 
 @contextmanager
-def _local_file(source: str | Path) -> Iterator[tuple[BinaryIO, str]]:
+def _local_file(
+    source: str | Path, *, max_source_bytes: int | None = None
+) -> Iterator[tuple[BinaryIO, str]]:
     if not isinstance(source, (str, Path)):
         raise MediaPipelineError("media input must be a local regular file")
     if not source or "://" in str(source) or str(source).startswith(("//", "\\\\")):
@@ -60,8 +62,11 @@ def _local_file(source: str | Path) -> Iterator[tuple[BinaryIO, str]]:
         flags |= getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise MediaPipelineError("media input must be a local regular file")
+            if max_source_bytes is not None and info.st_size > max_source_bytes:
+                raise MediaPipelineError("local media exceeds the input file size limit")
             file = os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
@@ -110,8 +115,17 @@ class MediaPipeline:
         self._running = False
 
     async def stream(
-        self, source: str | Path, *, include_audio: bool = True, include_vision: bool | None = None
+        self,
+        source: str | Path,
+        *,
+        include_audio: bool = True,
+        include_vision: bool | None = None,
+        max_source_bytes: int | None = None,
     ) -> AsyncIterator[MediaChunk]:
+        if max_source_bytes is not None and (
+            type(max_source_bytes) is not int or max_source_bytes <= 0
+        ):
+            raise ValueError("media input file size limit must be positive")
         if self._running:
             raise MediaPipelineError("a media pipeline already has an active stream")
         if include_vision is None:
@@ -126,7 +140,7 @@ class MediaPipeline:
         proc = None
         producer = None
         try:
-            with _local_file(source) as (file, demuxer):
+            with _local_file(source, max_source_bytes=max_source_bytes) as (file, demuxer):
                 video_start = await self._video_start(file, demuxer) if include_vision else None
                 proc = await self._spawn(file, demuxer, include_audio, include_vision)
             queue: asyncio.Queue[MediaChunk] = asyncio.Queue(self._capacity)
