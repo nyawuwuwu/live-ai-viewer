@@ -204,11 +204,21 @@ async def test_no_private_dns_targets_or_second_resolution(monkeypatch):
     monkeypatch.setattr(loop, "getaddrinfo", only_public)
     assert (await run(resolver=catalog._resolve_destination, calls=seen))["status"] == "ok"
     assert calls == [("one.invalid", 443)] and seen[0].url.host == "9.9.9.9"
+    # Desktop TUN proxies (Clash/Mihomo/sing-box) map domains to RFC 2544 Fake-IP 198.18.0.0/15.
+    calls.clear()
+    seen.clear()
+    async def proxy_fake_ip(name, port, **kwargs):
+        calls.append((name, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.18.3.147", port))]
+    monkeypatch.setattr(loop, "getaddrinfo", proxy_fake_ip)
+    assert (await run(resolver=catalog._resolve_destination, calls=seen))["status"] == "ok"
+    assert calls == [("one.invalid", 443)] and seen[0].url.host == "198.18.3.147"
+    assert seen[0].headers["host"] == "one.invalid" and seen[0].extensions["sni_hostname"] == "one.invalid"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ip", ["169.254.169.254", "0.0.0.0", "[::]", "127.0.0.2", "192.168.10.10",
-                                "224.0.0.1", "[::ffff:169.254.169.254]"])
+                                "224.0.0.1", "198.18.3.147", "[::ffff:169.254.169.254]"])
 async def test_reserved_hosts_do_not_get_a_request(ip):
     seen = []
     out = await run(request(base=f"https://{ip}/v1", api_key="k"),

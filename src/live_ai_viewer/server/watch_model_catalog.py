@@ -20,6 +20,10 @@ _MAX_PAGES = 3
 _MAX_WIRE_BYTES = 1_048_576
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# RFC 2544 benchmark range widely used as virtual Fake-IP by desktop TUN proxies
+# (Clash/Mihomo/sing-box). Allowed only when resolved from a real domain name
+# (with full TLS SNI + cert verification), never as a literal IP host.
+_PROXY_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 def result(status: str, models: Iterable[dict[str, Any]] = (), *, truncated: bool = False) -> dict:
@@ -71,13 +75,15 @@ def _endpoint(settings: MediaSettings) -> httpx.URL:
     return endpoint
 
 
-def _admissible_ip(addr: str) -> bool:
+def _admissible_ip(addr: str, *, allow_proxy_fake_ip: bool = False) -> bool:
     ip = ipaddress.ip_address(addr)
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped:
-            return _admissible_ip(str(ip.ipv4_mapped))
+            return _admissible_ip(str(ip.ipv4_mapped), allow_proxy_fake_ip=allow_proxy_fake_ip)
         if ip.teredo or ip.sixtofour:
             return False
+    if allow_proxy_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _PROXY_FAKE_IP_NET:
+        return True
     return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
 
 
@@ -89,13 +95,15 @@ async def _resolve_destination(url: httpx.URL) -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        is_domain = True
         infos = await asyncio.get_running_loop().getaddrinfo(
             host, url.port or 443, type=socket.SOCK_STREAM
         )
         addresses = list(dict.fromkeys(info[4][0] for info in infos))
     else:
+        is_domain = False
         addresses = [str(ip)]
-    if not addresses or not all(_admissible_ip(addr) for addr in addresses):
+    if not addresses or not all(_admissible_ip(addr, allow_proxy_fake_ip=is_domain) for addr in addresses):
         raise _Unsupported
     return next((addr for addr in addresses if ":" not in addr), addresses[0])
 

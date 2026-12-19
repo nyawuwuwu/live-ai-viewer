@@ -155,12 +155,10 @@ export default function WatchMediaSettings({
 }) {
   const [saved, setSaved] = useState<MediaSettingsPublic | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [skipSavedCatalogKey, setSkipSavedCatalogKey] = useState(false);
-  // A save or explicit key clear invalidates a listing that used the stored key.
   const catalogInput = useMemo(() => catalogApiInput(
     draft?.llm_api_provider ?? 'openai_chat', draft?.llm_api_base_url ?? '',
-    draft?.llm_api_key ?? '', skipSavedCatalogKey,
-  ), [draft?.llm_api_provider, draft?.llm_api_base_url, draft?.llm_api_key, skipSavedCatalogKey, saved]);
+    draft?.llm_api_key ?? '', false,
+  ), [draft?.llm_api_provider, draft?.llm_api_base_url, draft?.llm_api_key]);
   const apiCatalog = useModelCatalog(api, 'api', catalogInput);
   const codexCatalog = useModelCatalog(api, 'codex');
   const agyCatalog = useModelCatalog(api, 'agy');
@@ -650,13 +648,6 @@ export default function WatchMediaSettings({
                 modelId={draft.llm_api_model} onChoose={id => updateDraft({ llm_api_model: id })} disabled={saving}
               />
             </div>
-            {saved.llm_api_has_key && !draft.llm_api_key.trim() && (
-              <label className="check-row">
-                <input type="checkbox" checked={skipSavedCatalogKey}
-                  onChange={e => setSkipSavedCatalogKey(e.target.checked)} />
-                <span>获取模型列表时不使用已存密钥（不影响已保存配置）</span>
-              </label>
-            )}
             <label className="check-row">
               <input
                 type="checkbox"
