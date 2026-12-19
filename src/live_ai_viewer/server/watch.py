@@ -29,12 +29,14 @@ from .http_api import _bounded_json, _error, _json_body, _while_connected
 from .private_state import assert_local_state_location, assert_private_state_path
 from .watch_api_runner import same_llm_settings, test_llm_api
 from .watch_audio_queue import PCM_BYTES_PER_SECOND, ListenQueue
+from .watch_cli_catalog import cli_catalog
 from .watch_delivery import Delivery
 from .watch_media import (
     MAX_WAV_BYTES,
     KeyDestinationChanged,
     MediaSettings,
     MediaSettingsStore,
+    checked_output,
     concat_wavs,
     decode_thumb,
     llm_api_configured,
@@ -44,6 +46,9 @@ from .watch_media import (
     transcribe_local_audio,
     wav_rms,
 )
+from .watch_model_catalog import api_catalog
+from .watch_model_catalog import result as catalog_result
+from .watch_owner_message import MAX_SEQUENCE, OwnerInbox
 from .watch_personas import PersonaPresetStore
 from .watch_sandbox import SandboxTurn, run_sandbox_turn
 from .watch_sessions import scope_for
@@ -144,6 +149,7 @@ class Watch:
         self._session_batteries = 0
         self.version = 0
         self.note = ""
+        self.owner_inbox = OwnerInbox()
         self.allowed = False
         self.persona = {}
         self.client = ""
@@ -381,6 +387,7 @@ class Watch:
             self._reader_audio_epoch += 1
         self._audio_revoked = not allowed
         if not allowed:
+            self.owner_inbox.end("run_ended")
             if self.allowed:
                 self._fresh_managed_after_revoke = True
             self.clear_audio()
@@ -554,6 +561,9 @@ class Watch:
         left_live = status != self.status and status not in {"playing", "connected"}
         if left_live and status in {"offline", "login", "verify", "error", "closed", "cleanup_unknown"}:
             self.stream_end_count += 1
+            self.owner_inbox.cancel_pending("stream_ended")
+        if room_changed and not exact_room:
+            self.owner_inbox.cancel_pending("room_unverified")
         if left_live or room_changed:
             # Drop frames, pending ASR and turns before switching room trust.
             self.clear_input()
@@ -670,8 +680,56 @@ class Watch:
             "api": bool(scope and self.runner.api_memory.load(scope, settings or self.media.get())),
         }
 
+    def owner_messages_available(self) -> bool:
+        return bool(
+            self.owner_inbox.run and self.allowed and self.runner.task
+            and self.runner.phase == "running" and self.ready()
+        )
+
+    def _owner_input_client(self, generation) -> bool:
+        # A caller with the ordinary external MCP token cannot consume this
+        # inbox. API work stays in its owned runner task; CLI work must carry
+        # the current private bridge generation, already verified by check().
+        if self.runner.kind == "api":
+            return self.runner.task is asyncio.current_task()
+        return bool(self.runner.kind in {"codex", "agy"} and generation
+                    and generation == self.runner.bridge_generation)
+
+    def _owner_gift_blocker(self, outputs: dict, now: float) -> str:
+        if self.source != "page":
+            return "read_only"
+        if not self.logged_in:
+            return "login_required"
+        if not self.exact_room or not self.can_write():
+            return "unverified"
+        if outputs.get("budget_unavailable"):
+            return "budget_unavailable"
+        if not self.outputs.gift:
+            if self.outputs.gift_history and self.outputs.gift_history[-1]["delivery"] == "unknown":
+                return "previous_unknown"
+            return "gift_off"
+        if self.pending:
+            return "receipt_pending"
+        if now - self.outputs.last_gift < 60:
+            return "cooldown"
+        limit = min(outputs["once"], outputs["daily"] - outputs["used"])
+        if limit <= 0:
+            return "budget"
+        if not self.outputs.scanned:
+            return "scanning"
+        if not outputs["menu"]:
+            return "no_allowed_gift"
+        if not any(row["unit"] <= limit for row in outputs["menu"]):
+            return "budget"
+        return ""
+
     def snapshot(self):
         now = time.monotonic()
+        outputs = self.output_options()
+        receipt = self.owner_inbox.receipt(now)
+        receipt["available"] = self.owner_messages_available()
+        if self.owner_inbox.run:
+            receipt["gift_blocker"] = self._owner_gift_blocker(outputs, now)
         trusted_input = self._input_room_verified()
         age = round(now - self.last_input) if trusted_input and self.last_input else None
         ms = self.media.get()
@@ -683,7 +741,7 @@ class Watch:
         return dict(id=self.ident, source=self.source, room=self.room, status=self.status,
                     exact_room=self.exact_room, logged_in=self.logged_in, chat_max_length=self.chat_max_length,
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
-                    outputs=self.output_options(),
+                    outputs=outputs, owner_message=receipt,
                     ready=self.ready(), can_write=self.can_write(), runner=self.runner.snapshot(),
                     sessions=self.session_status(ms), media=ms.public_dict(),
                     capture_epoch=self.capture_epoch if self.source == "share" else "",
@@ -770,6 +828,7 @@ class Watch:
             if self.ident or self.paused() or self.runner.task:
                 raise RuntimeError
             self.runner = Companion(self.root)
+            self.owner_inbox = OwnerInbox()
             self.source, self.room, self.note = source, room, note
             self.ident = secrets.token_urlsafe(18)
             self._reader_observation_epoch = 0
@@ -965,12 +1024,19 @@ class Watch:
             has_delta = bool(lines or speech or include_image)
         return (has_delta, lines, speech, include_image, has_audio)
 
+    def block_owner_quote(self, turn: str) -> None:
+        # One contaminated decision must not publish or leave a handle that
+        # can be used by another action from that decision.
+        self.turns.pop(turn, None)
+        self.owner_inbox.mark_blocked_echo()
+
     async def agent(self, data):
         client = _text(data.get("client"), 64)
         action = data.get("action")
         if action not in ("watch", "reply", "gift"):
             raise ValueError
-        self.check(client, data.get("managed_run"))
+        generation = data.get("managed_run")
+        self.check(client, generation)
         now = time.monotonic()
         d = self.outputs
         if action in {"reply", "gift"}:
@@ -984,6 +1050,9 @@ class Watch:
                 if turn[0] <= self.last_reply:
                     raise RuntimeError
                 text = _text(data.get("text"), 160)
+                if self.owner_inbox.echo_matches(text, now):
+                    self.block_owner_quote(handle)
+                    raise ValueError
                 self.last_reply = turn[0]
                 ident = self.ident
                 row = {"text": text, "time": time.strftime("%H:%M:%S"),
@@ -1067,6 +1136,9 @@ class Watch:
                 if self.status not in {"playing", "connected", "chat_only"}:
                     break
                 now_loop = time.monotonic()
+                if (self._owner_input_client(generation) and self.ready()
+                        and self.owner_inbox.pending(now_loop)):
+                    break
                 has_delta, *_ = self._agent_delta(after, now_loop, self.media.get())
                 if has_delta and now_loop >= earliest:
                     break
@@ -1084,13 +1156,22 @@ class Watch:
                         break
         if self.ident != ident or self.client != client:
             raise PermissionError
-        self.check(client, data.get("managed_run"))
+        self.check(client, generation)
         now = time.monotonic()
         ms = self.media.get()
         result = dict(status=self.status, version=self.version, source=self.source,
                       updated=False, untrusted_data=True)
         has_delta, lines, speech, include_image, has_audio = self._agent_delta(after, now, ms)
-        if not has_delta:
+        owner_message = None
+        if self._owner_input_client(generation) and self.ready():
+            owner_message = self.owner_inbox.take(now, api=self.runner.kind == "api")
+        if owner_message is not None:
+            self.version += 1
+            result["version"] = self.version
+            result["owner_message"] = {"text": owner_message.text}
+            if self.runner.kind == "api":
+                result["owner_message"]["id"] = owner_message.ident
+        if not has_delta and owner_message is None:
             return result
         frame_path = ""
         jpeg_out = ""
@@ -1134,7 +1215,7 @@ class Watch:
             while len(self.turns) > 16:
                 self.turns.pop(next(iter(self.turns)))
             result["turn"] = turn
-        self.runner.record_bridge_read(self, data.get("managed_run"))
+        self.runner.record_bridge_read(self, generation)
         return result
 
 
@@ -1231,6 +1312,7 @@ class Desktop:
             if watch.runner.task and (active_cli_changed or (kind == "api" and api_changed)):
                 # Stop the old client before using the replacement profile.
                 # Already delivered actions cannot be recalled.
+                watch.owner_inbox.cancel_pending("settings_changed")
                 watch.authorize(False)
             audio_changed = any(
                 getattr(updated, key) != getattr(previous, key)
@@ -1242,6 +1324,7 @@ class Desktop:
             )
             model_changed = api_changed or active_cli_changed or share_cli_changed
             if watch.ident and (model_changed or audio_changed):
+                watch.owner_inbox.cancel_pending("settings_changed")
                 # Invalidate packets sampled before this settings cutover, even
                 # if the browser sends them later with the unchanged watch ID.
                 watch.renew_capture_epoch()
@@ -1275,6 +1358,32 @@ class Desktop:
             ms = watch.media.get()
             status, sample = await test_llm_api(ms)
             return _bounded_json({"ok": status == "ok", "status": status, "sample": sample})
+
+        # Operator-authenticated, on demand and independent of live authorization.
+        # A local reader or CLI agent token cannot call these controls.
+        pending_catalogs: set[str] = set()
+
+        @app.post("/v1/watch/model-catalog/{source}")
+        async def model_catalog(request: Request, source: str):
+            if source not in {"api", "codex", "agy"}:
+                return _error(404, "not_found")
+            data = await _json_body(request, empty=source != "api", maximum=2048)
+            if source in pending_catalogs:
+                return _bounded_json(catalog_result("busy"))
+            pending_catalogs.add(source)
+            try:
+                if source == "api":
+                    saved = watch.media.get()
+                    output = await _while_connected(request, api_catalog(saved, data))
+                    current = watch.media.get()
+                    if any(getattr(saved, key) != getattr(current, key) for key in
+                           ("llm_api_provider", "llm_api_base_url", "llm_api_key")):
+                        output = catalog_result("config_incomplete")
+                else:
+                    output = await _while_connected(request, cli_catalog(source, cwd=self.root))
+                return _bounded_json(output, maximum=262144)
+            finally:
+                pending_catalogs.discard(source)
 
         @app.get("/v1/watch/cli-models")
         async def cli_models():
@@ -1383,6 +1492,34 @@ class Desktop:
                     grant()
                 watch.runner.launch(kind, watch)
             return _bounded_json(watch.runner.snapshot())
+
+        @app.post("/v1/watch/owner-message")
+        async def owner_message(request: Request):
+            data = await _json_body(request, maximum=4096)
+            sequence, request_id = data.get("sequence"), data.get("request_id")
+            if (set(data) != {"id", "room", "run", "sequence", "request_id", "text"}
+                    or type(sequence) is not int or not 1 <= sequence <= MAX_SEQUENCE
+                    or not isinstance(request_id, str)
+                    or not re.fullmatch(r"[a-zA-Z0-9_-]{16,64}", request_id)):
+                return _error(400, "invalid_owner_message")
+            if (not watch.owner_messages_available() or data["id"] != watch.ident
+                    or data["room"] != watch.room or data["run"] != watch.owner_inbox.run):
+                return _error(409, "stale_owner_run")
+            try:
+                text = _text(data["text"], 300)
+                if not text.isprintable():
+                    raise ValueError
+                console._reject_secrets(text)
+                checked_output(text, watch.media.get())
+            except ValueError:
+                return _error(400, "invalid_owner_message")
+            now = time.monotonic()
+            outcome = watch.owner_inbox.accept(sequence, request_id, text, now)
+            if outcome not in {"accepted", "already_accepted"}:
+                return _error(409, outcome)
+            if outcome == "accepted":
+                watch.signal()
+            return _bounded_json(watch.owner_inbox.receipt(now))
 
         @app.post("/v1/watch/session/reset")
         async def reset_session(request: Request):

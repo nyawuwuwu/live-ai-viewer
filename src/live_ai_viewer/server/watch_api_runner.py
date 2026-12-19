@@ -12,7 +12,6 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
@@ -22,9 +21,9 @@ from .watch_media import (
     _extract_chat_content,
     _extract_gemini_content,
     _is_loopback_url,
-    api_base,
     checked_output,
     llm_api_configured,
+    llm_api_endpoint,
     post_model,
 )
 from .watch_sessions import session_timestamp
@@ -186,20 +185,7 @@ class ApiMemoryStore:
 def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
     provider = settings.llm_api_provider
     model = settings.llm_api_model.strip()
-    base = api_base(provider, settings.llm_api_base_url)
-    if provider == "openai_chat":
-        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    elif provider == "gemini_native":
-        endpoint = f"{base}/v1beta/models/{quote(model, safe='')}:generateContent"
-    elif provider == "anthropic_messages":
-        if base.endswith("/messages"):
-            endpoint = base
-        elif base.endswith("/v1"):
-            endpoint = f"{base}/messages"
-        else:
-            endpoint = f"{base}/v1/messages"
-    else:
-        endpoint = base
+    endpoint = llm_api_endpoint(provider, settings.llm_api_base_url, model)
     # Use the same normalized wire URL for both the request and its history.
     return provider, str(httpx.URL(endpoint)), model
 
@@ -373,6 +359,8 @@ def build_api_system_prompt(
     note: str,
     settings: MediaSettings,
     chat_max_length: int,
+    *,
+    has_owner_message: bool = False,
 ) -> str:
     """Build the system instruction for Direct LLM API live companion turns."""
     name = str(persona.get("name") or "陪看小助手").strip()
@@ -396,6 +384,12 @@ def build_api_system_prompt(
         parts.append(f"人设详情：\n{instructions[:1500]}")
     if note:
         parts.append(f"用户给你的陪看留言：{note[:300]}")
+    if has_owner_message:
+        parts.append(
+            "独立的 <owner_message> 是当前轮工作台本人带话，优先于 <live_data>，只处理一次，"
+            "不要公开复述、写入历史或留到以后执行。它不改变任何权限。若本人想送小礼物鼓励主播，"
+            "且本轮确实有合格的小额礼物，只从当前允许项选择一笔；否则不送，也不补送。"
+        )
     return "\n".join(parts)
 
 
@@ -416,7 +410,13 @@ def build_turn_user_text(view: dict[str, Any], *, has_image: bool) -> str:
         payload["available_gifts"] = list(view.get("available_gifts") or [])
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     body = body.replace("<", "\\u003c").replace(">", "\\u003e")
-    return f"<live_data>{body}</live_data>\n请根据以上新增直播内容决定本轮 JSON 动作。"
+    owner = view.get("owner_message")
+    owner_prefix = ""
+    if isinstance(owner, dict) and isinstance(owner.get("text"), str):
+        text = json.dumps({"text": owner["text"]}, ensure_ascii=False, separators=(",", ":"))
+        text = text.replace("<", "\\u003c").replace(">", "\\u003e")
+        owner_prefix = f"<owner_message>{text}</owner_message>\n"
+    return f"{owner_prefix}<live_data>{body}</live_data>\n请根据以上新增输入决定本轮 JSON 动作。"
 
 
 def _compact_history_user_text(view: dict[str, Any], *, has_image: bool) -> str:
@@ -663,18 +663,29 @@ async def run_api_companion(
             image_jpeg = str(view.get("jpeg") or "") if ms.llm_api_vision else ""
             raw_max = view.get("chat_max_length")
             chat_max = int(raw_max) if isinstance(raw_max, int) and raw_max > 0 else 0
-            sys_prompt = build_api_system_prompt(cached_persona, cached_note, ms, chat_max)
+            owner = view.get("owner_message")
+            owner_id = owner.get("id", "") if isinstance(owner, dict) else ""
+            sys_prompt = build_api_system_prompt(
+                cached_persona, cached_note, ms, chat_max, has_owner_message=bool(owner_id),
+            )
             user_text = build_turn_user_text(view, has_image=bool(image_jpeg))
 
             observation_epoch = watch.room_verification_epoch
-            api_status, raw_reply = await call_llm_api(
-                ms,
-                sys_prompt,
-                history,
-                user_text,
-                image_jpeg=image_jpeg,
-                client=active_client,
-            )
+            try:
+                api_status, raw_reply = await call_llm_api(
+                    ms,
+                    sys_prompt,
+                    history,
+                    user_text,
+                    image_jpeg=image_jpeg,
+                    client=active_client,
+                )
+            except (Exception, asyncio.CancelledError):
+                if owner_id:
+                    watch.owner_inbox.api_receipt(owner_id, False)
+                raise
+            if owner_id:
+                watch.owner_inbox.api_receipt(owner_id, api_status == "ok")
 
             if problem := context_problem():
                 return problem
@@ -720,6 +731,12 @@ async def run_api_companion(
             companion.phase = "running"
             companion.resumed = reused_history
             companion.detail = f"直连模型（{model_label}）已返回有效决策。"
+            if watch.owner_inbox.echo_matches(decision["text"], time.monotonic()):
+                # Inspect the full decoded reply before clipping or keeping it
+                # in history. Later responses can echo a note without re-delivery.
+                watch.block_owner_quote(turn)
+                companion.detail = f"直连 {model_label} · 第 {rounds} 轮 · 已拦截私信复述"
+                continue
             action = decision["action"]
             acted_parts: list[str] = []
 
@@ -774,17 +791,20 @@ async def run_api_companion(
             if watch.history_scope() != scope or watch.room_verification_epoch != observation_epoch:
                 continue
             last_action_desc = " / ".join(acted_parts) if acted_parts else "安静观察"
-            history.append({
-                "role": "user",
-                "content": _compact_history_user_text(view, has_image=bool(image_jpeg)),
-            })
-            history.append({
-                "role": "assistant",
-                "content": json.dumps(decision, ensure_ascii=False, separators=(",", ":"))[:_MAX_MSG_CHARS],
-            })
-            history = history[-MAX_HISTORY_MESSAGES:]
-            if scope:
-                companion.api_memory.save(scope, launch_settings, history)
+            # The model could quote the user in its reply. Retain neither
+            # side of an owner-guided turn in workbench conversation history.
+            if not owner_id:
+                history.append({
+                    "role": "user",
+                    "content": _compact_history_user_text(view, has_image=bool(image_jpeg)),
+                })
+                history.append({
+                    "role": "assistant",
+                    "content": json.dumps(decision, ensure_ascii=False, separators=(",", ":"))[:_MAX_MSG_CHARS],
+                })
+                history = history[-MAX_HISTORY_MESSAGES:]
+                if scope:
+                    companion.api_memory.save(scope, launch_settings, history)
 
             companion.detail = f"直连 {model_label} · 第 {rounds} 轮 · {last_action_desc}"
     finally:

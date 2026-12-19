@@ -9,6 +9,9 @@ const WATCH_TIMEOUT_MS: Record<string, number> = {
   '/v1/watch/llm/test': 55_000,
   '/v1/watch/media/test': 25_000,
   '/v1/watch/cli-models': 12_000,
+  '/v1/watch/model-catalog/api': 12_000,
+  '/v1/watch/model-catalog/codex': 12_000,
+  '/v1/watch/model-catalog/agy': 12_000,
   '/v1/watch/stop': 20_000,
 }
 

@@ -138,7 +138,7 @@ def test_media_settings_validation_persistence_and_key_masking(tmp_path, monkeyp
         {"hide_cli": "yes"},
         {"codex_model": "--bad-flag"},
         {"agy_model": "bad model with space"},
-        {"codex_effort": "max"},
+        {"codex_effort": "--not-an-effort"},
         {"agy_effort": "extreme"},
         {"llm_api_provider": "other"},
         {"llm_api_base_url": "ftp://example.com"},

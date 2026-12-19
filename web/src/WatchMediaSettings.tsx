@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ApiError, type OperatorApi } from './api';
+import { CatalogPicker, useModelCatalog } from './WatchCatalogPicker';
+import { catalogApiInput, nextCodexEffort, OFFLINE_CODEX_EFFORTS } from './watchModelCatalog';
 
 export type AudioMode = 'off' | 'api' | 'local';
 export type LlmApiProvider = 'openai_chat' | 'gemini_native' | 'anthropic_messages';
@@ -10,12 +12,6 @@ export type AudioApiProvider =
   | 'deepseek_asr';
 export type LocalAsrEngine = 'sensevoice' | 'faster_whisper' | 'custom';
 export type LocalAsrDevice = 'cuda' | 'cpu' | 'auto';
-
-export interface CliModelsInfo {
-  codex: string[];
-  agy: string[];
-  agy_detected: boolean;
-}
 
 export interface MediaSettingsPublic {
   image_fast_sec: number;
@@ -152,20 +148,6 @@ const LLM_TEST_STATUS_LABELS: Record<string, string> = {
   http_error: '请求未成功，请检查接口地址、模型名称和协议类型。',
 };
 
-const DEFAULT_CLI_MODELS: CliModelsInfo = {
-  codex: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5-codex', 'o4-mini'],
-  agy: [
-    'gemini-4-hydrogen-high',
-    'gemini-3.1-pro-high',
-    'gemini-3.1-pro-low',
-    'gemini-3-flash',
-    'claude-sonnet-4-6',
-    'claude-opus-4-6-thinking',
-    'gpt-oss-120b-medium',
-  ],
-  agy_detected: false,
-};
-
 export default function WatchMediaSettings({
   api,
   onWatch,
@@ -175,8 +157,22 @@ export default function WatchMediaSettings({
 }) {
   const [saved, setSaved] = useState<MediaSettingsPublic | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [cliModels, setCliModels] = useState<CliModelsInfo>(DEFAULT_CLI_MODELS);
-  const [loadingModels, setLoadingModels] = useState(false);
+  const [skipSavedCatalogKey, setSkipSavedCatalogKey] = useState(false);
+  // A save or explicit key clear invalidates a listing that used the stored key.
+  const catalogInput = useMemo(() => catalogApiInput(
+    draft?.llm_api_provider ?? 'openai_chat', draft?.llm_api_base_url ?? '',
+    draft?.llm_api_key ?? '', skipSavedCatalogKey,
+  ), [draft?.llm_api_provider, draft?.llm_api_base_url, draft?.llm_api_key, skipSavedCatalogKey, saved]);
+  const apiCatalog = useModelCatalog(api, 'api', catalogInput);
+  const codexCatalog = useModelCatalog(api, 'codex');
+  const agyCatalog = useModelCatalog(api, 'agy');
+  const codexEntry = codexCatalog.view.models.find(model => model.id === draft?.codex_model.trim());
+  const reportedEfforts = codexEntry?.efforts;
+  const codexEfforts = reportedEfforts ?? OFFLINE_CODEX_EFFORTS;
+  const unlistedEffort = Boolean(draft?.codex_effort && !codexEfforts.includes(draft.codex_effort));
+  const needsEffortChoice = unlistedEffort && reportedEfforts !== undefined;
+  const keepOldEffort = needsEffortChoice && draft?.codex_model.trim() === saved?.codex_model
+    && draft?.codex_effort === saved?.codex_effort;
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -187,20 +183,6 @@ export default function WatchMediaSettings({
   const [testOk, setTestOk] = useState(true);
   const [llmTestNotice, setLlmTestNotice] = useState('');
   const [llmTestOk, setLlmTestOk] = useState(true);
-
-  const loadCliModels = useCallback(async () => {
-    setLoadingModels(true);
-    try {
-      const models = await api.get<CliModelsInfo>('/v1/watch/cli-models');
-      if (models && Array.isArray(models.codex) && Array.isArray(models.agy)) {
-        setCliModels(models);
-      }
-    } catch {
-      // Fallback to built-in presets if CLI enumeration is unavailable.
-    } finally {
-      setLoadingModels(false);
-    }
-  }, [api]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -218,19 +200,34 @@ export default function WatchMediaSettings({
 
   useEffect(() => {
     void load();
-    void loadCliModels();
-  }, [load, loadCliModels]);
+  }, [load]);
 
   const dirty = Boolean(
     saved && draft && JSON.stringify(draft) !== JSON.stringify(makeDraft(saved)),
   );
 
   function updateDraft(patch: Partial<Draft>) {
-    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      // A newly typed credential belongs to the destination where it was entered.
+      if (next.llm_api_provider !== prev.llm_api_provider || next.llm_api_base_url !== prev.llm_api_base_url) {
+        next.llm_api_key = '';
+      }
+      return next;
+    });
     setError('');
     setMessage('');
     setTestNotice('');
     setLlmTestNotice('');
+  }
+
+  function chooseCodexModel(id: string) {
+    if (!draft) return;
+    updateDraft({
+      codex_model: id,
+      codex_effort: nextCodexEffort(draft.codex_model, id, draft.codex_effort, codexCatalog.view.models),
+    });
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -242,6 +239,7 @@ export default function WatchMediaSettings({
     setLlmTestNotice('');
     let payload: Record<string, unknown>;
     try {
+      if (needsEffortChoice && !keepOldEffort) throw new Error('当前 Codex 模型没有列出原思考深度，请改为默认或选择已列出的深度。');
       const fast = parseIntInRange(draft.image_fast_sec, '高变化采样间隔', 3, 60);
       const slow = parseIntInRange(draft.image_slow_sec, '低变化采样间隔', 5, 300);
       if (fast > slow) {
@@ -261,8 +259,8 @@ export default function WatchMediaSettings({
         audio_silence_rms: rms,
         reply_cooldown_sec: cooldown,
         hide_cli: draft.hide_cli,
-        codex_model: draft.codex_model.trim(),
-        codex_effort: draft.codex_effort,
+        // Do not reapply an unlisted legacy setting when saving unrelated changes.
+        ...(!keepOldEffort && { codex_model: draft.codex_model.trim(), codex_effort: draft.codex_effort }),
         agy_model: draft.agy_model.trim(),
         agy_effort: draft.agy_effort,
         llm_api_provider: draft.llm_api_provider,
@@ -298,9 +296,9 @@ export default function WatchMediaSettings({
     } catch (issue) {
       setError(
         issue instanceof ApiError && issue.code === 'llm_api_origin_changed'
-          ? '主对话服务地址已变更。请填写新地址的密钥，或先清除已保存的主对话密钥。'
+          ? '主对话的服务地址或接口协议已变更。请填入对应密钥，或先清除旧密钥。'
           : issue instanceof ApiError && issue.code === 'audio_api_origin_changed'
-          ? '听声服务地址已变更。请填写新地址的密钥，或先清除已保存的听声密钥。'
+          ? '听声的服务地址或接口协议已变更。请填入对应密钥，或先清除旧密钥。'
           : issue instanceof ApiError && issue.code === 'media_storage_unavailable'
           ? '无法写入本机设置，请检查私有数据目录权限和磁盘空间。'
           : issue instanceof ApiError && issue.status === 400
@@ -433,6 +431,7 @@ export default function WatchMediaSettings({
             <p className="muted">
               无需启动 Codex 或反重力 CLI，工作台直接调用下方 API 看播、发弹幕和送礼物（按直播间自动记忆上下文，保存后可在直播陪看页点「允许并启动 API」）。
             </p>
+            <small className="muted">离线配置示例（不会读取模型列表）：</small>
             <div className="actions">
               <button
                 type="button"
@@ -519,7 +518,7 @@ export default function WatchMediaSettings({
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="llm-api-model">模型名称</label>
+                <label htmlFor="llm-api-model">对话模型 ID（可手填）</label>
                 <input
                   id="llm-api-model"
                   value={draft.llm_api_model}
@@ -554,7 +553,7 @@ export default function WatchMediaSettings({
                   value={draft.llm_api_key}
                   placeholder={
                     saved.llm_api_has_key
-                      ? `已保存（${saved.llm_api_key_hint}），同一服务留空保留`
+                      ? '仅同一协议和地址可留空复用已存密钥'
                       : '输入密钥（仅存本机私有配置；本机回环地址可留空）'
                   }
                   onChange={(e) => updateDraft({ llm_api_key: e.target.value })}
@@ -573,6 +572,20 @@ export default function WatchMediaSettings({
                 />
               </div>
             </div>
+            <CatalogPicker
+              id="llm-api-catalog" source="api" catalog={apiCatalog}
+              modelId={draft.llm_api_model} onChoose={id => updateDraft({ llm_api_model: id })} disabled={saving}
+            />
+            {saved.llm_api_has_key && !draft.llm_api_key.trim() && (
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={skipSavedCatalogKey}
+                  onChange={e => setSkipSavedCatalogKey(e.target.checked)} />
+                本次获取列表不使用已存密钥（不更改设置）
+              </label>
+            )}
+            <small className="muted">
+              按草稿中的协议、地址和密钥获取列表，不调用模型。选择只改草稿，保存后可单独测试对话。
+            </small>
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
@@ -663,14 +676,14 @@ export default function WatchMediaSettings({
               <h2 id="audio-listening-heading">主播语音与听声设置</h2>
               <span className="tag">
                 {draft.audio_mode === 'api'
-                  ? '独立听声 API'
+                  ? 'API 转写'
                   : draft.audio_mode === 'local'
                     ? '本地听声接口（预留）'
                     : '已关闭音频'}
               </span>
             </div>
             <p className="muted">
-              「后台看直播」在无头 Edge 中静音采集音频，本机扬声器不会出声。推荐开启「独立听声 API」把主播说话/唱歌实时转成文字。
+              「后台看直播」在无头 Edge 中静音采集音频，本机扬声器不会出声。使用 API 转写时，采集的音频会发送到你配置的转写服务（本机或云端）。
             </p>
             <div className="form-grid">
               <div className="field">
@@ -680,7 +693,7 @@ export default function WatchMediaSettings({
                   value={draft.audio_mode}
                   onChange={(e) => updateDraft({ audio_mode: e.target.value as AudioMode })}
                 >
-                  <option value="api">独立听声 API（推荐 · 支持云端或本机 Whisper/SenseVoice 服务）</option>
+                  <option value="api">API 转写（推荐）</option>
                   <option value="local">本地听声接口（预留 · 需挂载本地 ASR 后端）</option>
                   <option value="off">关闭音频采集</option>
                 </select>
@@ -745,7 +758,7 @@ export default function WatchMediaSettings({
                   </div>
                 </div>
                 <p className="notice">
-                  当前仅预留本地听声后端接口（未内置下载模型权重，测试或运行时会返回“未加载权重”）。若本机已跑独立 Whisper/SenseVoice HTTP 服务，请先在上方选择「独立听声 API」并填 Base URL 为 <code>http://127.0.0.1:8000/v1</code>（免密钥）。
+                  当前仅预留本地听声后端接口（未内置下载模型权重，测试或运行时会返回“未加载权重”）。若本机已跑独立 Whisper/SenseVoice HTTP 服务，请先在上方选择「API 转写（推荐）」并填 Base URL 为 <code>http://127.0.0.1:8000/v1</code>（免密钥）。
                 </p>
               </div>
             )}
@@ -880,43 +893,13 @@ export default function WatchMediaSettings({
           <section className="card grid gap-3" aria-labelledby="interaction-cli-heading">
             <div className="section-header">
               <h2 id="interaction-cli-heading">CLI 模型、发言频率与窗口</h2>
-              <button
-                type="button"
-                className="button secondary compact"
-                disabled={loadingModels}
-                onClick={() => void loadCliModels()}
-              >
-                {loadingModels ? '刷新中…' : '刷新反重力可用模型'}
-              </button>
             </div>
+            <p className="muted">分别读取本机 CLI 返回的模型，不会启动对话。离线预设和手填 ID 不代表本机支持；选择后须保存。</p>
             <div className="form-grid">
-              <div className="field">
-                <label htmlFor="cli-codex-preset">Codex 模型预设</label>
-                <select
-                  id="cli-codex-preset"
-                  value={
-                    draft.codex_model === ''
-                      ? ''
-                      : cliModels.codex.includes(draft.codex_model)
-                        ? draft.codex_model
-                        : '__custom__'
-                  }
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val !== '__custom__') updateDraft({ codex_model: val });
-                  }}
-                >
-                  <option value="">跟随 Codex 默认配置</option>
-                  {cliModels.codex.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                  {draft.codex_model !== '' && !cliModels.codex.includes(draft.codex_model) && (
-                    <option value="__custom__">自定义（{draft.codex_model}）</option>
-                  )}
-                </select>
-              </div>
+              <CatalogPicker
+                id="cli-codex-preset" source="codex" catalog={codexCatalog}
+                modelId={draft.codex_model} onChoose={chooseCodexModel} disabled={saving}
+              />
               <div className="field">
                 <label htmlFor="cli-codex-model">Codex 模型 ID（可直接修改，留空用默认）</label>
                 <input
@@ -924,53 +907,35 @@ export default function WatchMediaSettings({
                   value={draft.codex_model}
                   maxLength={128}
                   placeholder="留空用 Codex 默认，如 gpt-5.4"
-                  onChange={(e) => updateDraft({ codex_model: e.target.value })}
+                  onChange={(e) => chooseCodexModel(e.target.value)}
                 />
               </div>
               <div className="field">
                 <label htmlFor="cli-codex-effort">Codex 思考深度（reasoning effort）</label>
                 <select
                   id="cli-codex-effort"
-                  value={draft.codex_effort}
+                  value={needsEffortChoice ? '#choose' : draft.codex_effort}
+                  aria-describedby="cli-codex-effort-note"
                   onChange={(e) => updateDraft({ codex_effort: e.target.value })}
                 >
-                  <option value="">默认</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
+                  {needsEffortChoice && <option value="#choose" disabled hidden>请重新选择</option>}
+                  <option value="">{codexEntry?.default_effort ? `模型默认（${codexEntry.default_effort}）` : '模型默认'}</option>
+                  {codexEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+                  {unlistedEffort && !needsEffortChoice &&
+                    <option value={draft.codex_effort}>{draft.codex_effort}（原设置，未验证）</option>}
                 </select>
+                <small id="cli-codex-effort-note">
+                  {needsEffortChoice
+                    ? `当前模型未列出原深度「${draft.codex_effort}」。${keepOldEffort ? '仍可保存其他设置。' : '保存前请重新选择。'}`
+                    : reportedEfforts !== undefined ? '深度来自本次获取的模型列表。'
+                      : '尚无该模型报告的深度，以下拉框中的离线选项为参考。'}
+                  切换模型时，仅保留新模型明确支持的原深度，否则恢复默认。
+                </small>
               </div>
-
-              <div className="field">
-                <label htmlFor="cli-agy-preset">
-                  反重力模型预设{cliModels.agy_detected ? '（已自动探测本机）' : ''}
-                </label>
-                <select
-                  id="cli-agy-preset"
-                  value={
-                    draft.agy_model === ''
-                      ? ''
-                      : cliModels.agy.includes(draft.agy_model)
-                        ? draft.agy_model
-                        : '__custom__'
-                  }
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    if (val !== '__custom__') updateDraft({ agy_model: val });
-                  }}
-                >
-                  <option value="">跟随反重力默认配置</option>
-                  {cliModels.agy.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                  {draft.agy_model !== '' && !cliModels.agy.includes(draft.agy_model) && (
-                    <option value="__custom__">自定义（{draft.agy_model}）</option>
-                  )}
-                </select>
-              </div>
+              <CatalogPicker
+                id="cli-agy-preset" source="agy" catalog={agyCatalog}
+                modelId={draft.agy_model} onChoose={id => updateDraft({ agy_model: id })} disabled={saving}
+              />
               <div className="field">
                 <label htmlFor="cli-agy-model">反重力模型 ID（可直接修改）</label>
                 <input

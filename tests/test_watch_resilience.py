@@ -31,9 +31,11 @@ def test_credentials_stay_on_their_service(tmp_path, prefix):
     store = MediaSettingsStore(tmp_path)
     key, base = prefix + "_key", prefix + "_base_url"
     store.update({key: "test-key-000", base: "https://one.invalid/v1/"})
-    same = store.update({base: "https://ONE.invalid:443/v2", key: ""})
+    same = store.update({base: "https://ONE.invalid:443/v1/", key: "",
+                         prefix + "_model": "another-model"})
     assert getattr(same, key) == "test-key-000"
-    for other in ("https://two.invalid", "http://one.invalid", "https://one.invalid:444", ""):
+    for other in ("https://one.invalid/v2", "https://two.invalid", "http://one.invalid",
+                  "https://one.invalid:444", ""):
         with pytest.raises(KeyDestinationChanged):
             store.update({base: other, key: ""})
         assert store.get() == same
@@ -41,6 +43,106 @@ def test_credentials_stay_on_their_service(tmp_path, prefix):
     assert getattr(changed, key) == "test-key-222"
     cleared = store.update({base: "http://127.0.0.1:8080", "clear_" + key: True})
     assert not getattr(cleared, key)
+
+
+@pytest.mark.parametrize(("prefix", "provider", "base", "equivalent", "changed_provider"), [
+    ("llm_api", "openai_chat", "", "https://API.openai.com:443/v1/chat/completions/", "anthropic_messages"),
+    ("llm_api", "anthropic_messages", "", "https://API.anthropic.com:443/v1/messages/", "openai_chat"),
+    ("llm_api", "gemini_native", "", "https://generativelanguage.googleapis.com:443/", "openai_chat"),
+    ("audio_api", "openai_transcriptions", "", "https://api.openai.com/v1/", "openai_audio_chat"),
+    ("audio_api", "deepseek_asr", "", "https://api.deepseek.com/v1/tools/asr/", "openai_transcriptions"),
+    ("audio_api", "gemini_native", "", "https://generativelanguage.googleapis.com:443/", "openai_transcriptions"),
+])
+def test_key_binding_follows_normalized_wire_route_not_model(tmp_path, prefix, provider, base,
+                                                            equivalent, changed_provider):
+    store = MediaSettingsStore(tmp_path)
+    field = prefix + "_provider"
+    address = prefix + "_base_url"
+    key = prefix + "_key"
+    model = prefix + "_model"
+    store.update({field: provider, address: base, model: "first-model", key: "fixture-only-key"})
+    same = store.update({address: equivalent, model: "second-model"})
+    assert getattr(same, key) == "fixture-only-key"
+    with pytest.raises(KeyDestinationChanged):
+        store.update({field: changed_provider})
+    assert store.get() == same
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("prefix", "probe", "suffix"), [
+    ("llm_api", "/v1/watch/llm/test", "/chat/completions"),
+    ("audio_api", "/v1/watch/media/test", "/audio/transcriptions"),
+])
+async def test_owner_save_then_model_post_never_reuses_other_tenant_key(
+    tmp_path, monkeypatch, prefix, probe, suffix,
+):
+    from live_ai_viewer.server import watch as watch_module
+    from live_ai_viewer.server import watch_api_runner
+    from live_ai_viewer.server.http_api import create_desktop_app
+
+    own = "o" * 40
+    desktop = watch_module.Desktop(tmp_path, 8765)
+    app = create_desktop_app(
+        desktop, operator_token=own, host="127.0.0.1", port=8765, default_persona_text="ok"
+    )
+    seen = []
+
+    def fake_provider(req: httpx.Request) -> httpx.Response:
+        assert req.method == "POST" and req.url.host == "localhost" and not req.url.query
+        assert req.url.path.endswith(suffix)
+        seen.append((req.url.path, req.headers.get("authorization")))
+        if prefix == "audio_api":
+            return httpx.Response(200, json={"text": "fixture transcript"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    transport = httpx.MockTransport(fake_provider)
+    monkeypatch.setattr(
+        watch_api_runner, "_new_model_client",
+        lambda _: httpx.AsyncClient(transport=transport, trust_env=False),
+    )
+
+    async def fake_asr(wav, settings):
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            return await transcribe_audio(wav, settings, client=client)
+
+    monkeypatch.setattr(watch_module, "transcribe_audio", fake_asr)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765",
+        headers={"Authorization": f"Bearer {own}"},
+    ) as browser:
+        media = "/v1/watch/media"
+        base, key, model = (prefix + "_" + field for field in ("base_url", "key", "model"))
+        tenant_a = "http://localhost:8766/tenant-a/v1"
+        tenant_b = "http://localhost:8766/tenant-b/v1"
+        a_path, b_path = "/tenant-a/v1" + suffix, "/tenant-b/v1" + suffix
+        patch = {base: tenant_a, model: "fixture-model-a", key: "synthetic-a-key", "audio_mode": "api"}
+        initial = await browser.post(media, json=patch)
+        assert initial.status_code == 200 and "synthetic-a-key" not in initial.text
+
+        same = await browser.post(media, json={base: tenant_a + "/", model: "fixture-model-b"})
+        assert same.status_code == 200 and same.json()[prefix + "_has_key"]
+        assert seen == []  # Saving changes is never a model call.
+        assert (await browser.post(probe)).json()["ok"]
+        assert seen == [(a_path, "Bearer synthetic-a-key")]
+
+        denied = await browser.post(media, json={base: tenant_b})
+        assert denied.status_code == 409 and prefix + "_origin_changed" in denied.text
+        assert "synthetic-a-key" not in denied.text
+        assert desktop.watch.media.get().public_dict()[base] == tenant_a
+        assert (await browser.post(probe)).json()["ok"]
+        assert seen == [(a_path, "Bearer synthetic-a-key")] * 2
+
+        cleared = await browser.post(media, json={base: tenant_b, "clear_" + key: True})
+        assert cleared.status_code == 200 and not cleared.json()[prefix + "_has_key"]
+        assert (await browser.post(probe)).json()["ok"]
+        assert seen[-1] == (b_path, None)
+
+        replaced = await browser.post(media, json={base: tenant_b, key: "synthetic-b-key"})
+        assert replaced.status_code == 200 and "synthetic-b-key" not in replaced.text
+        assert (await browser.post(probe)).json()["ok"]
+        assert seen[-1] == (b_path, "Bearer synthetic-b-key")
+        assert len(seen) == 4
+        assert desktop.watch.runner.task is None and not desktop.watch.allowed
 
 
 @pytest.mark.parametrize("url", [

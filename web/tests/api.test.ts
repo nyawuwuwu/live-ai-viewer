@@ -51,9 +51,10 @@ test('slow model probes and CLI discovery have time to return server errors', as
   await api.post('/v1/watch/llm/test')
   await api.post('/v1/watch/media/test')
   await api.get('/v1/watch/cli-models')
+  for (const source of ['api', 'codex', 'agy']) await api.post(`/v1/watch/model-catalog/${source}`)
   await api.get('/v1/watch/state')
   api.close()
-  assert.deepEqual(delays, [55_000, 25_000, 12_000, 7000])
+  assert.deepEqual(delays, [55_000, 25_000, 12_000, 12_000, 12_000, 12_000, 7000])
 })
 
 test('operator client refuses outgoing, ambiguous, or watch-agent paths before fetch', async () => {

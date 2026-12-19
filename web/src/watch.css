@@ -38,3 +38,9 @@
 .watch [role=switch][aria-checked=true]::before { background:var(--lime); order:1; }
 .watch [aria-label="互动设置"] form { display:grid; gap:.6rem; grid-template-columns:1fr 1fr; padding-top:.75rem; border-top:1px solid var(--stroke); }
 .watch [aria-label="互动设置"] form :is(.actions,.notice) { grid-column:1/-1; margin:0; font-size:.78rem; }
+
+.watch .watch-owner-message { margin:.9rem 0; gap:.45rem; }
+.watch-owner-message-row { display:flex; align-items:stretch; gap:.45rem; }
+.watch-owner-message-row input { min-width:0; flex:1; }
+.watch-owner-message-row button { flex:none; white-space:nowrap; }
+.watch .watch-owner-message [role=status], .watch .watch-owner-message [role=alert] { margin:0; }

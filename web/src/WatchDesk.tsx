@@ -1,7 +1,8 @@
 import DeliveryControls, {type Outputs} from './DeliveryControls'
 import AgentButtons, { type SessionFlags } from './AgentButtons'
+import OwnerMessageBox, {type OwnerMessageReceipt} from './OwnerMessageBox'
 import type { MediaSettingsPublic } from './WatchMediaSettings'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, type OperatorApi } from './api'
 import { captureTab } from './share'
 import { watchTask } from './watchShared'
@@ -20,6 +21,7 @@ interface State {
   media?: MediaSettingsPublic
   id: string, status: string, source: Source | 'login' | '', allowed: boolean, room: string
   capture_epoch?: string
+  owner_message?: OwnerMessageReceipt
   lines: string[], speech?: SpeechRow[], jpeg: string, audio: boolean
   audio_mode?: 'off' | 'api' | 'local', audio_api_status?: string, audio_dropped_ms?: number, audio_rms?: number, last_diff?: number | null
   replies: Reply[], version: number
@@ -72,7 +74,6 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
   const [source, choose] = useState<Source>('page')
   const [room, setRoom] = useState(() => { try { return localStorage.getItem('watch-room') || '' } catch { return '' } })
   const [shareRoom, setShareRoom] = useState('')
-  const [note, setNote] = useState('')
   const [audio, setAudio] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -90,6 +91,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
   const quick = useRef<ReturnType<typeof beginQuickWatch> | null>(null)
   const capture = useRef<{id: string, tab: Capture} | null>(null)
   const manualBusy = useRef(false)
+  const sourceForm = useId()
   const form = useRef<HTMLFormElement>(null)
   const serial = useRef(0)
   const alive = useRef(true)
@@ -237,7 +239,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     }
     try {
       if (!alive.current || ended) return
-      const result = await api.post<{id: string; capture_epoch?: string}>('/v1/watch/start', {source:mode, room:(mode === 'share' ? shareRoom : room).trim(), note})
+      const result = await api.post<{id: string; capture_epoch?: string}>('/v1/watch/start', {source:mode, room:(mode === 'share' ? shareRoom : room).trim()})
       id = result.id
       if (!alive.current || ended) { await stop(id); return }
       // A GET that began before this POST must not tear down the new capture.
@@ -294,7 +296,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     rememberRoom(number)
     setError('')
     setQuickStage('opening')
-    const job = beginQuickWatch(api, {room: number, note, kind: engine}, stage => {
+    const job = beginQuickWatch(api, {room: number, kind: engine}, stage => {
       if (alive.current) setQuickStage(stage)
     })
     quick.current = job
@@ -366,7 +368,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
             onClick={() => quick.current?.cancel()}>停止启动并结束观看</button>
         </div>}
         <article className="card">
-          {!active ? <form ref={form} className="watch-form" autoComplete="off"
+          {!active ? <form id={sourceForm} ref={form} className="watch-form" autoComplete="off"
             onSubmit={e => { e.preventDefault(); if (source === 'page') startTogether(); else void run(() => start(source)) }}>
             <div className="watch-switch">{inputs.map(([id, label]) =>
               <button type="button" key={id} aria-pressed={source === id} disabled={controlsBusy}
@@ -385,20 +387,6 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
               <p>选中后会采集整个标签页，请先关闭私信等敏感内容。填写房号可另读该房间弹幕，但共享画面与房号无法核对，AI 只在本地回复，不会发弹幕或送礼。</p>
               <label><input type="checkbox" checked={audio} onChange={e => setAudio(e.target.checked)} /> 同时共享标签页声音</label>
             </>}
-            <div className="field">
-              <label htmlFor="watch-note">给她的话（可选）</label>
-              <input id="watch-note" maxLength={300} value={note} onChange={e => setNote(e.target.value)} placeholder="例如，留意主播点名，接梗别刷屏" />
-            </div>
-            <div className="actions">
-              <button className="button" disabled={controlsBusy || paused || !info || unavailable || (source === 'page' && !engineAvailable)}>
-                {source === 'page' ? '一键启动观众' : '选择标签页'}
-              </button>
-              {source === 'page' && <button className="button secondary" type="button" disabled={controlsBusy || paused || !info || unavailable}
-                onClick={() => { if (form.current?.reportValidity()) void run(() => start('page')) }}>仅预览</button>}
-              <button className="button secondary" type="button" disabled={controlsBusy || paused || !info || unavailable}
-                onClick={() => void run(() => start('login'))}>登录 B 站</button>
-              {onSettings && <button className="button secondary" type="button" onClick={onSettings}>采样与听声设置</button>}
-            </div>
           </form> : <>
             <div className="section-header">
               <h2>{login ? '独立浏览器登录' : effective === 'share' ? (info?.room ? '标签页共享 · 另读弹幕 ' + info.room : '标签页共享') : '房间 ' + info?.room}</h2>
@@ -411,8 +399,22 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
                 {showRoomInput && info?.jpeg ? <img src={'data:image/jpeg;base64,' + info.jpeg} alt="最近一帧直播画面" />
                   : <span>{info?.status === 'room_unverified' ? '等待确认房间' : effective === 'page' ? '等待网页画面 · 加载过久可使用标签页共享' : '等待共享画面'}</span>}
               </div>}
-            {!login && <p className="watch-meta">更新 {info?.version} 次　{info?.age != null && info.age + ' 秒前'}　{audioSummary}{cadenceSummary ? `　${cadenceSummary}` : ''}</p>}
-            {!login && onSettings && <div className="actions"><button type="button" className="button secondary compact" onClick={onSettings}>调整采样与听声设置</button></div>}
+          </>}
+          {!login && <OwnerMessageBox key={(info?.id ?? '') + ':' + (info?.owner_message?.run ?? '')}
+            api={api} receipt={info?.owner_message} watchId={info?.id ?? ''} room={info?.room ?? ''}
+            disabled={!active || paused || unavailable || finished} refresh={refresh} />}
+          {!active ? <div className="actions">
+              <button className="button" type="submit" form={sourceForm} disabled={controlsBusy || paused || !info || unavailable || (source === 'page' && !engineAvailable)}>
+                {source === 'page' ? '一键启动观众' : '选择标签页'}
+              </button>
+              {source === 'page' && <button className="button secondary" type="button" disabled={controlsBusy || paused || !info || unavailable}
+                onClick={() => { if (form.current?.reportValidity()) void run(() => start('page')) }}>仅预览</button>}
+              <button className="button secondary" type="button" disabled={controlsBusy || paused || !info || unavailable}
+                onClick={() => void run(() => start('login'))}>登录 B 站</button>
+              {onSettings && <button className="button secondary" type="button" onClick={onSettings}>采样与听声设置</button>}
+            </div> : !login && <>
+            <p className="watch-meta">更新 {info?.version} 次　{info?.age != null && info.age + ' 秒前'}　{audioSummary}{cadenceSummary ? '　' + cadenceSummary : ''}</p>
+            {onSettings && <div className="actions"><button type="button" className="button secondary compact" onClick={onSettings}>调整采样与听声设置</button></div>}
           </>}
         </article>
         {active && !login && showRoomInput && (info?.audio_mode === 'api' || info?.audio_mode === 'local' || (info?.speech?.length ?? 0) > 0) && <article className="card">

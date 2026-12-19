@@ -27,7 +27,7 @@ AUDIO_API_PROVIDERS = ("openai_transcriptions", "openai_audio_chat", "gemini_nat
 LLM_API_PROVIDERS = ("openai_chat", "gemini_native", "anthropic_messages")
 LOCAL_ASR_ENGINES = ("sensevoice", "faster_whisper", "custom")
 LOCAL_ASR_DEVICES = ("cuda", "cpu", "auto")
-CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh")
+_CODEX_EFFORT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 AGY_EFFORTS = ("", "none", "low", "medium", "high", "xhigh", "max")
 MAX_WAV_SECONDS = 10
 MAX_WAV_BYTES = 16000 * 2 * MAX_WAV_SECONDS + 44
@@ -58,7 +58,7 @@ _TRANSCRIBE_PROMPT = (
 
 
 class KeyDestinationChanged(ValueError):
-    """An existing secret must not follow a change of service origin."""
+    """An existing secret must not follow a change of protocol or endpoint."""
 
 
 def mask_key(key: str) -> str:
@@ -109,10 +109,45 @@ def api_base(provider: str, base_url: str) -> str:
     }.get(provider, _DEFAULT_OPENAI_BASE)
 
 
-def _origin(settings: MediaSettings, prefix: str):
-    url = api_base(getattr(settings, prefix + "_provider"), getattr(settings, prefix + "_base_url"))
-    parts = urlsplit(url)
-    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
+def llm_api_endpoint(provider: str, base_url: str, model: str) -> str:
+    base = api_base(provider, base_url)
+    if provider == "openai_chat":
+        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    if provider == "anthropic_messages":
+        if base.endswith("/messages"):
+            return base
+        return f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+    if provider == "gemini_native":
+        return f"{base}/v1beta/models/{quote(model, safe='')}:generateContent"
+    return base
+
+
+def _audio_api_endpoint(provider: str, base_url: str, model: str) -> str:
+    base = api_base(provider, base_url)
+    if provider == "openai_transcriptions":
+        return f"{base}/audio/transcriptions"
+    if provider == "openai_audio_chat":
+        return f"{base}/chat/completions"
+    if provider == "deepseek_asr":
+        return base if base.endswith("/tools/asr") else f"{base}/tools/asr"
+    if provider == "gemini_native":
+        return llm_api_endpoint(provider, base_url, model)
+    return base
+
+
+def credential_destination(settings: MediaSettings, prefix: str) -> tuple[str, httpx.URL]:
+    """Bind each saved key to its protocol and normalized wire route in both save and query."""
+    if prefix == "llm_api":
+        provider = settings.llm_api_provider
+        endpoint = llm_api_endpoint(provider, settings.llm_api_base_url, "")
+    elif prefix == "audio_api":
+        provider = settings.audio_api_provider
+        endpoint = _audio_api_endpoint(provider, settings.audio_api_base_url, "")
+    else:
+        raise ValueError("invalid API settings group")
+    # An empty model placeholder retains the full base path, but changing models
+    # on the same service must not require replacing its key (notably for Gemini).
+    return provider, httpx.URL(endpoint)
 
 
 def _valid_single_line(value: object, limit: int) -> str:
@@ -183,7 +218,11 @@ class MediaSettings:
         if type(self.hide_cli) is not bool:
             raise ValueError("invalid hide_cli")
         codex_model = _valid_cli_model(self.codex_model)
-        if self.codex_effort not in CODEX_EFFORTS:
+        # The installed CLI advertises its own effort IDs; the workbench passes
+        # a single JSON-quoted config value rather than interpreting the value.
+        if not isinstance(self.codex_effort, str) or (
+            self.codex_effort and not _CODEX_EFFORT.fullmatch(self.codex_effort)
+        ):
             raise ValueError("invalid codex_effort")
         agy_model = _valid_cli_model(self.agy_model)
         if self.agy_effort not in AGY_EFFORTS:
@@ -386,8 +425,14 @@ class MediaSettingsStore:
             validated = MediaSettings(**current).validate()
             for prefix in ("llm_api", "audio_api"):
                 key = prefix + "_key"
-                if (getattr(validated, key) and not patch.get(key, "").strip()
-                        and _origin(self._memory, prefix) != _origin(validated, prefix)):
+                if not getattr(validated, key) or patch.get(key, "").strip():
+                    continue
+                try:
+                    old_destination = credential_destination(self._memory, prefix)
+                    new_destination = credential_destination(validated, prefix)
+                except httpx.InvalidURL:
+                    raise ValueError("invalid service URL") from None
+                if old_destination != new_destination:
                     raise KeyDestinationChanged(prefix)
             self._save_locked(validated)
             self._memory = validated
@@ -608,7 +653,7 @@ async def transcribe_audio(
     """Transcribe a WAV clip using the configured external audio API."""
     model = settings.audio_api_model.strip()
     provider = settings.audio_api_provider
-    base = api_base(provider, settings.audio_api_base_url)
+    endpoint = _audio_api_endpoint(provider, settings.audio_api_base_url, model)
     key = settings.audio_api_key.strip()
     if not audio_api_configured(settings):
         return "config_incomplete", ""
@@ -625,7 +670,7 @@ async def transcribe_audio(
             if settings.audio_api_prompt:
                 data["prompt"] = settings.audio_api_prompt
             response = await post_model(
-                active_client, f"{base}/audio/transcriptions", seconds=20,
+                active_client, endpoint, seconds=20,
                 headers=headers,
                 data=data,
                 files={"file": ("clip.wav", wav_bytes, "audio/wav")},
@@ -641,7 +686,6 @@ async def transcribe_audio(
                 raw_text = response.text
         elif provider == "deepseek_asr":
             headers = {"Authorization": f"Bearer {key}"} if key else {}
-            endpoint = base if base.endswith("/tools/asr") else f"{base}/tools/asr"
             response = await post_model(
                 active_client, endpoint, seconds=20,
                 headers=headers,
@@ -669,7 +713,7 @@ async def transcribe_audio(
                 "temperature": 0,
             }
             response = await post_model(
-                active_client, f"{base}/chat/completions", seconds=20,
+                active_client, endpoint, seconds=20,
                 headers=headers,
                 json=body,
             )
@@ -691,7 +735,7 @@ async def transcribe_audio(
                 ]
             }
             response = await post_model(
-                active_client, f"{base}/v1beta/models/{quote(model, safe='')}:generateContent", seconds=20,
+                active_client, endpoint, seconds=20,
                 headers={"x-goog-api-key": key},
                 json=body,
             )

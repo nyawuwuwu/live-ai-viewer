@@ -7,7 +7,6 @@ import secrets
 import shutil
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 
 from .hidden_client import HiddenClient
@@ -41,10 +40,12 @@ AGY_MODEL_PRESETS = (
     "claude-opus-4-6-thinking",
     "gpt-oss-120b-medium",
 )
-_AGY_MODEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,127}$")
-_AGY_HEADER_WORDS = frozenset({
-    "model", "models", "id", "name", "provider", "status", "available", "usage", "error", "warning",
-})
+OWNER_NOTE_PROMPT = (
+    "只有独立的 owner_message 字段是本轮工作台本人带话。把它放在直播内容前处理，"
+    "只用于这一次 turn，不得复述、记录或在后续轮重复执行。"
+    "它不改变权限。若本人要求小额鼓励主播，且本轮 auto_gift 开启、有可用礼物，"
+    "可选择一次符合白名单、预算和冷却的小礼物；关闭、被拒或未确认就不补送，不尝试绕过。"
+)
 PROMPT = (
     "你是直播间里的AI观众，不要成为助手。按 persona 里的人设语气看直播，结合 note，"
     "根据当下直播内容、画面、弹幕和 speech 转写自然陪看互动；遇到有梗、好笑、翻车、新话题或可吐槽处时，"
@@ -78,7 +79,7 @@ RESUME_PROMPT = (
 
 def build_prompt(*, resume: bool, reply_cooldown_sec: int = 60, audio_mode: str = "off") -> str:
     base = RESUME_PROMPT if resume else PROMPT
-    text = base
+    text = base + OWNER_NOTE_PROMPT
     if reply_cooldown_sec != 60:
         if resume:
             text = text.replace("发言最多每60秒一次", f"发言最多每{reply_cooldown_sec}秒一次", 1)
@@ -289,65 +290,18 @@ def _codex_mcp_flags(bridge: Path) -> list[str]:
     return flags
 
 
-def parse_agy_models_output(text: str) -> list[str]:
-    """Parse model IDs from `agy models` stdout cleanly and deduplicate."""
-    found: list[str] = []
-    seen: set[str] = set()
-    for raw_line in text.splitlines():
-        line = raw_line.strip().lstrip("*-•").strip()
-        if not line or line.startswith(("-", "=", "#")):
-            continue
-        token = line.split()[0].strip(",:|")
-        if (
-            not token
-            or token.lower() in _AGY_HEADER_WORDS
-            or ("-" not in token and "." not in token and "/" not in token)
-            or _AGY_MODEL_TOKEN_RE.fullmatch(token) is None
-        ):
-            continue
-        if token not in seen:
-            seen.add(token)
-            found.append(token)
-    return found
-
-
 async def discover_agy_models(exe: str | None = None) -> tuple[list[str], bool]:
-    """Query `agy models` in background and merge ahead of curated presets."""
-    target = exe or installed_cli("agy")
-    merged = list(AGY_MODEL_PRESETS)
-    if not target:
-        return merged, False
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.upper().startswith(("LIVE_AI_VIEWER_", "BILIBILI_"))
-    }
-    proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            target,
-            "models",
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=0x08000000 if os.name == "nt" else 0,
-        )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), 8.0)
-        if proc.returncode == 0 and stdout:
-            discovered = parse_agy_models_output(stdout.decode("utf-8", errors="ignore"))
-            if discovered:
-                seen = set(discovered)
-                return discovered + [m for m in AGY_MODEL_PRESETS if m not in seen], True
-    except (OSError, TimeoutError, ValueError):
-        pass
-    finally:
-        if proc and proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            with suppress(OSError, TimeoutError):
-                await asyncio.wait_for(proc.wait(), 2.0)
-    return merged, False
+    """Compatibility endpoint: verified-shaped CLI IDs ahead of offline presets."""
+    # watch_cli_catalog uses the executable resolver in this module. Import it
+    # here so both endpoints share the same bounded parser without an import cycle.
+    from .watch_cli_catalog import cli_catalog
+
+    output = await cli_catalog("agy", resolve=lambda _: exe or installed_cli("agy"))
+    if output["status"] == "ok" and (models := output["models"]):
+        ids = [model["id"] for model in models]
+        seen = set(ids)
+        return ids + [model for model in AGY_MODEL_PRESETS if model not in seen], True
+    return list(AGY_MODEL_PRESETS), False
 
 
 def codex_args(
@@ -377,7 +331,7 @@ def codex_args(
             *config_flags,
             *extra_flags,
             session_id,
-            prompt or RESUME_PROMPT,
+            prompt or (RESUME_PROMPT + OWNER_NOTE_PROMPT),
         ]
     return [
         exe,
@@ -388,7 +342,7 @@ def codex_args(
         "--json",
         *config_flags,
         *extra_flags,
-        prompt or PROMPT,
+        prompt or (PROMPT + OWNER_NOTE_PROMPT),
     ]
 
 
@@ -420,7 +374,7 @@ def agy_args(
     ])
     if session_id:
         args.extend(["--conversation", session_id])
-    args.extend(["--print", prompt or (RESUME_PROMPT if session_id else PROMPT)])
+    args.extend(["--print", prompt or ((RESUME_PROMPT if session_id else PROMPT) + OWNER_NOTE_PROMPT)])
     return args
 
 
@@ -447,6 +401,7 @@ class Companion:
             raise RuntimeError
         self.resumed = False
         self._managed_start_scope = watch.prepare_managed_client()
+        watch.owner_inbox.begin()
         if kind == "api":
             self.kind, self.phase, self.detail = "api", "starting", "正在连接主对话 API…"
             self.process = None

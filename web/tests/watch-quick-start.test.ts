@@ -37,18 +37,18 @@ for (const kind of ['codex', 'agy', 'api'] as const) {
   test('waits for the same room then launches only ' + kind + ' without enabling permissions', async () => {
     const f = fixture([opening, ready])
     const stages: string[] = []
-    const task = beginQuickWatch(f.api, {room, kind, note: ''}, stage => stages.push(stage), {pollMs: 0})
+    const task = beginQuickWatch(f.api, {room, kind}, stage => stages.push(stage), {pollMs: 0})
     await task.done
     assert.deepEqual(stages, ['waiting', 'launching'])
     assert.equal(f.polls(), 2)
     assert.deepEqual(f.posts, [
-      ['/v1/watch/start', {source: 'page', room, note: ''}],
+      ['/v1/watch/start', {source: 'page', room}],
       ['/v1/watch/client', {id, room, kind}],
     ])
   })
 }
 
-const request = {room, kind: 'api' as CompanionMode, note: ''}
+const request = {room, kind: 'api' as CompanionMode}
 for (const altered of [{room: '43'}, {id: 'other'}, {exact_room: false}, {source: 'share'}, {status: 'verify'}]) {
   test('does not launch after wrong session/room or verification: ' + JSON.stringify(altered), async () => {
     const f = fixture([{...ready, ...altered}])
@@ -72,7 +72,7 @@ test('stop before the start acknowledgement cleans up only that late session', a
   complete({id})
   await job.done
   assert.deepEqual(f.posts, [
-    ['/v1/watch/start', {source: 'page', room, note: ''}],
+    ['/v1/watch/start', {source: 'page', room}],
     ['/v1/watch/stop', {id}],
   ])
 })

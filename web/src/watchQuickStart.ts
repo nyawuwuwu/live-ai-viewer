@@ -61,7 +61,7 @@ function pauseFor(ms: number, signal: AbortSignal): Promise<void> {
 /** Wait for the exact server-owned room, then launch once. Never enable either delivery permission. */
 export function beginQuickWatch(
   api: WatchApi,
-  { room, note, kind }: { room: string; note: string; kind: CompanionMode },
+  { room, kind }: { room: string; kind: CompanionMode },
   onStage: (stage: QuickStage) => void,
   { deadlineMs = 45_000, pollMs = 1_200 }: { deadlineMs?: number; pollMs?: number } = {},
 ) {
@@ -92,7 +92,7 @@ export function beginQuickWatch(
     try {
       if (!room) throw new QuickStartError('请检查 B 站房间号或直播间链接。')
       // Keep the POST response even if cancelled, so we can stop only its returned session.
-      const started = await api.post<{id: string}>('/v1/watch/start', {source: 'page', room, note})
+      const started = await api.post<{id: string}>('/v1/watch/start', {source: 'page', room})
       id = started.id
       if (cancelled) return
       onStage('waiting')

@@ -433,14 +433,6 @@ def test_cli_model_and_effort_flags_and_agy_discovery():
     assert "--model" in cmd_agy_custom and "gemini-3-flash" in cmd_agy_custom
     assert "--effort" in cmd_agy_custom and "low" in cmd_agy_custom
 
-    parsed = companion.parse_agy_models_output(
-        "MODEL ID\n"
-        "gemini-4-hydrogen-high   default\n"
-        "claude-sonnet-4-6        thinking\n"
-        "gemini-4-hydrogen-high   duplicate\n"
-    )
-    assert parsed == ["gemini-4-hydrogen-high", "claude-sonnet-4-6"]
-
 
 @pytest.mark.asyncio
 async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, monkeypatch):
