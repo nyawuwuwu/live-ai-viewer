@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ApiError, type OperatorApi } from './api';
 
-export type AudioMode = 'off' | 'direct' | 'api' | 'local';
+export type AudioMode = 'off' | 'api' | 'local';
 export type LlmApiProvider = 'openai_chat' | 'gemini_native' | 'anthropic_messages';
 export type AudioApiProvider =
   | 'openai_transcriptions'
@@ -662,13 +662,11 @@ export default function WatchMediaSettings({
             <div className="section-header">
               <h2 id="audio-listening-heading">主播语音与听声设置</h2>
               <span className="tag">
-                {draft.audio_mode === 'direct'
-                  ? '全模态直传'
-                  : draft.audio_mode === 'api'
-                    ? '独立听声 API'
-                    : draft.audio_mode === 'local'
-                      ? '本地听声接口（预留）'
-                      : '已关闭音频'}
+                {draft.audio_mode === 'api'
+                  ? '独立听声 API'
+                  : draft.audio_mode === 'local'
+                    ? '本地听声接口（预留）'
+                    : '已关闭音频'}
               </span>
             </div>
             <p className="muted">
@@ -684,7 +682,6 @@ export default function WatchMediaSettings({
                 >
                   <option value="api">独立听声 API（推荐 · 支持云端或本机 Whisper/SenseVoice 服务）</option>
                   <option value="local">本地听声接口（预留 · 需挂载本地 ASR 后端）</option>
-                  <option value="direct">直传模型（仅支持音频的外部 MCP 客户端）</option>
                   <option value="off">关闭音频采集</option>
                 </select>
               </div>
@@ -713,12 +710,6 @@ export default function WatchMediaSettings({
                 />
               </div>
             </div>
-
-            {draft.audio_mode === 'direct' && (
-              <p className="notice">
-                提示：反重力 CLI 与 Codex CLI 暂不支持通过 MCP 直传原始 WAV 音频；若想让 AI 听懂主播说话或唱歌，请改选「独立听声 API」将语音转成文字。
-              </p>
-            )}
 
             {draft.audio_mode === 'local' && (
               <div className="grid gap-3">

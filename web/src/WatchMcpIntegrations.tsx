@@ -33,11 +33,6 @@ const TOOL_ROWS: ReadonlyArray<{ name: string; scope: string; detail: string }> 
     detail: "获取本轮新增的画面、弹幕、语音转写及人设。",
   },
   {
-    name: "listen_live",
-    scope: "只读 · 已授权",
-    detail: "仅在直传音频开启且有可用声音时读取最近的声音片段。",
-  },
-  {
     name: "reply_to_live",
     scope: "写入 · 独立开关",
     detail: "默认只留本地。开启弹幕后，实发须登录、房号匹配且通过冷却、长度和去重检查。",
@@ -192,7 +187,7 @@ export default function WatchMcpIntegrations({
           </div>
           <div>
             <small>当前直播源</small>
-            <strong>{info?.watch_active ? ({page:"后台网页",share:"共享标签页",official:"官方弹幕"} as Record<string,string>)[info.source] : "未观看"}</strong>
+            <strong>{info?.watch_active ? ({page:"后台网页",share:"共享标签页"} as Record<string,string>)[info.source] : "未观看"}</strong>
           </div>
           <div>
             <small>外部客户端最近读取</small>

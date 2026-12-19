@@ -6,8 +6,9 @@ import {chromium} from 'playwright-core'
 const origin = 'http://127.0.0.1:18889'
 const dist = new URL('../../src/live_ai_viewer/web_dist/', import.meta.url)
 const media = {
-  audio_mode: 'direct', audio_ready: false, audio_api_provider: 'openai_transcriptions',
+  audio_mode: 'off', audio_ready: false, audio_api_provider: 'openai_transcriptions',
   audio_api_model: '', audio_api_base_url: '', audio_api_language: 'zh', audio_api_prompt: '',
+  local_asr_engine: 'sensevoice', local_asr_device: 'cuda',
   audio_interval_sec: 6, audio_silence_rms: 0.008, reply_cooldown_sec: 60,
   image_fast_sec: 5, image_slow_sec: 30, frame_diff_threshold: 0.06, hide_cli: true,
 }
@@ -33,9 +34,9 @@ try {
       return route.fulfill({path: fileURLToPath(file)})
     }
     if (path === '/ui/desktop') return send({desktop: true})
-    if (path === '/v1/status') return send({safety: {paused: false}, binding: {}, room: {}, platform: 'mock'})
+    if (path === '/v1/status') return send({safety: {paused: false}, platform: 'desktop'})
     // Keep the startup snapshot stale throughout the test.
-    if (path === '/v1/watch/preflight') return send({audio_mode: 'direct', audio_ready: false})
+    if (path === '/v1/watch/preflight') return send({audio_mode: 'off', audio_ready: false})
     if (path === '/v1/watch/state') return send({...state, audio_mode: media.audio_mode})
     if (path === '/v1/watch/cli-models') return send({codex: [], agy: []})
     if (path === '/v1/watch/media') {
@@ -50,8 +51,8 @@ try {
   await page.goto(origin + '/ui/')
   const navigate = label => page.locator('nav').getByRole('button', {name: label, exact: true}).click()
   const badge = label => page.locator('[aria-label="本机运行体检"]').getByText('听声：' + label)
-  await badge('未配转写').waitFor()
-  for (const [mode, label] of [['api', '已配置'], ['off', '已关闭'], ['direct', '未配转写']]) {
+  await badge('已关闭').waitFor()
+  for (const [mode, label] of [['api', '已配置'], ['local', '本地待配置'], ['off', '已关闭']]) {
     await navigate('模型与感知')
     await page.locator('#media-audio-mode').selectOption(mode)
     if (mode === 'api') {
@@ -65,7 +66,7 @@ try {
     assert.equal(await badge(label).evaluate(el => el.classList.contains('positive')), mode === 'api')
   }
   assert.deepEqual(errors, [])
-  console.log('PASS desktop audio status after saving API, off and direct modes')
+  console.log('PASS desktop audio status after saving API, local and off modes')
 } finally {
   await browser.close()
 }

@@ -5,7 +5,7 @@ import { copyText } from './clipboard'
 const delivery = { submitted:'已提交', local:'仅本地', limited:'限频或超长', blocked:'已拦截', unknown:'结果未知', pending:'待确认' }
 type Delivery = keyof typeof delivery
 const states = Object.keys(delivery) as Delivery[]
-const sources: Record<string,string> = {page:'后台网页',share:'共享标签页',official:'官方弹幕'}
+const sources: Record<string,string> = {page:'后台网页',share:'共享标签页'}
 type Stats = {
   active:boolean, source:string, status:string, room:string, duration_sec:number, version:number
   last_diff:number|null, line_count:number, speech_count:number, session_batteries:number

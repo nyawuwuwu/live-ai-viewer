@@ -9,11 +9,9 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from live_ai_viewer.config import RulesConfig
 from live_ai_viewer.server import watch as watch_module
 from live_ai_viewer.server import watch_sandbox as sandbox
-from live_ai_viewer.server.http_api import create_http_app
-from live_ai_viewer.server.service import ViewerService
+from live_ai_viewer.server.http_api import create_desktop_app
 from live_ai_viewer.server.watch import Desktop
 from live_ai_viewer.server.watch_api_runner import parse_decision
 
@@ -27,17 +25,14 @@ GIFT = {"name": "人气票", "unit": 1, "quantity": 1}
 async def desk(tmp_path, monkeypatch):
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
-    service = ViewerService(room_id="demo_room", owner_token=owner, rules=RulesConfig(),
-                            ledger=None, _read_only_bridge=True)
-    app = create_http_app(service, operator_token=owner, host="127.0.0.1", port=8765,
-                          watch_token=desktop.agent)
-
-    class Console:
-        def persona(self, token):
-            assert token == owner
-            return {"name": "测试角色", "instructions": "自然接话"}
-
-    desktop.mount(app, owner, service, Console())
+    app = create_desktop_app(
+        desktop,
+        operator_token=owner,
+        host="127.0.0.1",
+        port=8765,
+        default_persona_name="测试角色",
+        default_persona_text="自然接话",
+    )
 
     async def unexpected(*args, **kwargs):
         pytest.fail("unexpected network or live operation")
@@ -45,13 +40,12 @@ async def desk(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "call_llm_api", unexpected)
     monkeypatch.setattr(desktop.watch, "agent", unexpected)
     monkeypatch.setattr(desktop.watch, "submit", unexpected)
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://127.0.0.1:8765",
-                                     headers={"Authorization": "Bearer " + owner}) as client:
-            yield client, desktop
-    finally:
-        service.close()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8765",
+        headers={"Authorization": "Bearer " + owner},
+    ) as client:
+        yield client, desktop
 
 
 def configure(watch):

@@ -1,140 +1,84 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
-import { OperatorApi, OPERATOR_TOKEN_PATTERN, apiErrorMessage } from './api'
-import type { ViewerStatus } from './api'
-import { startOperatorStatusFeed } from './operatorStatusFeed'
-import Dashboard from './Dashboard'
+import { ApiError, OperatorApi } from './api'
+import type { DesktopStatus } from './api'
 import WatchDesk from './WatchDesk'
 import WatchSandboxStats from './WatchSandboxStats'
 import WatchMcpIntegrations from './WatchMcpIntegrations'
-import './watchTools.css'
-import Integrations from './Integrations'
-import ModelPerception from './ModelPerception'
 import WatchMediaSettings from './WatchMediaSettings'
-import MockMaoLab from './MockMaoLabPanel'
-import { isMockMaoLabLogin, type MockMaoLabMarker } from './mockMaoLab'
 import PersonaStudio from './PersonaStudio'
-import SafetyBudget from './SafetyBudget'
+import './watchTools.css'
 
-type OperatorSessionStatus = ViewerStatus | MockMaoLabMarker
+type Tab = 'watch' | 'persona' | 'dashboard' | 'perception' | 'safety' | 'integrations'
 
-type Tab = 'watch' | 'dashboard' | 'perception' | 'persona' | 'safety' | 'integrations'
 const sessionKey = 'live-viewer-desktop'
 const launchTicket = location.hash.match(/^#open=([\w-]{43})$/)?.[1]
 if (location.hash.startsWith('#open=')) history.replaceState(null, '', location.pathname)
-const tabs: { id: Tab; label: string; glyph: string }[] = [
-  { id: 'dashboard', label: '概览', glyph: '▦' },
-  { id: 'perception', label: '模型与感知', glyph: '◎' },
+
+const pages: { id: Tab; label: string; glyph: string }[] = [
+  { id: 'watch', label: '直播陪看', glyph: '◉' },
   { id: 'persona', label: '人设工作室', glyph: '✎' },
+  { id: 'dashboard', label: '试聊与统计', glyph: '▦' },
+  { id: 'perception', label: '模型与感知', glyph: '◎' },
   { id: 'safety', label: '安全与预算', glyph: '◇' },
-  { id: 'integrations', label: '接入配置', glyph: '↔' },
+  { id: 'integrations', label: '外部接入', glyph: '↔' },
 ]
 
 function Brand() {
   return (
     <div className="brand">
       <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
-      <span><strong>直播观察台</strong><small>LIVE AI VIEWER</small></span>
+      <span><strong>直播陪看台</strong><small>LIVE AI VIEWER</small></span>
     </div>
   )
 }
 
-function Login({ onSession, initialError }: {
-  onSession: (api: OperatorApi, value: OperatorSessionStatus) => void
-  initialError: string
-}) {
-  const [token, setToken] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState(initialError)
-  const draft = useRef<OperatorApi | null>(null)
-
-  useEffect(() => () => {
-    const outstanding = draft.current
-    draft.current = null
-    outstanding?.close()
-  }, [])
-
-  async function signIn(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (draft.current) return
-    const value = token.trim()
-    if (!OPERATOR_TOKEN_PATTERN.test(value)) {
-      setError('请输入控制台启动时配置的操作员令牌。')
-      return
-    }
-    setError('')
-    setBusy(true)
-    const api = new OperatorApi(value)
-    draft.current = api
-    try {
-      const status = await api.get<OperatorSessionStatus>('/v1/status')
-      isMockMaoLabLogin(status) // Reject a malformed explicit mode rather than falling back.
-      if (draft.current !== api) return
-      draft.current = null
-      setToken('')
-      setBusy(false)
-      onSession(api, status)
-    } catch (cause) {
-      api.close()
-      if (draft.current !== api) return
-      draft.current = null
-      setToken('')
-      setBusy(false)
-      setError(apiErrorMessage(cause))
-    }
-  }
-
-  return (
-    <main className="login-shell" id="main-content">
-      <div className="login-panel">
-        <Brand />
-        <div className="login-copy">
-          <p className="eyebrow">LOCAL OPERATOR DESK</p>
-          <h1>进入控制台</h1>
-          <p className="muted">观察本地模拟直播间，管理代理和建议。不连接真实直播，也不发送消息或礼物。</p>
-        </div>
-        <form onSubmit={signIn} className="field">
-          <label htmlFor="operator-token">操作员令牌</label>
-          <input
-            id="operator-token" type="password" value={token} autoComplete="off" spellCheck={false}
-            autoCapitalize="none" onChange={event => setToken(event.target.value)}
-            required maxLength={256} aria-describedby="token-hint"
-          />
-          <p className="muted" id="token-hint">令牌只存在于当前页面内存，刷新或退出后需要重新输入。</p>
-          {error && <p className="notice error" role="alert">{error}</p>}
-          <button className="button" type="submit" disabled={busy}>
-            {busy ? '正在验证…' : '进入控制台'}
-          </button>
-        </form>
-      </div>
-      <div className="login-visual" aria-hidden="true">
-        <div className="vision-grid" />
-        <div className="login-orbit login-orbit-one" />
-        <div className="login-orbit login-orbit-two" />
-        <div className="signal-caption"><span /> LOCAL SIGNAL / 01</div>
-        <div className="visual-title">把建议留在<br />控制台。</div>
-        <div className="visual-foot">MOCK WORKSPACE <span>NO PLATFORM WRITES</span></div>
-      </div>
-    </main>
-  )
-}
-
 export default function App() {
-  const [desktop, setDesktop] = useState(false)
   const [checking, setChecking] = useState(true)
   const [api, setApi] = useState<OperatorApi | null>(null)
   const active = useRef<OperatorApi | null>(null)
   const releaseAuthority = useRef<(() => void) | null>(null)
-  const [status, setStatus] = useState<ViewerStatus | null>(null)
-  const [maoLab, setMaoLab] = useState(false)
-  const [tab, setTab] = useState<Tab>('dashboard')
+  const [paused, setPaused] = useState(false)
+  const [tab, setTab] = useState<Tab>('watch')
   const [health, setHealth] = useState<'ready' | 'offline'>('ready')
-  const [draftReadEpoch, setDraftReadEpoch] = useState(0)
-  const draftEpoch = useRef(0)
-  const currentDraftEpoch = useCallback(() => draftEpoch.current, [])
-  const [loginError, setLoginError] = useState('')
-  const refresh = useRef<() => void>(() => undefined)
   const main = useRef<HTMLElement>(null)
+
+  const endSession = useCallback((current: OperatorApi) => {
+    if (active.current !== current) return
+    try { sessionStorage.removeItem(sessionKey) } catch { /* optional */ }
+    active.current = null
+    releaseAuthority.current?.()
+    releaseAuthority.current = null
+    current.close()
+    setApi(null)
+    setPaused(false)
+    setTab('watch')
+  }, [])
+
+  const startSession = useCallback((next: OperatorApi, initial: DesktopStatus) => {
+    releaseAuthority.current?.()
+    active.current?.close()
+    active.current = next
+    releaseAuthority.current = next.onAuthorityLost(() => endSession(next))
+    setApi(next)
+    setPaused(Boolean(initial?.safety?.paused))
+    setTab('watch')
+    setHealth('ready')
+  }, [endSession])
+
+  const refreshStatus = useCallback(async () => {
+    const current = active.current
+    if (!current) return
+    try {
+      const next = await current.get<DesktopStatus>('/v1/status')
+      if (active.current !== current) return
+      setPaused(Boolean(next?.safety?.paused))
+      setHealth('ready')
+    } catch (error) {
+      if (active.current !== current) return
+      if (error instanceof ApiError && error.code === 'authority_lost') return
+      setHealth('offline')
+    }
+  }, [])
 
   useEffect(() => () => {
     const outstanding = active.current
@@ -146,123 +90,92 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false
-    async function start() {
-      const params = { mode: 'same-origin', cache: 'no-store', credentials: 'omit',
-        redirect: 'error', signal: AbortSignal.timeout(6000) } as const
+    async function boot() {
+      const params = {
+        mode: 'same-origin',
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'error',
+        signal: AbortSignal.timeout(6000),
+      } as const
       try {
         const response = await fetch('/ui/desktop', params)
         if (!response.ok || !(await response.json()).desktop || cancelled) return
-        setDesktop(true)
         let token: string | null = null
         if (launchTicket) {
-          const result = await fetch('/ui/unlock', { ...params, method: 'POST',
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: launchTicket }) })
+          const result = await fetch('/ui/unlock', {
+            ...params,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticket: launchTicket }),
+          })
           if (result.ok) token = (await result.json()).token
         }
         if (!token) token = sessionStorage.getItem(sessionKey)
         if (!token || cancelled) return
         const next = new OperatorApi(token)
-        const status = await next.get<ViewerStatus>('/v1/status')
+        const initial = await next.get<DesktopStatus>('/v1/status')
         if (cancelled) { next.close(); return }
         try { sessionStorage.setItem(sessionKey, token) } catch { /* tab memory only */ }
-        onSession(next, status, true)
+        startSession(next, initial)
       } catch {
         try { sessionStorage.removeItem(sessionKey) } catch { /* optional */ }
-      } finally { if (!cancelled) setChecking(false) }
+      } finally {
+        if (!cancelled) setChecking(false)
+      }
     }
-    void start()
+    void boot()
     return () => { cancelled = true }
-  }, [])
-
-  function onSession(next: OperatorApi, initial: OperatorSessionStatus, local = false) {
-    releaseAuthority.current?.()
-    active.current?.close()
-    active.current = next
-    // Register before rendering any operator panes. Every protected call shares
-    // this API instance, not just status refreshes and the live stream.
-    releaseAuthority.current = next.onAuthorityLost(() => endSession(next, true))
-    setApi(next)
-    if (isMockMaoLabLogin(initial)) {
-      setStatus(null)
-      setMaoLab(true)
-    } else {
-      setStatus(initial)
-      setMaoLab(false)
-    }
-    setTab(local ? 'watch' : 'dashboard')
-    setHealth('ready')
-    setLoginError('')
-  }
-
-  function endSession(current: OperatorApi, denied = false) {
-    if (active.current !== current) return
-    try { sessionStorage.removeItem(sessionKey) } catch { /* optional */ }
-    // Invalidate synchronously, before React runs the old effect's cleanup.
-    active.current = null
-    releaseAuthority.current?.()
-    releaseAuthority.current = null
-    refresh.current = () => undefined
-    current.close()
-    setApi(null)
-    setMaoLab(false)
-    setStatus(null)
-    setTab('dashboard')
-    setLoginError(denied ? '当前授权已失效，请重新输入操作员令牌。' : '')
-  }
-
-  async function logout() {
-    if (desktop && active.current) {
-      const current = active.current
-      try {
-        const state = await current.get<{id:string}>('/v1/watch/state')
-        if (state.id) await current.post('/v1/watch/stop', {id:state.id})
-      } catch { /* a disconnected host also expires the feed */ }
-    }
-    if (active.current) endSession(active.current)
-  }
+  }, [startSession])
 
   useEffect(() => {
-    if (!api || maoLab) return
-    const feed = startOperatorStatusFeed(api, {
-      status(value) { if (active.current === api) setStatus(value) },
-      health(value) {
-        if (active.current !== api) return
-        if (value === 'denied') endSession(api, true)
-        else {
-          if (value === 'offline') {
-            draftEpoch.current += 1
-            setDraftReadEpoch(draftEpoch.current)
-          }
-          setHealth(value)
-        }
-      },
-    })
-    refresh.current = feed.refresh
-    return () => {
-      feed.close()
-      refresh.current = () => undefined
+    if (!api) return
+    let disposed = false
+    let timer = 0
+    const poll = async () => {
+      if (!document.hidden) await refreshStatus()
+      if (!disposed) timer = window.setTimeout(poll, 5000)
     }
-  }, [api, maoLab])
+    timer = window.setTimeout(poll, 5000)
+    const onVisible = () => { if (!document.hidden) void refreshStatus() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [api, refreshStatus])
 
-  if (checking || (desktop && !api)) return <main className="login-panel">
-    <Brand /><h1>{checking ? '正在打开工作台…' : '请从启动窗口重新打开'}</h1>
-    {!checking && <p className="muted">回到「启动工作台」的黑色窗口，按一次回车即可进入。窗口已关闭时，请重新双击启动工作台.cmd。</p>}
-  </main>
-  if (api && maoLab) return <MockMaoLab api={api} onExit={logout} />
-  if (!api || !status) return <Login onSession={onSession} initialError={loginError} />
+  async function logout() {
+    if (active.current) {
+      const current = active.current
+      try {
+        const state = await current.get<{ id: string }>('/v1/watch/state')
+        if (state.id) await current.post('/v1/watch/stop', { id: state.id })
+      } catch { /* ignore when host already stopped */ }
+      endSession(current)
+    }
+  }
+
+  if (checking || !api) {
+    return (
+      <main className="login-panel">
+        <Brand />
+        <h1>{checking ? '正在打开工作台…' : '请从启动窗口重新打开'}</h1>
+        {!checking && (
+          <p className="muted">
+            回到「启动工作台」窗口按一次回车即可进入。窗口已关闭时，请重新双击 启动工作台.cmd。
+          </p>
+        )}
+      </main>
+    )
+  }
 
   function navigate(next: Tab) {
     setTab(next)
     window.requestAnimationFrame(() => main.current?.focus())
   }
 
-  const pages: typeof tabs = desktop ? [
-    { id: 'watch', label: '直播陪看', glyph: '◉' },
-    { id: 'persona', label: '人设工作室', glyph: '✎' },
-    ...tabs.filter(t => t.id !== 'persona').map(t => ({
-      ...t, label: t.id === 'dashboard' ? '试聊与统计' : t.id === 'integrations' ? '外部接入' : t.label
-    }))
-  ] : tabs
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">跳到正文</a>
@@ -271,17 +184,26 @@ export default function App() {
         <p className="nav-caption">工作区</p>
         <nav className="tab-list" aria-label="控制台页面">
           {pages.map(item => (
-            <button type="button" key={item.id} aria-current={tab === item.id ? 'page' : undefined}
-              className={tab === item.id ? 'tab active' : 'tab'} onClick={() => navigate(item.id)}>
+            <button
+              type="button"
+              key={item.id}
+              aria-current={tab === item.id ? 'page' : undefined}
+              className={tab === item.id ? 'tab active' : 'tab'}
+              onClick={() => navigate(item.id)}
+            >
               <span className="tab-glyph" aria-hidden="true">{item.glyph}</span>{item.label}
             </button>
           ))}
         </nav>
-        <div className="sidebar-foot"><span className="signal-dot" /> 本地操作员界面</div>
+        <div className="sidebar-foot"><span className="signal-dot" /> 桌面 AI 观众工作台</div>
       </aside>
       <div className="workspace">
         <header className="top-bar">
-          <div className="crumb"><span>控制台</span><span aria-hidden="true">/</span><strong>{pages.find(item => item.id === tab)?.label}</strong></div>
+          <div className="crumb">
+            <span>工作台</span>
+            <span aria-hidden="true">/</span>
+            <strong>{pages.find(item => item.id === tab)?.label}</strong>
+          </div>
           <div className="top-actions">
             <span className={`status-pill ${health}`}>
               <span className="signal-dot" />{health === 'ready' ? '本机已连接' : '连接中断'}
@@ -295,25 +217,29 @@ export default function App() {
               暂时连不上本地服务，页面保留的是上次读取的状态。
             </p>
           )}
-          {desktop && <div hidden={tab !== 'watch' && tab !== 'safety'}>
-            <WatchDesk api={api} paused={status.safety.paused} budgetOnly={tab === 'safety'}
+          <div hidden={tab !== 'watch' && tab !== 'safety'}>
+            <WatchDesk
+              api={api}
+              paused={paused}
+              budgetOnly={tab === 'safety'}
               visible={tab === 'watch' || tab === 'safety'}
-              onWatch={() => navigate('watch')} onSettings={() => navigate('perception')}
+              onWatch={() => navigate('watch')}
+              onSettings={() => navigate('perception')}
               onIntegrations={() => navigate('integrations')}
-              onRefresh={() => refresh.current()} />
-          </div>}
-          {desktop && tab === 'persona' && <p className="notice">保存人设后会即时同步到正在陪看的会话，无需重启。</p>}
-          {desktop && tab === 'dashboard' && <WatchSandboxStats api={api} onNavigate={navigate} />}
-          {!desktop && tab === 'dashboard' && <Dashboard api={api} status={status} onRefresh={() => refresh.current()} />}
-          {desktop && tab === 'perception' && <WatchMediaSettings api={api} onWatch={() => navigate('watch')} />}
-          {!desktop && tab === 'perception' && <ModelPerception api={api} healthy={health === 'ready'} readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />}
-          {tab === 'persona' && <PersonaStudio api={api} desktop={desktop} />}
-          {!desktop && tab === 'safety' && <SafetyBudget api={api} healthy={health === 'ready'}
-            readEpoch={draftReadEpoch} currentEpoch={currentDraftEpoch} />}
-          {desktop && tab === 'integrations' && <WatchMcpIntegrations api={api} onWatch={() => navigate('watch')} />}
-          {!desktop && tab === 'integrations' && <Integrations status={status} healthy={health === 'ready'} />}
+              onRefresh={() => void refreshStatus()}
+            />
+          </div>
+          {tab === 'persona' && (
+            <>
+              <p className="notice">保存人设后会即时同步到正在陪看的会话，无需重启。</p>
+              <PersonaStudio api={api} desktop />
+            </>
+          )}
+          {tab === 'dashboard' && <WatchSandboxStats api={api} onNavigate={navigate} />}
+          {tab === 'perception' && <WatchMediaSettings api={api} onWatch={() => navigate('watch')} />}
+          {tab === 'integrations' && <WatchMcpIntegrations api={api} onWatch={() => navigate('watch')} />}
         </main>
-        <footer className="workspace-foot">LIVE AI VIEWER <span>{desktop ? 'AI 观众 · 互动权限由你设置' : '本地模拟 · 不实发'}</span></footer>
+        <footer className="workspace-foot">LIVE AI VIEWER <span>AI 观众 · 互动权限由你设置</span></footer>
       </div>
     </div>
   )

@@ -238,13 +238,14 @@ async def test_codex_and_agy_session_reuse_and_persistence(tmp_path, monkeypatch
     assert w.runner.phase == "done"
     assert w.runner.resumed is True
     second_cmd = [c for c in runs if c[1] != "mcp"][1]
+    expected_resume = companion.build_prompt(resume=True, reply_cooldown_sec=60, audio_mode="off")
     if kind == "codex":
         assert second_cmd[1:6] == ["exec", "--sandbox", "read-only", "resume", "--skip-git-repo-check"]
         assert sid in second_cmd
-        assert companion.RESUME_PROMPT in second_cmd
+        assert expected_resume in second_cmd
     else:
         assert "--conversation" in second_cmd and sid in second_cmd
-        assert companion.RESUME_PROMPT in second_cmd
+        assert expected_resume in second_cmd
 
     # Switching to another room starts fresh; switching back to 42 still has original session
     await w.stop(w.ident)
@@ -255,7 +256,7 @@ async def test_codex_and_agy_session_reuse_and_persistence(tmp_path, monkeypatch
     await w.runner.task
     third_cmd = [c for c in runs if c[1] != "mcp"][2]
     assert sid not in third_cmd
-    assert companion.PROMPT in third_cmd
+    assert companion.build_prompt(resume=False, reply_cooldown_sec=60, audio_mode="off") in third_cmd
     assert reloaded.get(kind, "room:42") == sid
 
 
@@ -453,7 +454,7 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
 
     w = Watch(tmp_path)
 
-    async def noop_worker(_secret):
+    async def noop_worker():
         await asyncio.sleep(10)
 
     monkeypatch.setattr(w, "_worker", noop_worker)

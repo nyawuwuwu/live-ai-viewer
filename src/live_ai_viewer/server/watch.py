@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import importlib.util
 import json
 import os
 import re
@@ -50,9 +49,9 @@ from .watch_sessions import SessionStore, scope_for
 
 MAX_JPEG = 307200
 MAX_WAV = MAX_WAV_BYTES
-INPUTS = {"page", "share", "official", "login"}
+INPUTS = {"page", "share", "login"}
 STATES = {"opening", "login", "playing", "chat_only", "waiting", "offline", "verify", "stalled",
-          "error", "closed", "authenticating", "connected", "denied", "cleanup_unknown"}
+          "error", "closed", "cleanup_unknown"}
 
 
 def room_number(value: str) -> str:
@@ -123,7 +122,6 @@ class Watch:
         self.audio_api_status = "idle"
         self._pending_api_chunks: list[bytes] = []
         self._last_audio_api_at = 0.0
-        self._last_direct_audio_wake = 0.0
         self._audio_api_task: asyncio.Task | None = None
         self.lines = deque(maxlen=24)
         self._line_entries: deque[tuple[int, str]] = deque(maxlen=24)
@@ -182,8 +180,6 @@ class Watch:
     def ready(self):
         if not self.ident or self.lock.locked() or self.source == "login" or self.paused():
             return False
-        if self.source == "official":
-            return self.status == "connected"
         now = time.monotonic()
         return (self.status in {"playing", "chat_only"} and bool(self.last_input)
                 and now - self.last_input < 30 and not self.share_expired(now))
@@ -297,9 +293,6 @@ class Watch:
             return
         self.ingest(item)
 
-    def _direct_audio_supported(self) -> bool:
-        return self.runner.kind not in {"agy", "codex", "api"}
-
     def _write_frame_file(self, jpeg_b64: str) -> str:
         if not self.allowed or self.source == "login" or not jpeg_b64:
             return ""
@@ -362,7 +355,6 @@ class Watch:
         self.audio_version = 0
         self.audio_api_status = "idle"
         self._last_audio_api_at = 0.0
-        self._last_direct_audio_wake = 0.0
 
     def clear_input(self):
         self.clear_audio()
@@ -470,16 +462,7 @@ class Watch:
                 max_seconds=min(max(ms.audio_interval_sec, 3), 10),
             )
             self.wav = base64.b64encode(combined).decode("ascii")
-            if ms.audio_mode == "direct":
-                self.audio_api_status = "idle"
-                if (
-                    self._direct_audio_supported()
-                    and rms >= ms.audio_silence_rms
-                    and (now - self._last_direct_audio_wake) >= ms.audio_interval_sec
-                ):
-                    self._last_direct_audio_wake = now
-                    should_bump = True
-            elif ms.audio_mode in {"api", "local"}:
+            if ms.audio_mode in {"api", "local"}:
                 self._pending_api_chunks.append(raw_wav)
                 if len(self._pending_api_chunks) > 4:
                     del self._pending_api_chunks[:-4]
@@ -515,8 +498,6 @@ class Watch:
                 self._line_entries.extend((self.version, line) for line in new)
             if accept_image:
                 self.agent_frame_version = self.version
-            if wav_b64 and ms.audio_mode == "direct" and self._direct_audio_supported():
-                self.audio_version = self.version
             self.signal()
 
     def _disable_gifts(self):
@@ -601,7 +582,7 @@ class Watch:
         return dict(
             server_name="live_companion", python_path=Path(sys.executable).as_posix(),
             bridge_path=(self.root / ".deployment/watch-mcp.py").absolute().as_posix(),
-            tools=["watch_live", "listen_live", "reply_to_live", "gift_to_live"],
+            tools=["watch_live", "reply_to_live", "gift_to_live"],
             bridge_ready=ready, source=self.source, status=self.status,
             watch_active=bool(self.ident and self.source != "login" and self.started_at),
             watch_id=self.ident, watch_ready=self.ready(), allowed=self.allowed,
@@ -614,7 +595,7 @@ class Watch:
         source = data.get("source")
         if not isinstance(source, str) or source not in INPUTS:
             raise ValueError
-        if source in {"page", "official"}:
+        if source == "page":
             room = room_number(data.get("room"))
         elif source == "share":
             raw_room = data.get("room")
@@ -626,13 +607,6 @@ class Watch:
                 raise ValueError
         else:
             room = ""
-        secret = None
-        if source == "official":
-            if data.get("consent") is not True:
-                raise ValueError
-            secret = {k: _text(data.get(k), 256) for k in ("key", "secret", "app", "code")}
-            if not re.fullmatch(r"[1-9][0-9]{0,18}", secret["app"]):
-                raise ValueError
         note = data.get("note") or ""
         if note:
             note = _text(note, 300)
@@ -658,20 +632,10 @@ class Watch:
             self.last_ui = time.monotonic()
             self.status = "opening"
             if source != "share" or room:
-                self.task = asyncio.create_task(self._worker(secret))
+                self.task = asyncio.create_task(self._worker())
             return self.ident
 
     def _command(self):
-        if self.source == "official":
-            sdk_py = self.root / ".tonight-7ee3b61/portable-312/sdk-venv/Scripts/python.exe"
-            if importlib.util.find_spec("blivedm") is not None:
-                py = Path(sys.executable)
-            elif sdk_py.is_file():
-                py = sdk_py
-            else:
-                raise FileNotFoundError
-            return [str(py), "-I", "-B", str(self.root / ".deployment/open-live-reader.py"),
-                    self.room]
         node = shutil.which("node.exe")
         if not node:
             raise FileNotFoundError
@@ -684,7 +648,7 @@ class Watch:
             args.append("writer")
         return args
 
-    async def _worker(self, secret):
+    async def _worker(self):
         proc = None
         result = "error"
         try:
@@ -704,10 +668,6 @@ class Watch:
                 return
             if self.source == "page":
                 self.send_media_config()
-            if secret:
-                proc.stdin.write(json.dumps(secret).encode("ascii") + b"\n")
-                await proc.stdin.drain()
-                secret = None
             while raw := await proc.stdout.readline():
                 item = json.loads(raw)
                 if not isinstance(item, dict):
@@ -794,13 +754,11 @@ class Watch:
     ) -> tuple[bool, list[str], list[str], bool, bool]:
         if not self.last_input or now - self.last_input > 30 or self.share_expired(now):
             return (False, [], [], False, False)
-        direct_ok = self._direct_audio_supported()
-        audio_fresh = bool(
+        has_audio = bool(
             ms.audio_mode != "off"
             and self.wav
             and now - self.last_audio <= max(ms.audio_interval_sec + 12, 18)
         )
-        has_audio = audio_fresh if (ms.audio_mode != "direct" or direct_ok) else False
         vision_enabled = not (self.runner.kind == "api" and not ms.llm_api_vision)
         include_image = bool(
             vision_enabled
@@ -814,27 +772,19 @@ class Watch:
         if after == 0:
             lines = list(self.lines)[-16:]
             speech = [row["text"] for row in list(self.speech)[-8:]]
-            has_delta = bool(lines or speech or include_image or (
-                ms.audio_mode == "direct" and has_audio and self.audio_version
-            ))
+            has_delta = bool(lines or speech or include_image)
         else:
             if self.version <= after:
                 return (False, [], [], False, has_audio)
             lines = [text for ver, text in self._line_entries if ver > after][-16:]
             speech = [text for ver, text in self._speech_entries if ver > after][-8:]
-            new_audio = bool(
-                ms.audio_mode == "direct"
-                and direct_ok
-                and audio_fresh
-                and self.audio_version > after
-            )
-            has_delta = bool(lines or speech or include_image or new_audio)
+            has_delta = bool(lines or speech or include_image)
         return (has_delta, lines, speech, include_image, has_audio)
 
     async def agent(self, data):
         client = _text(data.get("client"), 64)
         action = data.get("action")
-        if action not in ("watch", "listen", "reply", "gift"):
+        if action not in ("watch", "reply", "gift"):
             raise ValueError
         self.check(client)
         now = time.monotonic()
@@ -901,15 +851,6 @@ class Watch:
                     self._disable_gifts()
             return {"delivery": result}
         ms = self.media.get()
-        audio_fresh = bool(
-            ms.audio_mode != "off"
-            and self.wav
-            and now - self.last_audio <= max(ms.audio_interval_sec + 12, 18)
-        )
-        if action == "listen":
-            if ms.audio_mode == "direct" and not self._direct_audio_supported():
-                return {"wav": ""}
-            return {"wav": self.wav if audio_fresh else ""}
         after = data.get("after", 0)
         if "wait" in data and "wait_seconds" in data and data["wait"] != data["wait_seconds"]:
             raise ValueError
@@ -1019,9 +960,9 @@ class Desktop:
         self.deadline = time.monotonic() + 60
         return f"http://127.0.0.1:{self.port}/ui/#open={self.ticket}"
 
-    def mount(self, app: FastAPI, owner: str, service, console):
+    def mount(self, app: FastAPI, owner: str, console):
         watch = self.watch
-        watch.paused = lambda: service.human_status(owner)["safety"]["paused"]
+        watch.paused = lambda: console.paused
 
         @app.post("/ui/unlock")
         async def unlock(request: Request):

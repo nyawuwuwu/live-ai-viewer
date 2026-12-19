@@ -22,7 +22,7 @@ import httpx
 
 from .private_state import PrivateStateError, assert_private_state_path
 
-AUDIO_MODES = ("off", "direct", "api", "local")
+AUDIO_MODES = ("off", "api", "local")
 AUDIO_API_PROVIDERS = ("openai_transcriptions", "openai_audio_chat", "gemini_native", "deepseek_asr")
 LLM_API_PROVIDERS = ("openai_chat", "gemini_native", "anthropic_messages")
 LOCAL_ASR_ENGINES = ("sensevoice", "faster_whisper", "custom")
@@ -145,7 +145,7 @@ class MediaSettings:
     image_fast_sec: int = 5
     image_slow_sec: int = 30
     frame_diff_threshold: float = 0.06
-    audio_mode: str = "direct"
+    audio_mode: str = "off"
     audio_interval_sec: int = 6
     audio_silence_rms: float = 0.008
     reply_cooldown_sec: int = 60
@@ -242,7 +242,11 @@ class MediaSettings:
 
     @property
     def audio_ready(self) -> bool:
-        return self.audio_mode == "api" and audio_api_configured(self)
+        if self.audio_mode == "api":
+            return audio_api_configured(self)
+        if self.audio_mode == "local":
+            return get_local_transcriber(self.local_asr_engine) is not None
+        return False
 
     def public_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -312,6 +316,12 @@ class MediaSettingsStore:
         if not isinstance(raw, dict):
             return
         filtered = {k: v for k, v in raw.items() if k in _SETTING_FIELDS}
+        if filtered.get("audio_mode") == "direct":
+            filtered["audio_mode"] = (
+                "api"
+                if (filtered.get("audio_api_model") or filtered.get("audio_api_key"))
+                else "off"
+            )
         try:
             self._memory = MediaSettings(**filtered).validate()
             self._loaded = True

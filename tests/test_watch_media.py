@@ -43,9 +43,16 @@ def test_media_settings_validation_persistence_and_key_masking(tmp_path, monkeyp
     default = store.get()
     assert default.image_fast_sec == 5
     assert default.image_slow_sec == 30
-    assert default.audio_mode == "direct"
+    assert default.audio_mode == "off"
     assert default.reply_cooldown_sec == 60
     assert default.hide_cli is True
+
+    # Legacy saved "direct" migrates cleanly to "off" (or "api" if configured).
+    store.path.write_text('{"audio_mode": "direct"}', encoding="utf-8")
+    assert MediaSettingsStore(tmp_path).get().audio_mode == "off"
+    store.path.write_text('{"audio_mode": "direct", "audio_api_model": "whisper-1"}', encoding="utf-8")
+    assert MediaSettingsStore(tmp_path).get().audio_mode == "api"
+    store.path.unlink()
 
     updated = store.update({
         "image_fast_sec": 4,

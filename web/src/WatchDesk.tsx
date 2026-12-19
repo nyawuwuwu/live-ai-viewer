@@ -7,7 +7,7 @@ import { captureTab } from './share'
 import { watchTask } from './watchShared'
 import './watch.css'
 
-type Source = 'page' | 'official' | 'share'
+type Source = 'page' | 'share'
 type Reply = { delivery: 'local'|'limited'|'blocked'|'unknown'|'pending'|'submitted', text: string, time: string, version: number }
 interface SpeechRow { text: string, time: string }
 interface State {
@@ -19,7 +19,7 @@ interface State {
   media?: MediaSettingsPublic
   id: string, status: string, source: Source | 'login' | '', allowed: boolean, room: string
   lines: string[], speech?: SpeechRow[], jpeg: string, audio: boolean
-  audio_mode?: 'off' | 'direct' | 'api' | 'local', audio_api_status?: string, audio_rms?: number, last_diff?: number | null
+  audio_mode?: 'off' | 'api' | 'local', audio_api_status?: string, audio_rms?: number, last_diff?: number | null
   replies: Reply[], version: number
   age: number | null, agent_age: number | null
 }
@@ -34,14 +34,12 @@ interface Preflight {
   llm_api_ready?: boolean
   llm_api_model?: string
 }
-const inputs: [Source, string][] = [['page', '后台看直播'], ['share', '共享标签页'], ['official', '官方弹幕']]
+const inputs: [Source, string][] = [['page', '后台看直播'], ['share', '共享标签页']]
 const messages: Record<string, string> = {
   idle: '尚未观看', opening: '正在启动，等待读取直播内容…', login: '请停止观看，再点「登录 B 站」完成验证。', verify: '网页要求验证，请先登录 B 站或改用共享标签页。',
   chat_only: '暂时只有弹幕。可以先让她读文字，等视频恢复后再开启互动。',
   waiting: '等待网页播放器，若一直没有画面，可改用共享标签页',
   playing: '正在观看', offline: '当前未开播', stalled: '画面暂时中断，正在等待播放器恢复',
-  authenticating: '正在验证官方连接', connected: '官方通道已连接',
-  denied: '官方接入失败，请检查应用、房号、身份码和网络',
   error: '读取失败，请检查网络、Edge 和本机依赖，或改用共享标签页',
   closed: '窗口已关闭，登录结果以 B 站页面为准', stopping: '正在停止…',
   cleanup_unknown: '未确认连接已关闭，请检查后台服务',
@@ -93,7 +91,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     : paused ? '工作台已暂停，请先恢复。'
     : !info ? '正在连接工作台…'
     : !active ? (source === 'page' ? '先输入直播间号，点「开始观看」。预览出现后即可选一个客户端。'
-      : source === 'share' ? '先点「选择标签页」，等共享画面出现。如需在共享时发弹幕/送礼，可填写 B 站房间号。' : '请先填写授权资料并连接官方通道。')
+      : '先点「选择标签页」，等共享画面出现。如需在共享时发弹幕/送礼，可填写 B 站房间号。')
     : login ? (finished ? '登录窗口已关闭，请返回并开始观看。' : '登录页不会共享。完成登录后请关闭窗口，再开始观看。')
     : ready ? '' : ['playing','chat_only'].includes(info.status) ? '未读到近期画面或弹幕，请等直播更新或切换观看方式。'
     : messages[info.status] || '请检查直播预览。'
@@ -117,9 +115,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
           : !info.can_write
             ? '直播更新中断，恢复后才能开启互动。'
             : ''
-  const interactionReason = effective === 'official' && !login
-    ? '官方弹幕仅支持本地回复。实发请使用「后台看直播」或填房号的「共享标签页」。'
-    : effective === 'share' && !login
+  const interactionReason = effective === 'share' && !login
       ? (reason || writerReason)
       : reason || (info?.status !== 'playing' ? '等后台视频播放后才能实发。'
         : !info.exact_room ? '网页跳转到了其他房间号，请用跳转后的完整房间号重新观看。'
@@ -188,7 +184,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     setError('')
     try { await action() } catch (e) {
       setError(e instanceof ApiError
-        ? (e.status === 400 ? '请检查房间号或官方接入资料。' : '操作未完成，请检查连接、暂停状态和当前观看会话。')
+        ? (e.status === 400 ? '请检查 B 站房间号格式。' : '操作未完成，请检查连接、暂停状态和当前观看会话。')
         : '共享未开始。请使用 Edge 或 Chrome，选择一个浏览器标签页。')
     } finally { await refresh(); setBusy(false) }
   }
@@ -229,14 +225,11 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     }
     try {
       if (!alive.current || ended) return
-      const fields = mode === 'official' && form.current ? new FormData(form.current) : null
-      const body = fields ? {key:fields.get('key'), secret:fields.get('secret'), app:fields.get('app'),
-        code:fields.get('code'), consent:fields.has('consent')} : {}
-      const result = await api.post<{id: string}>('/v1/watch/start', {source:mode, room:room.trim(), note, ...body})
+      const result = await api.post<{id: string}>('/v1/watch/start', {source:mode, room:room.trim(), note})
       id = result.id
       if (!alive.current || ended) { await stop(id); return }
       current.current = id
-      if (mode === 'page' || mode === 'official' || (mode === 'share' && room.trim())) {
+      if (mode === 'page' || (mode === 'share' && room.trim())) {
         const number = room.trim().match(/^(?:(?:https?:\/\/)?live\.bilibili\.com\/)?(\d+)/i)?.[1]
         if (number) {
           setRoom(number)
@@ -254,15 +247,11 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     catch { setError('无法自动复制，请直接选中文字复制。') }
   }
 
-  const audioSummary = info?.audio_mode === 'off'
+  const audioSummary = info?.audio_mode === 'off' || !info?.audio_mode
     ? '已关音频'
-    : info?.audio_mode === 'api' || info?.audio_mode === 'local'
-      ? (audioApiStatusLabels[info.audio_api_status || 'idle'] || '听声转写')
-      : info?.audio && ['agy', 'codex', 'api'].includes(info?.runner?.kind || '')
-        ? '含音频（当前客户端需用听声 API）'
-        : (info?.audio ? '含音频' : '无音频')
-  const audioMode = info?.media?.audio_mode ?? info?.audio_mode ?? preflight?.audio_mode
-  const audioReady = audioMode === 'api' && (info?.media?.audio_ready ?? preflight?.audio_ready)
+    : (audioApiStatusLabels[info.audio_api_status || 'idle'] || '听声转写')
+  const audioMode = info?.media?.audio_mode ?? info?.audio_mode ?? preflight?.audio_mode ?? 'off'
+  const audioReady = (audioMode === 'api' || audioMode === 'local') && Boolean(info?.media?.audio_ready ?? preflight?.audio_ready)
   const apiReady = info?.media
     ? Boolean(
         info.media.llm_api_model
@@ -297,7 +286,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
         对话 API：{apiReady ? (info?.media?.llm_api_model || preflight.llm_api_model || '已配置') : '未配置'}
       </span>
       <span className={'tag ' + (audioReady ? 'positive' : '')}>
-        听声：{audioReady ? '已配置' : audioMode === 'off' ? '已关闭' : '未配转写'}
+        听声：{audioReady ? (audioMode === 'local' ? '本地就绪' : '已配置') : audioMode === 'off' ? '已关闭' : audioMode === 'local' ? '本地待配置' : '未配转写'}
       </span>
       {active && !login && (effective === 'page' || (effective === 'share' && Boolean(info?.room))) && (
         <span className={'tag ' + (info?.logged_in === false ? '' : 'positive')}>
@@ -334,22 +323,16 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
               <p>选中直播标签页后，整个标签页会被采集。请先完成登录并关闭私信等敏感内容。填写上方房号后，将同时在后台挂载独立 Edge 控件以支持发弹幕与送礼物。</p>
               <label><input type="checkbox" checked={audio} onChange={e => setAudio(e.target.checked)} /> 同时共享标签页声音</label>
             </>}
-            {source === 'official' && <>
-              <p>仅接收已授权房间的官方文字事件。应用凭据只交给本机接收进程，不会交给 Agent。</p>
-              <div className="watch-keys">{[['app','应用 ID'],['key','Access Key ID'],['secret','Access Key Secret'],['code','主播身份码']].map(([key, title]) =>
-                <label className="field" key={key}>{title}<input type="password" name={key} required maxLength={256} autoComplete="new-password" /></label>)}</div>
-              <label><input type="checkbox" name="consent" required /> 我已取得该房间的官方授权和主播同意。</label>
-            </>}
             <div className="field">
               <label htmlFor="watch-note">给她的话（可选）</label>
               <input id="watch-note" maxLength={300} value={note} onChange={e => setNote(e.target.value)} placeholder="例如，留意主播点名，接梗别刷屏" />
             </div>
             <div className="actions">
               <button className="button" disabled={busy || paused || !info || unavailable}>
-                {source === 'page' ? '开始观看' : source === 'share' ? '选择标签页' : '连接官方通道'}
+                {source === 'page' ? '开始观看' : '选择标签页'}
               </button>
-              {(source === 'page' || source === 'share') && <button className="button secondary" type="button" disabled={busy || paused || !info}
-                onClick={() => void run(() => start('login'))}>登录 B 站</button>}
+              <button className="button secondary" type="button" disabled={busy || paused || !info}
+                onClick={() => void run(() => start('login'))}>登录 B 站</button>
               {onSettings && <button className="button secondary" type="button" onClick={onSettings}>采样与听声设置</button>}
             </div>
           </form> : <>
@@ -360,7 +343,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
             </div>
             <p className={finished && info?.status !== 'closed' ? 'notice error' : 'muted'}>{login && !finished ? '请在登录窗口操作。' : messages[info?.status || '']}</p>
             {login ? <p className="notice">在 B 站官方页面扫码或验证，完成后关闭登录窗口，再返回输入房间号。登录状态由独立浏览器保存，Agent 不能查看登录页。</p>
-              : effective !== 'official' && <div className="watch-video">
+              : <div className="watch-video">
                 {info?.jpeg ? <img src={'data:image/jpeg;base64,' + info.jpeg} alt="最近一帧直播画面" />
                   : <span>{effective === 'page' ? '等待网页画面 · 加载过久可使用标签页共享' : '等待共享画面'}</span>}
               </div>}
@@ -374,7 +357,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
           <div className="watch-chat">{info?.speech?.slice().reverse().map((row,i) => <div key={i}><small>{row.time}</small> {row.text}</div>)}</div>
         </article>}
         {active && !login && (effective !== 'share' || Boolean(info?.room)) && <article className="card">
-          <div className="section-header"><h2>最近弹幕</h2><span className="tag">{effective === 'official' ? 'Open Live' : '网页文字'}</span></div>
+          <div className="section-header"><h2>最近弹幕</h2><span className="tag">网页文字</span></div>
           {!info?.lines.length && <p className="muted">暂未读到弹幕。</p>}
           <div className="watch-chat">{info?.lines.slice().reverse().map((line,i) => <div key={i}>{line}</div>)}</div>
         </article>}

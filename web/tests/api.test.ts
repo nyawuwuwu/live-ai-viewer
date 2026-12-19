@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ApiError, OperatorApi, apiErrorMessage } from '../src/api.ts'
-import { integrationConfig } from '../src/integrationConfig.ts'
 
 const token = 'syntheticoperator1234567890abcdef'
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), {
@@ -17,9 +16,9 @@ test('operator bearer travels only in a same-origin uncached request header', as
   }
   const api = new OperatorApi(token, transport)
   assert.deepEqual(await api.get('/v1/status'), { okay: true })
-  assert.deepEqual(await api.post('/v1/agent/invite'), { okay: true })
-  assert.deepEqual(await api.post('/v1/agent/steer', { text: '请等待' }), { okay: true })
-  assert.deepEqual(await api.delete('/v1/agent/binding'), { okay: true })
+  assert.deepEqual(await api.post('/v1/watch/mcp-sync'), { okay: true })
+  assert.deepEqual(await api.post('/v1/watch/start', { source: 'page', room: '42' }), { okay: true })
+  assert.deepEqual(await api.delete('/v1/watch/personas/p-1234567890ab'), { okay: true })
 
   for (const [path, request] of requests) {
     assert.equal(typeof path, 'string')
@@ -33,7 +32,7 @@ test('operator bearer travels only in a same-origin uncached request header', as
     assert.ok(!String(request?.body).includes(token))
   }
   assert.equal(requests[1]?.[1]?.body, undefined)
-  assert.equal(requests[2]?.[1]?.body, '{"text":"请等待"}')
+  assert.equal(requests[2]?.[1]?.body, '{"source":"page","room":"42"}')
   assert.equal(JSON.stringify(api), '{}')
 
   api.close()
@@ -48,7 +47,7 @@ test('slow model probes and CLI discovery have time to return server errors', as
     delays.push(ms)
     return original(cb, ms)
   })
-  const api = new OperatorApi(token, async () => json({ok: true}))
+  const api = new OperatorApi(token, async () => json({ ok: true }))
   await api.post('/v1/watch/llm/test')
   await api.post('/v1/watch/media/test')
   await api.get('/v1/watch/cli-models')
@@ -57,12 +56,12 @@ test('slow model probes and CLI discovery have time to return server errors', as
   assert.deepEqual(delays, [55_000, 25_000, 12_000, 7000])
 })
 
-test('operator client refuses outgoing, ambiguous, or agent-RPC paths before fetch', async () => {
+test('operator client refuses outgoing, ambiguous, or watch-agent paths before fetch', async () => {
   const api = new OperatorApi(token, async () => { assert.fail('unsafe route was contacted') })
   for (const path of [
     'https://example.test/v1/status', '//example.test/v1/status', '/v1/../v1/status',
     '/v1/status?token=anything', '/v1/status#fragment', '/v1/%73tatus',
-    '/v1/agent-rpc', '/v1/agent-rpc/bind-agent-session', '/ui/',
+    '/v1/watch-agent/call', '/ui/',
   ]) {
     await assert.rejects(api.get(path), { code: 'invalid_route' })
   }
@@ -99,66 +98,12 @@ test('structured failures are actionable without exposing raw response details',
   await assert.rejects(oversized.get('/v1/status'), { code: 'invalid_response' })
 })
 
-const initialTools = [
-  'bind_agent_session', 'join_room', 'get_live_context',
-  'get_safety_status', 'unbind_agent_session',
-]
-
-function parseTemplateFields(text: string) {
-  const [heading, ...lines] = text.trimEnd().split('\n')
-  assert.equal(heading, '[mcp_servers.live_ai_viewer]')
-  return Object.fromEntries(lines.map(line => {
-    const match = /^(command|args|env_vars|enabled_tools) = (.+)$/.exec(line)
-    assert.ok(match)
-    return [match[1], JSON.parse(match[2]!)]
-  }))
-}
-
-test('both MCP templates pin the command, arguments and five initial tools without credentials', () => {
-  const origin = 'http://127.0.0.1:9123'
-  const codex = integrationConfig('codex', origin)
-  const antigravity = integrationConfig('antigravity', origin)
-  const common = { command: 'live-ai-viewer', args: ['serve-mcp', '--api-origin', origin] }
-  assert.deepEqual(parseTemplateFields(codex), {
-    ...common, env_vars: ['LIVE_AI_VIEWER_AGENT_TOKEN'], enabled_tools: initialTools,
-  })
-  assert.deepEqual(JSON.parse(antigravity), {
-    mcpServers: { live_ai_viewer: { ...common, enabledTools: initialTools } },
-  })
-  assert.ok(!antigravity.includes('LIVE_AI_VIEWER_AGENT_TOKEN'))
-  for (const text of [codex, antigravity]) {
-    assert.doesNotMatch(text, /API_TOKEN|INVITE|\$\{|占位|替换为/)
-  }
-})
-
-test('MCP templates use only canonical literal loopback and an explicit valid port', () => {
-  for (const [input, expected] of [
-    ['http://127.0.0.1:9123', 'http://127.0.0.1:9123'],
-    ['http://127.0.0.1:80', 'http://127.0.0.1:80'],
-    ['http://127.0.0.1/', 'http://127.0.0.1:80'],
-    ['http://[::1]', 'http://[::1]:80'],
-    ['http://[::1]:65535', 'http://[::1]:65535'],
-    ...[
-      'https://remote.invalid:4321', 'http://remote.invalid',
-      'http://127.0.0.1:8787?secret=unknown', 'http://127.0.0.1:8787/path',
-      'http://127.0.0.1:8787#secret', 'http://user:pass@127.0.0.1:8787',
-      'http://localhost:8787', 'http://127.1:8787', 'http://2130706433:8787',
-      'http://[0:0:0:0:0:0:0:1]:8787', 'http://[::1]:0', 'http://[::1]:65536',
-      ' http://[::1]:8787', 'http://[::1]:8787\n', '',
-    ].map(candidate => [candidate, 'http://127.0.0.1:8765']),
-  ]) {
-    const codex = parseTemplateFields(integrationConfig('codex', input!))
-    const anti = JSON.parse(integrationConfig('antigravity', input!))
-    assert.equal(codex.args[2], expected)
-    assert.equal(anti.mcpServers.live_ai_viewer.args[2], expected)
-  }
-})
-
-test('director instructions containing the current operator token never reach fetch', async () => {
-  const api = new OperatorApi(token, async () => { assert.fail('the director text contained the operator token') })
-  await assert.rejects(api.post('/v1/agent/steer', { text: `mistaken paste: ${token}` }), error => {
-    assert.ok(error instanceof ApiError && error.code === 'sensitive_steer_text')
-    assert.ok(!String(error).includes(token))
-    return true
-  })
+test('401 or 403 revokes session authority once and cancels listeners cleanly', async () => {
+  let notifications = 0
+  const api = new OperatorApi(token, async () => json({ error: 'unauthorized' }, 401))
+  api.onAuthorityLost(() => { notifications += 1 })
+  await assert.rejects(api.get('/v1/status'), { code: 'authority_lost' })
+  assert.equal(notifications, 1)
+  await assert.rejects(api.get('/v1/status'), { code: 'request_cancelled' })
+  assert.equal(notifications, 1)
 })

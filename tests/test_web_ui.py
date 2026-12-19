@@ -46,33 +46,29 @@ def test_reject_missing_compiled_assets(tmp_path):
 async def test_local_index_available_without_credentials_data_remains_locked(
     sample_build, tmp_path
 ):
-    from live_ai_viewer.config import RulesConfig
-    from live_ai_viewer.safety.ledger import SQLiteLedger
-    from live_ai_viewer.server.http_api import create_http_app
-    from live_ai_viewer.server.service import ViewerService
+    from live_ai_viewer.server.http_api import create_desktop_app
+    from live_ai_viewer.server.watch import Desktop
 
     owner = "O" * 48
-    srv = ViewerService(
-        room_id="demo_room",
-        owner_token=owner,
-        rules=RulesConfig(),
-        ledger=SQLiteLedger(tmp_path / "a.sqlite"),
+    desktop = Desktop(tmp_path, 8765)
+    app = create_desktop_app(
+        desktop,
+        operator_token=owner,
+        host="127.0.0.1",
+        port=8765,
+        mount_ui=True,
+        ui_dir=sample_build,
     )
-    app = create_http_app(srv, operator_token=owner)
-    mount_web_ui(app, directory=sample_build)
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)),
-            base_url="http://127.0.0.1:8765",
-        ) as c:
-            assert (await c.get("/")).headers["Location"] == "/ui/"
-            index = await c.get("/ui/")
-            assert index.status_code == 200 and owner not in index.text
-            assert index.headers["X-Frame-Options"] == "DENY"
-            for name in ("index-a1b2c3.js", "index-A2BbC3.css"):
-                assert (await c.get("/ui/assets/" + name)).status_code == 200
-            assert (await c.get("/ui/assets/notes.txt")).status_code == 404
-            assert (await c.get("/v1/status")).status_code == 401
-            assert (await c.get("/ui/", headers={"Host": "foreign.invalid"})).status_code == 403
-    finally:
-        srv.close()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)),
+        base_url="http://127.0.0.1:8765",
+    ) as c:
+        assert (await c.get("/")).headers["Location"] == "/ui/"
+        index = await c.get("/ui/")
+        assert index.status_code == 200 and owner not in index.text
+        assert index.headers["X-Frame-Options"] == "DENY"
+        for name in ("index-a1b2c3.js", "index-A2BbC3.css"):
+            assert (await c.get("/ui/assets/" + name)).status_code == 200
+        assert (await c.get("/ui/assets/notes.txt")).status_code == 404
+        assert (await c.get("/v1/status")).status_code == 401
+        assert (await c.get("/ui/", headers={"Host": "foreign.invalid"})).status_code == 403

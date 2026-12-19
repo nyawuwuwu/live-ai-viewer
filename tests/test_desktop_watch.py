@@ -10,10 +10,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from live_ai_viewer.config import RulesConfig
 from live_ai_viewer.server import watch as watch_mod
-from live_ai_viewer.server.http_api import create_http_app
-from live_ai_viewer.server.service import ViewerService
+from live_ai_viewer.server.http_api import create_desktop_app
 from live_ai_viewer.server.watch import Desktop, Watch, room_number
 from live_ai_viewer.server.watch_media import THUMB_BYTES, build_wav_header, make_test_wav
 from live_ai_viewer.server.watch_sessions import scope_for
@@ -123,7 +121,7 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
     assert captured == [("watch", {"after": 3, "wait": 5})]
 
     w = Watch(tmp_path)
-    monkeypatch.setattr(w, "_worker", lambda _: asyncio.sleep(0))
+    monkeypatch.setattr(w, "_worker", lambda: asyncio.sleep(0))
     await w.start({"source": "page", "room": "42"})
     w.ingest({"status": "playing", "lines": ["第一条"], "exactRoom": True})
     w.authorize(True)
@@ -154,47 +152,35 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
 async def test_desktop_session_reset_endpoint(tmp_path):
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
-    service = ViewerService(
-        room_id="demo_room", owner_token=owner, rules=RulesConfig(), ledger=None, _read_only_bridge=True
-    )
-    try:
-        app = create_http_app(service, operator_token=owner, host="127.0.0.1", port=8765, watch_token=desktop.agent)
+    app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
+    ident = await desktop.watch.start({"source": "page", "room": "42"})
+    desktop.watch.sessions.set("codex", "room:42", "0199a213-81c0-7800-8aa1-bbab2a035a53")
 
-        class _Console:
-            def persona(self, _owner):
-                return {"name": "tester", "instructions": "hi"}
+    headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        state = await client.get("/v1/watch/state", headers=headers)
+        assert state.status_code == 200
+        assert state.json()["sessions"] == {"codex": True, "agy": False, "api": False}
 
-        desktop.mount(app, owner, service, _Console())
-        ident = await desktop.watch.start({"source": "page", "room": "42"})
-        desktop.watch.sessions.set("codex", "room:42", "0199a213-81c0-7800-8aa1-bbab2a035a53")
+        reset = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "codex"})
+        assert reset.status_code == 200
+        assert reset.json()["sessions"] == {"codex": False, "agy": False, "api": False}
 
-        headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
-            state = await client.get("/v1/watch/state", headers=headers)
-            assert state.status_code == 200
-            assert state.json()["sessions"] == {"codex": True, "agy": False, "api": False}
+        desktop.watch.sessions.set("api", "room:42", "api_session_123")
+        desktop.watch.runner.api_memory.save("room:42", [{"role": "user", "content": "hi"}])
+        reset_api = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "api"})
+        assert reset_api.status_code == 200
+        assert reset_api.json()["sessions"]["api"] is False
+        assert desktop.watch.runner.api_memory.load("room:42") == []
 
-            reset = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "codex"})
-            assert reset.status_code == 200
-            assert reset.json()["sessions"] == {"codex": False, "agy": False, "api": False}
-
-            desktop.watch.sessions.set("api", "room:42", "api_session_123")
-            desktop.watch.runner.api_memory.save("room:42", [{"role": "user", "content": "hi"}])
-            reset_api = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "api"})
-            assert reset_api.status_code == 200
-            assert reset_api.json()["sessions"]["api"] is False
-            assert desktop.watch.runner.api_memory.load("room:42") == []
-
-            desktop.watch.runner.task = asyncio.create_task(asyncio.sleep(1))
-            try:
-                busy = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "all"})
-                assert busy.status_code == 409
-            finally:
-                desktop.watch.runner.task.cancel()
-                await asyncio.gather(desktop.watch.runner.task, return_exceptions=True)
-                desktop.watch.runner.task = None
-    finally:
-        service.close()
+        desktop.watch.runner.task = asyncio.create_task(asyncio.sleep(1))
+        try:
+            busy = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "all"})
+            assert busy.status_code == 409
+        finally:
+            desktop.watch.runner.task.cancel()
+            await asyncio.gather(desktop.watch.runner.task, return_exceptions=True)
+            desktop.watch.runner.task = None
 
 
 @pytest.mark.asyncio
@@ -205,7 +191,7 @@ async def test_adaptive_frame_diff_gate_and_audio_modes(tmp_path, monkeypatch):
         "image_fast_sec": 5,
         "image_slow_sec": 30,
         "frame_diff_threshold": 0.06,
-        "audio_mode": "direct",
+        "audio_mode": "off",
         "audio_interval_sec": 6,
         "audio_silence_rms": 0.008,
         "reply_cooldown_sec": 10,
@@ -255,21 +241,9 @@ async def test_adaptive_frame_diff_gate_and_audio_modes(tmp_path, monkeypatch):
     w.ingest({"status": "playing", "jpeg": frame_b, "thumb": thumb_near_big})
     assert w.agent_jpeg == frame_b
 
-    # Direct audio: silent WAV does not wake; loud WAV wakes after interval & listen_live returns WAV
+    # Audio API mode: transcribes loud clip asynchronously into speech; skips silent clip
     silent_wav = base64.b64encode(build_wav_header(1600 * 2) + b"\x00" * (1600 * 2)).decode("ascii")
     loud_wav = base64.b64encode(make_test_wav(0.5, 440.0)).decode("ascii")
-    v_before_silent = w.version
-    clock[0] = 1049.0
-    w.ingest({"status": "playing", "wav": silent_wav})
-    assert w.version == v_before_silent
-
-    clock[0] = 1055.0
-    w.ingest({"status": "playing", "wav": loud_wav})
-    assert w.version == v_before_silent + 1
-    listen_res = await w.agent({"action": "listen", "client": "c1"})
-    assert listen_res["wav"]
-
-    # Audio API mode: transcribes loud clip asynchronously into speech; skips silent clip
     api_calls: list[bytes] = []
 
     async def fake_transcribe(clip, settings):
@@ -298,10 +272,12 @@ async def test_adaptive_frame_diff_gate_and_audio_modes(tmp_path, monkeypatch):
     clock[0] = 1076.0
     assert w.outputs.allow_text("第二句", cooldown_sec=10) is True
 
-    # Off mode clears/disables audio
+    # Off mode clears/disables audio and removed listen action is rejected
     w.media.update({"audio_mode": "off"})
     w.ingest({"status": "playing", "wav": loud_wav})
-    assert (await w.agent({"action": "listen", "client": "c1"}))["wav"] == ""
+    assert w.wav == ""
+    with pytest.raises(ValueError):
+        await w.agent({"action": "listen", "client": "c1"})
 
 
 @pytest.mark.asyncio
@@ -311,85 +287,73 @@ async def test_share_mode_writer_and_media_http_routes(tmp_path, monkeypatch):
 
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
-    service = ViewerService(
-        room_id="demo_room", owner_token=owner, rules=RulesConfig(), ledger=None, _read_only_bridge=True
-    )
-    try:
-        app = create_http_app(service, operator_token=owner, host="127.0.0.1", port=8765, watch_token=desktop.agent)
+    app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
+    w = desktop.watch
 
-        class _Console:
-            def persona(self, _owner):
-                return {"name": "tester", "instructions": "hi"}
+    # Avoid spawning real node.exe during Watch.start in unit test
+    monkeypatch.setattr(w, "_command", lambda: ["true"])
 
-        desktop.mount(app, owner, service, _Console())
-        w = desktop.watch
+    async def noop_worker():
+        await asyncio.sleep(10)
 
-        # Avoid spawning real node.exe during Watch.start in unit test
-        monkeypatch.setattr(w, "_command", lambda: ["true"])
+    monkeypatch.setattr(w, "_worker", noop_worker)
 
-        async def noop_worker(_secret):
-            await asyncio.sleep(10)
+    ident = await w.start({"source": "share", "room": "42"})
+    assert w.room == "42"
+    w.ingest({"status": "playing", "jpeg": _FRAME})
+    w.authorize(True)
+    assert not w.can_write()  # writer not ready yet
 
-        monkeypatch.setattr(w, "_worker", noop_worker)
+    w.receive({"writer": True, "writerReady": True, "exactRoom": True, "writerStatus": "ready", "lines": ["共享房弹幕"]})
+    assert w.can_write()
+    assert "共享房弹幕" in w.lines
 
-        ident = await w.start({"source": "share", "room": "42"})
-        assert w.room == "42"
-        w.ingest({"status": "playing", "jpeg": _FRAME})
-        w.authorize(True)
-        assert not w.can_write()  # writer not ready yet
+    # Writer disconnect/login disables outputs without wiping shared video/audio or authorization
+    w.outputs.chat = True
+    w.receive({"writer": True, "writerReady": False, "exactRoom": True, "writerStatus": "login"})
+    assert not w.can_write()
+    assert not w.outputs.chat
+    assert w.status == "playing" and w.jpeg == _FRAME and w.allowed
 
-        w.receive({"writer": True, "writerReady": True, "exactRoom": True, "writerStatus": "ready", "lines": ["共享房弹幕"]})
-        assert w.can_write()
-        assert "共享房弹幕" in w.lines
+    # HTTP media settings & test endpoint never expose raw API key
+    headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        r1 = await client.post("/v1/watch/media", headers=headers, json={
+            "audio_mode": "api",
+            "audio_api_provider": "openai_transcriptions",
+            "audio_api_model": "whisper-1",
+            "audio_api_key": "sk-topsecret-9999",
+            "hide_cli": False,
+        })
+        assert r1.status_code == 200
+        body = r1.json()
+        assert "audio_api_key" not in body
+        assert body["audio_api_has_key"] is True
+        assert body["audio_api_key_hint"] == "sk-***9999"
+        assert body["hide_cli"] is False
 
-        # Writer disconnect/login disables outputs without wiping shared video/audio or authorization
-        w.outputs.chat = True
-        w.receive({"writer": True, "writerReady": False, "exactRoom": True, "writerStatus": "login"})
-        assert not w.can_write()
-        assert not w.outputs.chat
-        assert w.status == "playing" and w.jpeg == _FRAME and w.allowed
+        monkeypatch.setattr(watch_mod, "transcribe_audio", lambda *_a, **_kw: asyncio.sleep(0, result=("ok", "测试通过")))
+        r_test = await client.post("/v1/watch/media/test", headers=headers)
+        assert r_test.status_code == 200
+        assert r_test.json() == {"ok": True, "status": "ok", "sample": "测试通过"}
 
-        # HTTP media settings & test endpoint never expose raw API key
-        headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
-            r1 = await client.post("/v1/watch/media", headers=headers, json={
-                "audio_mode": "api",
-                "audio_api_provider": "openai_transcriptions",
-                "audio_api_model": "whisper-1",
-                "audio_api_key": "sk-topsecret-9999",
-                "hide_cli": False,
-            })
-            assert r1.status_code == 200
-            body = r1.json()
-            assert "audio_api_key" not in body
-            assert body["audio_api_has_key"] is True
-            assert body["audio_api_key_hint"] == "sk-***9999"
-            assert body["hide_cli"] is False
+        for change, expected in [
+            ({}, True),
+            ({"audio_mode": "off"}, False),
+            ({"audio_mode": "api", "clear_audio_api_key": True}, False),
+            ({"audio_api_base_url": "http://127.0.0.1:8000/v1"}, True),
+            ({"audio_mode": "local"}, False),
+        ]:
+            if change:
+                saved = await client.post("/v1/watch/media", headers=headers, json=change)
+                assert saved.status_code == 200
+            state = (await client.get("/v1/watch/state", headers=headers)).json()
+            check = (await client.get("/v1/watch/preflight", headers=headers)).json()
+            assert state["media"]["audio_ready"] is check["audio_ready"] is expected
+            assert state["media"]["audio_mode"] == check["audio_mode"]
+            assert "audio_api_key" not in state["media"]
 
-            monkeypatch.setattr(watch_mod, "transcribe_audio", lambda *_a, **_kw: asyncio.sleep(0, result=("ok", "测试通过")))
-            r_test = await client.post("/v1/watch/media/test", headers=headers)
-            assert r_test.status_code == 200
-            assert r_test.json() == {"ok": True, "status": "ok", "sample": "测试通过"}
-
-            for change, expected in [
-                ({}, True),
-                ({"audio_mode": "off"}, False),
-                ({"audio_mode": "api", "clear_audio_api_key": True}, False),
-                ({"audio_api_base_url": "http://127.0.0.1:8000/v1"}, True),
-                ({"audio_mode": "direct"}, False),
-            ]:
-                if change:
-                    saved = await client.post("/v1/watch/media", headers=headers, json=change)
-                    assert saved.status_code == 200
-                state = (await client.get("/v1/watch/state", headers=headers)).json()
-                check = (await client.get("/v1/watch/preflight", headers=headers)).json()
-                assert state["media"]["audio_ready"] is check["audio_ready"] is expected
-                assert state["media"]["audio_mode"] == check["audio_mode"]
-                assert "audio_api_key" not in state["media"]
-
-        await w.stop(ident)
-    finally:
-        service.close()
+    await w.stop(ident)
 
 
 @pytest.mark.asyncio
@@ -398,13 +362,13 @@ async def test_delta_dedup_coalescing_agy_frame_and_local_asr(tmp_path):
     await w.start({"source": "share"})
     w.runner.kind = "agy"
     w.media.update({
-        "audio_mode": "direct",
+        "audio_mode": "off",
         "audio_interval_sec": 6,
         "reply_cooldown_sec": 5,
     })
     w.authorize(True, {"name": "小橘", "instructions": "人设全文"})
 
-    # 1. Initial read returns full persona, note, frame_path (no jpeg base64 for agy), and suppresses direct audio for agy
+    # 1. Initial read returns full persona, note, frame_path (no jpeg base64 for agy), and no audio in off mode
     loud_wav = base64.b64encode(make_test_wav(0.5, 440.0)).decode("ascii")
     w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["第一句"], "wav": loud_wav})
     first = await w.agent({"action": "watch", "client": "c1", "after": 0})
@@ -416,9 +380,8 @@ async def test_delta_dedup_coalescing_agy_frame_and_local_asr(tmp_path):
     assert first["frame_path"].endswith(".live-frame.jpg")
     frame_file = tmp_path / "陪看助手" / ".live-frame.jpg"
     assert frame_file.is_file()
-    assert (await w.agent({"action": "listen", "client": "c1"})) == {"wav": ""}
 
-    # 2. For agy, another loud WAV in direct mode must NOT bump version or wake watch_live
+    # 2. In off mode, another loud WAV must NOT bump version or wake watch_live
     v_before = w.version
     w.ingest({"status": "playing", "wav": loud_wav})
     assert w.version == v_before
@@ -474,114 +437,102 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
     monkeypatch.setattr(watch_mod, "installed_cli", lambda _k: None)
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
-    service = ViewerService(
-        room_id="demo_room", owner_token=owner, rules=RulesConfig(), ledger=None, _read_only_bridge=True
-    )
-    try:
-        app = create_http_app(service, operator_token=owner, host="127.0.0.1", port=8765, watch_token=desktop.agent)
+    app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="初始人设")
+    w = desktop.watch
+    monkeypatch.setattr(w, "_command", lambda: ["true"])
 
-        class _Console:
-            def persona(self, _owner):
-                return {"name": "小橘", "instructions": "初始人设"}
+    async def noop_worker():
+        await asyncio.sleep(10)
 
-        desktop.mount(app, owner, service, _Console())
-        w = desktop.watch
-        monkeypatch.setattr(w, "_command", lambda: ["true"])
+    monkeypatch.setattr(w, "_worker", noop_worker)
 
-        async def noop_worker(_secret):
-            await asyncio.sleep(10)
+    ident = await w.start({"source": "page", "room": "42"})
+    w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["观众1: 大家好"], "exactRoom": True, "loggedIn": True, "chatMaxLength": 20})
+    w.authorize(True, {"name": "小橘", "instructions": "初始人设"})
+    assert w.can_write()
 
-        monkeypatch.setattr(w, "_worker", noop_worker)
+    # 1. Self-echo suppression filters AI's own recent reply when reflected back in danmaku
+    view1 = await w.agent({"action": "watch", "client": "c1", "after": 0})
+    assert view1["chat_max_length"] == 20
+    await w.agent({"action": "reply", "client": "c1", "turn": view1["turn"], "text": "这波不亏"})
+    w.ingest({"status": "playing", "lines": ["小橘: 这波不亏", "观众2: 666"], "exactRoom": True})
+    view2 = await w.agent({"action": "watch", "client": "c1", "after": view1["version"]})
+    assert view2["lines"] == ["观众2: 666"]
 
-        ident = await w.start({"source": "page", "room": "42"})
-        w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["观众1: 大家好"], "exactRoom": True, "loggedIn": True, "chatMaxLength": 20})
-        w.authorize(True, {"name": "小橘", "instructions": "初始人设"})
-        assert w.can_write()
+    # 2. Long background UI idle never blocks writing (75s kill removed)
+    w.last_ui = time.monotonic() - 3600
+    assert w.can_write()
+    w.last_ui = time.monotonic()
 
-        # 1. Self-echo suppression filters AI's own recent reply when reflected back in danmaku
-        view1 = await w.agent({"action": "watch", "client": "c1", "after": 0})
-        assert view1["chat_max_length"] == 20
-        await w.agent({"action": "reply", "client": "c1", "turn": view1["turn"], "text": "这波不亏"})
-        w.ingest({"status": "playing", "lines": ["小橘: 这波不亏", "观众2: 666"], "exactRoom": True})
-        view2 = await w.agent({"action": "watch", "client": "c1", "after": view1["version"]})
-        assert view2["lines"] == ["观众2: 666"]
+    # 3. Persona hot-sync updates running companion on next watch_live read
+    w.sync_persona({"name": "小橘", "instructions": "热更新人设"})
+    w.ingest({"status": "playing", "lines": ["观众3: 再来"], "exactRoom": True})
+    view3 = await w.agent({"action": "watch", "client": "c1", "after": view2["version"]})
+    assert view3["persona"]["instructions"] == "热更新人设"
 
-        # 2. Long background UI idle never blocks writing (75s kill removed)
-        w.last_ui = time.monotonic() - 3600
-        assert w.can_write()
-        w.last_ui = time.monotonic()
+    # 4. Guest mode (loggedIn=False) immediately disables outputs and blocks can_write()
+    w.outputs.chat = True
+    w.ingest({"status": "playing", "lines": ["游客弹幕"], "exactRoom": True, "loggedIn": False})
+    assert not w.logged_in and not w.can_write() and not w.outputs.chat
+    w.ingest({"status": "playing", "lines": ["登录弹幕"], "exactRoom": True, "loggedIn": True})
+    assert w.logged_in and w.can_write()
 
-        # 3. Persona hot-sync updates running companion on next watch_live read
-        w.sync_persona({"name": "小橘", "instructions": "热更新人设"})
-        w.ingest({"status": "playing", "lines": ["观众3: 再来"], "exactRoom": True})
-        view3 = await w.agent({"action": "watch", "client": "c1", "after": view2["version"]})
-        assert view3["persona"]["instructions"] == "热更新人设"
+    # 5. HTTP endpoints: whitelist, rescan, and preflight
+    headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        w.outputs.set_caps(20, 40)
+        w.outputs.gift = True
+        w.receive({"menu": [{"name": "人气票", "unit": 1, "singleOnly": True}, {"name": "辣条", "unit": 10}], "revision": w.outputs.revision})
 
-        # 4. Guest mode (loggedIn=False) immediately disables outputs and blocks can_write()
-        w.outputs.chat = True
-        w.ingest({"status": "playing", "lines": ["游客弹幕"], "exactRoom": True, "loggedIn": False})
-        assert not w.logged_in and not w.can_write() and not w.outputs.chat
-        w.ingest({"status": "playing", "lines": ["登录弹幕"], "exactRoom": True, "loggedIn": True})
-        assert w.logged_in and w.can_write()
-
-        # 5. HTTP endpoints: whitelist, rescan, and preflight
-        headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
-            w.outputs.set_caps(20, 40)
-            w.outputs.gift = True
-            w.receive({"menu": [{"name": "人气票", "unit": 1, "singleOnly": True}, {"name": "辣条", "unit": 10}], "revision": w.outputs.revision})
-
-            commands = []
-            w.process = SimpleNamespace(stdin=SimpleNamespace(
-                is_closing=lambda: False, write=lambda raw: commands.append(json.loads(raw))
-            ))
-            revision = w.outputs.revision
-            for wrong_id, wrong_rev in (("old", revision), (ident, revision - 1)):
-                stale = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
-                    "id": wrong_id, "revision": wrong_rev, "names": ["人气票"],
-                })
-                assert stale.status_code == 409 and not commands and not w.outputs.whitelist
-            rw = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
-                "id": ident, "revision": revision, "names": ["人气票"],
+        commands = []
+        w.process = SimpleNamespace(stdin=SimpleNamespace(
+            is_closing=lambda: False, write=lambda raw: commands.append(json.loads(raw))
+        ))
+        revision = w.outputs.revision
+        for wrong_id, wrong_rev in (("old", revision), (ident, revision - 1)):
+            stale = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
+                "id": wrong_id, "revision": wrong_rev, "names": ["人气票"],
             })
-            w.process = None
-            assert rw.status_code == 200
-            assert commands == [{"kind": "permissions", "revision": revision + 1, "scan": False}]
-            assert not w.turns
-            assert [i["name"] for i in rw.json()["menu"]] == ["人气票"]
-            assert len(rw.json()["all_menu"]) == 2
+            assert stale.status_code == 409 and not commands and not w.outputs.whitelist
+        rw = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
+            "id": ident, "revision": revision, "names": ["人气票"],
+        })
+        w.process = None
+        assert rw.status_code == 200
+        assert commands == [{"kind": "permissions", "revision": revision + 1, "scan": False}]
+        assert not w.turns
+        assert [i["name"] for i in rw.json()["menu"]] == ["人气票"]
+        assert len(rw.json()["all_menu"]) == 2
 
-            rr = await client.post("/v1/watch/rescan", headers=headers, json={"id": ident})
-            assert rr.status_code == 200
-            assert rr.json()["scanned"] is False and rr.json()["all_menu"] == []
+        rr = await client.post("/v1/watch/rescan", headers=headers, json={"id": ident})
+        assert rr.status_code == 200
+        assert rr.json()["scanned"] is False and rr.json()["all_menu"] == []
 
-            rp = await client.get("/v1/watch/preflight", headers=headers)
-            assert rp.status_code == 200
-            assert set(rp.json().keys()) == {
-                "node", "playwright", "edge", "codex", "agy",
-                "audio_mode", "audio_ready", "llm_api_ready", "llm_api_model",
-            }
+        rp = await client.get("/v1/watch/preflight", headers=headers)
+        assert rp.status_code == 200
+        assert set(rp.json().keys()) == {
+            "node", "playwright", "edge", "codex", "agy",
+            "audio_mode", "audio_ready", "llm_api_ready", "llm_api_model",
+        }
 
-            async def fake_test_llm(_ms):
-                return ("ok", "OK")
+        async def fake_test_llm(_ms):
+            return ("ok", "OK")
 
-            monkeypatch.setattr(watch_mod, "test_llm_api", fake_test_llm)
-            rl = await client.post("/v1/watch/llm/test", headers=headers)
-            assert rl.status_code == 200
-            assert rl.json() == {"ok": True, "status": "ok", "sample": "OK"}
+        monkeypatch.setattr(watch_mod, "test_llm_api", fake_test_llm)
+        rl = await client.post("/v1/watch/llm/test", headers=headers)
+        assert rl.status_code == 200
+        assert rl.json() == {"ok": True, "status": "ok", "sample": "OK"}
 
-            async def fake_discover():
-                return (["gemini-4-hydrogen-high", "claude-sonnet-4-6"], True)
+        async def fake_discover():
+            return (["gemini-4-hydrogen-high", "claude-sonnet-4-6"], True)
 
-            monkeypatch.setattr(watch_mod, "discover_agy_models", fake_discover)
-            rc = await client.get("/v1/watch/cli-models", headers=headers)
-            assert rc.status_code == 200
-            assert rc.json()["agy_detected"] is True
-            assert "gemini-4-hydrogen-high" in rc.json()["agy"]
+        monkeypatch.setattr(watch_mod, "discover_agy_models", fake_discover)
+        rc = await client.get("/v1/watch/cli-models", headers=headers)
+        assert rc.status_code == 200
+        assert rc.json()["agy_detected"] is True
+        assert "gemini-4-hydrogen-high" in rc.json()["agy"]
 
-        await w.stop(ident)
-    finally:
-        service.close()
+    await w.stop(ident)
 
 
 @pytest.mark.asyncio
@@ -594,70 +545,58 @@ async def test_custom_persona_preset_store_and_routes(tmp_path, monkeypatch):
 
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
-    service = ViewerService(
-        room_id="demo_room", owner_token=owner, rules=RulesConfig(), ledger=None, _read_only_bridge=True
-    )
-    try:
-        app = create_http_app(service, operator_token=owner, host="127.0.0.1", port=8765, watch_token=desktop.agent)
+    app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
+    headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        r0 = await client.get("/v1/watch/personas", headers=headers)
+        assert r0.status_code == 200
+        assert r0.json() == {"presets": []}
 
-        class _Console:
-            def persona(self, _owner):
-                return {"name": "tester", "instructions": "hi"}
+        r1 = await client.post("/v1/watch/personas", headers=headers, json={
+            "label": "歌回温柔版",
+            "name": "小橘",
+            "instructions": "轻声捧场，不刷屏",
+        })
+        assert r1.status_code == 200
+        created = r1.json()["preset"]
+        assert created["id"].startswith("p-")
+        assert created["label"] == "歌回温柔版"
+        assert len(r1.json()["presets"]) == 1
 
-        desktop.mount(app, owner, service, _Console())
-        headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
-            r0 = await client.get("/v1/watch/personas", headers=headers)
-            assert r0.status_code == 200
-            assert r0.json() == {"presets": []}
+        # Update existing preset in place
+        r2 = await client.post("/v1/watch/personas", headers=headers, json={
+            "id": created["id"],
+            "label": "歌回互动版",
+            "name": "橘子",
+            "instructions": "好听时发一句鼓掌",
+        })
+        assert r2.status_code == 200
+        assert r2.json()["preset"]["id"] == created["id"]
+        assert r2.json()["preset"]["name"] == "橘子"
+        assert len(r2.json()["presets"]) == 1
 
-            r1 = await client.post("/v1/watch/personas", headers=headers, json={
-                "label": "歌回温柔版",
-                "name": "小橘",
-                "instructions": "轻声捧场，不刷屏",
-            })
-            assert r1.status_code == 200
-            created = r1.json()["preset"]
-            assert created["id"].startswith("p-")
-            assert created["label"] == "歌回温柔版"
-            assert len(r1.json()["presets"]) == 1
+        # Reload from disk confirms persistence
+        reloaded = PersonaPresetStore(tmp_path)
+        assert len(reloaded.list()) == 1
+        assert reloaded.list()[0]["label"] == "歌回互动版"
 
-            # Update existing preset in place
-            r2 = await client.post("/v1/watch/personas", headers=headers, json={
-                "id": created["id"],
-                "label": "歌回互动版",
-                "name": "橘子",
-                "instructions": "好听时发一句鼓掌",
-            })
-            assert r2.status_code == 200
-            assert r2.json()["preset"]["id"] == created["id"]
-            assert r2.json()["preset"]["name"] == "橘子"
-            assert len(r2.json()["presets"]) == 1
+        # Reject blank name, >4096 UTF-8 bytes, and malformed preset IDs
+        bad_blank = await client.post("/v1/watch/personas", headers=headers, json={
+            "name": "   ",
+            "instructions": "valid",
+        })
+        assert bad_blank.status_code == 400
 
-            # Reload from disk confirms persistence
-            reloaded = PersonaPresetStore(tmp_path)
-            assert len(reloaded.list()) == 1
-            assert reloaded.list()[0]["label"] == "歌回互动版"
+        bad_bytes = await client.post("/v1/watch/personas", headers=headers, json={
+            "name": "小橘",
+            "instructions": "中" * 1400,  # 4200 UTF-8 bytes > 4096
+        })
+        assert bad_bytes.status_code == 400
 
-            # Reject blank name, >4096 UTF-8 bytes, and malformed preset IDs
-            bad_blank = await client.post("/v1/watch/personas", headers=headers, json={
-                "name": "   ",
-                "instructions": "valid",
-            })
-            assert bad_blank.status_code == 400
+        bad_del = await client.delete("/v1/watch/personas/not-a-valid-id", headers=headers)
+        assert bad_del.status_code == 400
 
-            bad_bytes = await client.post("/v1/watch/personas", headers=headers, json={
-                "name": "小橘",
-                "instructions": "中" * 1400,  # 4200 UTF-8 bytes > 4096
-            })
-            assert bad_bytes.status_code == 400
-
-            bad_del = await client.delete("/v1/watch/personas/not-a-valid-id", headers=headers)
-            assert bad_del.status_code == 400
-
-            # Delete created preset
-            r_del = await client.delete(f"/v1/watch/personas/{created['id']}", headers=headers)
-            assert r_del.status_code == 200
-            assert r_del.json() == {"deleted": True, "presets": []}
-    finally:
-        service.close()
+        # Delete created preset
+        r_del = await client.delete(f"/v1/watch/personas/{created['id']}", headers=headers)
+        assert r_del.status_code == 200
+        assert r_del.json() == {"deleted": True, "presets": []}

@@ -1,4 +1,4 @@
-"""Loopback-only FastAPI operator control and opt-in, separately authorized agent RPC."""
+"""Loopback-only FastAPI desktop boundary, active persona storage, and safety pause state."""
 
 from __future__ import annotations
 
@@ -6,37 +6,50 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import secrets
+import stat
+import tempfile
+import threading
 from collections.abc import Coroutine
+from contextlib import suppress
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Any, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from live_ai_viewer.config import RulesConfig
-
-from .rpc_limits import agent_output_limit
+from .private_state import PrivateStateError, assert_local_state_location, assert_private_state_path
+from .web_ui import mount_web_ui, read_default_persona
 
 if TYPE_CHECKING:
-    from .service import OperatorChangeSubscription, ViewerService
+    from .watch import Desktop
 
 _TOKEN = re.compile(r"[A-Za-z0-9._~-]{32,256}", re.ASCII)
 _LOG = logging.getLogger(__name__)
 _MAX_INPUT = 8192
-_T = TypeVar("_T")
-_MAX_AGENT_INPUT = 32_768
 _MAX_OUTPUT = 65_536
-_SSE_ENABLE_HEADER = "x-live-ai-viewer-stream"
-_SSE_LIFETIME_SEC = 30
-_SSE_HEARTBEAT_SEC = 10
-_SSE_FINAL_SEND_SEC = 0.25
-_SSE_MAX_CHANGE_BATCHES = 64
-_EDITABLE_RULE_FIELDS = frozenset(RulesConfig.model_fields) - {"blocked_patterns"}
+_T = TypeVar("_T")
+
+_DRAFTS_NAME = "operator-drafts.json"
+_MAX_FILE_BYTES = 16384
+_MAX_PERSONA_BYTES = 4096
+_MAX_REVISION = 2**53 - 1
+_AUTH_MARKER = re.compile(
+    r"(?i)(?:"
+    r"\b(?:bearer\s+[A-Za-z0-9._~+/=\-]{8,}|"
+    r"(?:api[ _-]*key|access[ _-]*key(?:[ _-]*secret)?|password|cookie|"
+    r"sessdata|authorization|token|secret)\s*[:=]\s*[^\s,;]{3,})|"
+    r"(?:密钥|身份码|密码|令牌)\s*[:=：]\s*[^\s,;，。]{3,}|"
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
+    r"[A-Za-z0-9_-]{36,})(?![A-Za-z0-9_-]))"
+)
 _PROXY_HEADERS = (
     "forwarded",
     "x-forwarded-for",
@@ -55,9 +68,13 @@ _SECURITY_HEADERS = {
 }
 
 
+def valid_token(token: object) -> bool:
+    return isinstance(token, str) and _TOKEN.fullmatch(token) is not None
+
+
 def _parse_token(token: str) -> bytes:
-    if not isinstance(token, str) or _TOKEN.fullmatch(token) is None:
-        raise ValueError("configure a 32–256 character local API bearer token")
+    if not valid_token(token):
+        raise ValueError("configure a 32-256 character local API bearer token")
     return token.encode("ascii")
 
 
@@ -87,7 +104,12 @@ def _error(status: int, code: str) -> JSONResponse:
 
 class _LoopbackBoundary:
     def __init__(
-        self, app: ASGIApp, *, host: str, port: int, operator_token: str, agent_token: str | None,
+        self,
+        app: ASGIApp,
+        *,
+        host: str,
+        port: int,
+        operator_token: str,
         watch_token: str | None = None,
     ):
         if (
@@ -103,12 +125,9 @@ class _LoopbackBoundary:
             self._hosts.add(authority)
         self._origins = {f"http://{entry}" for entry in self._hosts}
         self._operator = _parse_token(operator_token)
-        self._agent = _parse_token(agent_token) if agent_token is not None else None
         self._watch = _parse_token(watch_token) if watch_token is not None else None
-        if self._watch is not None and self._watch in (self._agent, self._operator):
+        if self._watch is not None and secrets.compare_digest(self._watch, self._operator):
             raise ValueError("watch credential must be independent")
-        if self._agent is not None and secrets.compare_digest(self._operator, self._agent):
-            raise ValueError("agent and operator tokens must be distinct")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
@@ -157,10 +176,7 @@ class _LoopbackBoundary:
             if scope.get("query_string"):
                 await _error(400, "query_not_allowed")(scope, receive, secured)
                 return
-            agent_route = path == "/v1/agent-rpc" or path.startswith("/v1/agent-rpc/")
-            target = self._agent if agent_route else self._operator
-            if path.startswith("/v1/watch-agent/"):
-                target = self._watch
+            target = self._watch if path.startswith("/v1/watch-agent/") else self._operator
             if target is None:
                 await _error(404, "not_found")(scope, receive, secured)
                 return
@@ -278,101 +294,10 @@ def _bounded_json(
     )
 
 
-class _OperatorEventStream(Response):
-    """A loopback-only bounded notification response with explicit ASGI disconnect."""
-
-    def __init__(
-        self, service: ViewerService, owner_token: str, *, agent_rpc_enabled: bool
-    ) -> None:
-        super().__init__(media_type="text/event-stream")
-        del self.headers["content-length"]
-        self._service = service
-        self._owner_token = owner_token
-        self._agent_rpc_enabled = agent_rpc_enabled
-
-    async def _send_stream(self, subscriber: OperatorChangeSubscription, send: Send) -> None:
-        initial = _body_bytes(
-            {
-                "status": {
-                    **self._service.human_realtime_snapshot(self._owner_token),
-                    "agent_rpc_enabled": self._agent_rpc_enabled,
-                }
-            }
-        )
-        started = False
-
-        async def send_chunk(body: bytes) -> None:
-            await send({"type": "http.response.body", "body": body, "more_body": True})
-
-        try:
-            # Bound both idle reads and a slow peer's writes by one monotonic deadline.
-            async with asyncio.timeout(_SSE_LIFETIME_SEC):
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": self.status_code,
-                        "headers": self.raw_headers,
-                    }
-                )
-                started = True
-                await send_chunk(b"event: snapshot\ndata: " + initial + b"\n\n")
-                remaining_batches = _SSE_MAX_CHANGE_BATCHES
-                while remaining_batches:
-                    try:
-                        async with asyncio.timeout(_SSE_HEARTBEAT_SEC):
-                            kinds = await subscriber.next_changes()
-                    except TimeoutError:
-                        await send_chunk(b": keepalive\n\n")
-                        continue
-                    if kinds is None:
-                        break
-                    await send_chunk(
-                        b"event: change\ndata: " + _body_bytes({"kinds": kinds}) + b"\n\n"
-                    )
-                    remaining_batches -= 1
-        except TimeoutError:
-            pass
-        if started:
-            # An already-stalled transport gets only one small bounded attempt to
-            # terminate its response; the subscription is reclaimed regardless.
-            try:
-                async with asyncio.timeout(_SSE_FINAL_SEND_SEC):
-                    await send({"type": "http.response.body", "body": b"", "more_body": False})
-            except TimeoutError:
-                pass
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        async def watch_disconnect() -> None:
-            while (await receive())["type"] != "http.disconnect":
-                pass
-
-        with self._service.human_change_subscription(self._owner_token) as subscriber:
-            if subscriber is None:
-                await _error(429, "event_stream_limit")(scope, receive, send)
-                return
-            writer = asyncio.create_task(self._send_stream(subscriber, send))
-            watcher = asyncio.create_task(watch_disconnect())
-            try:
-                done, _ = await asyncio.wait((writer, watcher), return_when=asyncio.FIRST_COMPLETED)
-                if writer in done:
-                    writer.result()
-                if watcher in done:
-                    watcher.result()
-            except OSError:
-                # Newer ASGI servers can signal a gone connection from send()
-                # instead of (or racing with) a received disconnect.
-                pass
-            finally:
-                for task in (writer, watcher):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(writer, watcher, return_exceptions=True)
-
-
 async def _while_connected(
     request: Request, dispatch: Coroutine[Any, Any, _T], *, disconnect_first: bool = False
 ) -> _T:
-    """Cancel an abandoned waiter so a live lease can immediately wait again."""
+    """Cancel an abandoned waiter when the local client disconnects."""
 
     async def until_disconnected() -> None:
         while (await request.receive())["type"] != "http.disconnect":
@@ -391,195 +316,281 @@ async def _while_connected(
                 task.cancel()
         await asyncio.gather(operation, watcher, return_exceptions=True)
     if disconnect_first and not watcher.cancelled():
-        # ASGI may deliver a disconnect while cancellation of receive() is
-        # being settled. An applying caller must not ignore that late result.
         raise _BadRequest(499, "client_disconnected")
     return result
 
 
-def create_http_app(
-    service: ViewerService,
+class PersonaDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
+    instructions: str = Field(repr=False, min_length=1, max_length=_MAX_PERSONA_BYTES)
+    revision: Annotated[int, Field(ge=0, le=_MAX_REVISION)] = 0
+
+    @field_validator("instructions")
+    @classmethod
+    def _bounded_markdown(cls, value: str) -> str:
+        try:
+            size = len(value.encode("utf-8"))
+        except UnicodeError:
+            raise ValueError("persona must be valid UTF-8") from None
+        if size > _MAX_PERSONA_BYTES or not value.strip():
+            raise ValueError("persona draft must be nonblank and at most 4096 UTF-8 bytes")
+        if any(not char.isprintable() and char not in "\n\r\t" for char in value):
+            raise ValueError("persona draft contains unsupported control characters")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _safe_name(cls, value: str) -> str:
+        if not value.isprintable():
+            raise ValueError("persona name must be printable")
+        return value
+
+
+class PersonaConflictError(RuntimeError):
+    """Stored persona revision changed before this save."""
+
+
+class PersonaStorageError(RuntimeError):
+    """Persona file could not be safely read or written."""
+
+
+class DesktopConsole:
+    """Minimal desktop state: pause flag and active persona persisted in operator-drafts.json."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path | None = None,
+        default_persona_name: str = "小橘",
+        default_persona_text: str | None = None,
+        sensitive_values: tuple[str, ...] = (),
+    ) -> None:
+        self._lock = threading.Lock()
+        self._paused = False
+        self._credentials = tuple(v for v in sensitive_values if isinstance(v, str) and v)
+        self._data_dir = data_dir
+        self._default_text = (
+            default_persona_text if default_persona_text is not None else read_default_persona()
+        )
+        self._persona = PersonaDraft(
+            name=default_persona_name, instructions=self._default_text, revision=0
+        )
+        self._loaded = False
+        if self._data_dir is not None:
+            self._load_persona_locked()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def set_paused(self, paused: bool) -> None:
+        self._paused = bool(paused)
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "platform": "desktop",
+            "safety": {"paused": self._paused},
+        }
+
+    def _draft_path(self) -> Path | None:
+        return (self._data_dir / _DRAFTS_NAME) if self._data_dir is not None else None
+
+    def _load_persona_locked(self) -> None:
+        path = self._draft_path()
+        if path is None:
+            return
+        try:
+            assert_local_state_location(self._data_dir)
+            assert_private_state_path(self._data_dir, directory=True)
+            if not path.exists():
+                return
+            assert_private_state_path(path, directory=False)
+            meta = path.lstat()
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                return
+            raw = path.read_bytes()
+            if not raw or len(raw) > _MAX_FILE_BYTES:
+                return
+            payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_pairs)
+            entry = payload.get("persona") if isinstance(payload, dict) else None
+            if isinstance(entry, dict):
+                self._persona = PersonaDraft.model_validate(entry)
+                self._loaded = True
+        except (OSError, ValueError, ValidationError, PrivateStateError):
+            # Fall back cleanly to default persona rather than crashing startup.
+            return
+
+    def _save_persona_locked(self, persona: PersonaDraft) -> None:
+        path = self._draft_path()
+        if path is None or self._data_dir is None:
+            return
+        try:
+            assert_local_state_location(self._data_dir)
+            assert_private_state_path(self._data_dir, directory=True)
+            if path.exists():
+                assert_private_state_path(path, directory=False)
+            payload = {
+                "schema_version": 1,
+                "room_id": "desktop",
+                "persona": persona.model_dump(mode="json"),
+            }
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            if len(encoded) > _MAX_FILE_BYTES:
+                raise PersonaStorageError("persona payload exceeds storage limit")
+            fd, temp_name = tempfile.mkstemp(prefix=".operator-drafts-", dir=str(self._data_dir))
+            temp_path = Path(temp_name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(encoded)
+                if os.name != "nt":
+                    os.chmod(temp_path, 0o600)
+                assert_private_state_path(temp_path, directory=False)
+                os.replace(temp_path, path)
+            except BaseException:
+                with suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+                raise
+        except (OSError, ValueError, PrivateStateError) as exc:
+            raise PersonaStorageError("could not persist active persona") from exc
+
+    def _reject_secrets(self, text: str) -> None:
+        if any(secret in text for secret in self._credentials) or _AUTH_MARKER.search(text):
+            raise ValueError("persona must not contain secrets or tokens")
+
+    def persona(self, _owner: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "name": self._persona.name,
+                "instructions": self._persona.instructions,
+                "revision": self._persona.revision,
+                "persistence": "private_local_draft" if self._data_dir is not None else "process_only",
+                "applied": False,
+            }
+
+    def save_persona(self, draft: PersonaDraft) -> dict[str, Any]:
+        self._reject_secrets(draft.name)
+        self._reject_secrets(draft.instructions)
+        with self._lock:
+            if draft.revision != self._persona.revision:
+                raise PersonaConflictError("persona revision conflict")
+            updated = PersonaDraft(
+                name=draft.name.strip(),
+                instructions=draft.instructions,
+                revision=self._persona.revision + 1,
+            )
+            self._save_persona_locked(updated)
+            self._persona = updated
+            return {
+                "name": updated.name,
+                "instructions": updated.instructions,
+                "revision": updated.revision,
+                "persistence": "private_local_draft" if self._data_dir is not None else "process_only",
+                "applied": False,
+            }
+
+    def preview_persona(self) -> dict[str, Any]:
+        with self._lock:
+            name = self._persona.name
+            rev = self._persona.revision
+        return {
+            "mode": "fake_preview",
+            "persona_revision": rev,
+            "proposal": {
+                "proposal_type": "send_message",
+                "text": f"收到！{name} 在前排蹲着看呢～",
+                "reason": "本地示例预览（未调用外部模型）",
+            },
+            "external_model_calls": 0,
+            "applied": False,
+        }
+
+
+def create_desktop_app(
+    desktop: Desktop,
     *,
     operator_token: str,
+    data_dir: Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
-    agent_token: str | None = None,
-    watch_token: str | None = None,
+    mount_ui: bool = False,
+    ui_dir: Path | None = None,
+    default_persona_name: str = "小橘",
+    default_persona_text: str | None = None,
 ) -> FastAPI:
-    """Bind only to this host/port with proxy headers and access logging disabled."""
-    from .agent_dispatch import AGENT_TOOL_NAMES, AgentDispatchError, dispatch_agent_tool
-    from .session_binding import (
-        AuthorityError,
-        BindingConflictError,
-        BindingQueueFullError,
-        RoomNotJoinedError,
+    """Create the loopback-only FastAPI app for the desktop AI audience workbench."""
+    console = DesktopConsole(
+        data_dir=data_dir,
+        default_persona_name=default_persona_name,
+        default_persona_text=default_persona_text,
+        sensitive_values=(operator_token, desktop.agent),
     )
-
-    # Validate at construction rather than waiting for the first client request.
-    _LoopbackBoundary(
-        lambda *_: None,
-        host=host,
-        port=port,
-        operator_token=operator_token,
-        agent_token=agent_token,
-        watch_token=watch_token,
-    )
-    service.authorize_human(operator_token)
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
         _LoopbackBoundary,
         host=host,
         port=port,
         operator_token=operator_token,
-        agent_token=agent_token,
-        watch_token=watch_token,
+        watch_token=desktop.agent,
     )
 
     @app.exception_handler(_BadRequest)
-    async def bad_request(_: Request, exc: _BadRequest) -> JSONResponse:
+    async def bad_request(_: Request, exc: _BadRequest) -> Response:
         return _error(exc.status, exc.code)
 
-    @app.exception_handler(AuthorityError)
-    async def forbidden(_: Request, __: AuthorityError) -> JSONResponse:
-        return _error(403, "authority_denied")
-
-    @app.exception_handler(RoomNotJoinedError)
-    @app.exception_handler(BindingConflictError)
-    @app.exception_handler(BindingQueueFullError)
-    async def conflict(_: Request, __: Exception) -> JSONResponse:
-        return _error(409, "state_conflict")
-
-    @app.exception_handler(ValueError)
-    async def invalid(_: Request, __: ValueError) -> JSONResponse:
+    @app.exception_handler(ValidationError)
+    async def invalid_payload(_: Request, __: ValidationError) -> Response:
         return _error(400, "invalid_request")
 
-    def operator_status() -> dict[str, object]:
-        return {
-            **service.human_status(operator_token),
-            "agent_rpc_enabled": agent_token is not None,
-        }
+    @app.exception_handler(PersonaConflictError)
+    async def persona_conflict(_: Request, __: PersonaConflictError) -> Response:
+        return _error(409, "revision_conflict")
+
+    @app.exception_handler(PersonaStorageError)
+    async def persona_storage_unavailable(_: Request, __: PersonaStorageError) -> Response:
+        return _error(503, "operator_draft_storage_unavailable")
 
     @app.get("/v1/status")
     async def status() -> Response:
-        return _bounded_json(operator_status())
-
-    @app.get("/v1/settings")
-    async def settings() -> Response:
-        return _bounded_json(service.human_settings(operator_token))
-
-    @app.get("/v1/room")
-    async def room() -> Response:
-        return _bounded_json(service.human_room(operator_token))
-
-    @app.get("/v1/events")
-    async def events(request: Request) -> Response:
-        preference = _one(request.headers, _SSE_ENABLE_HEADER)
-        if preference == "true":
-            # The disconnect watcher starts only after consuming an empty
-            # validated request, not while a client can still send a body.
-            await _json_body(request, empty=True)
-            return _OperatorEventStream(
-                service, operator_token, agent_rpc_enabled=agent_token is not None
-            )
-        if preference not in (None, "false"):
-            raise _BadRequest
-        # Preserve the original single-snapshot response and payload. Streaming
-        # requires an explicit opt-in header so no query token path is needed.
-        event = {
-            "status": operator_status(),
-            "room": service.human_room(operator_token),
-        }
-        return Response(
-            b"event: snapshot\ndata: " + _body_bytes(event) + b"\n\n",
-            media_type="text/event-stream",
-        )
-
-    @app.patch("/v1/settings")
-    async def update_settings(request: Request) -> Response:
-        patch = await _json_body(request)
-        if (
-            not patch
-            or not patch.keys() <= _EDITABLE_RULE_FIELDS
-            or patch.get("execution_mode") == "live"
-        ):
-            raise _BadRequest
-        current = service.human_settings(operator_token)
-        rules = RulesConfig.model_validate({**current, **patch})
-        if rules.execution_mode == "live":
-            raise _BadRequest
-        return _bounded_json(service.update_rules(operator_token, rules))
-
-    @app.post("/v1/agent/invite")
-    async def create_invite(request: Request) -> Response:
-        await _json_body(request, empty=True)
-        if agent_token is None:
-            return _error(409, "agent_rpc_disabled")
-        return _bounded_json(service.create_agent_invite(operator_token))
-
-    @app.delete("/v1/agent/binding")
-    async def unbind(request: Request) -> Response:
-        await _json_body(request, empty=True)
-        return _bounded_json({"unbound": service.force_unbind(operator_token)})
-
-    @app.post("/v1/agent/steer")
-    async def steer(request: Request) -> Response:
-        body = await _json_body(request)
-        data = body.get("text")
-        if (
-            set(body) != {"text"}
-            or not isinstance(data, str)
-            or not data.strip()
-            or len(data) > 512
-        ):
-            raise _BadRequest
-        # This text goes to an agent, not just the authenticated operator.
-        if operator_token in data or (agent_token is not None and agent_token in data):
-            raise _BadRequest(400, "sensitive_steer_text")
-        service.human_steer(operator_token, data)
-        return _bounded_json({"accepted": True})
+        return _bounded_json(console.status_dict())
 
     @app.post("/v1/safety/pause")
     async def pause(request: Request) -> Response:
         await _json_body(request, empty=True)
-        return _bounded_json(service.human_pause(operator_token))
+        console.set_paused(True)
+        if desktop.watch.ident:
+            await desktop.watch.stop(desktop.watch.ident)
+        return _bounded_json(console.status_dict())
 
     @app.post("/v1/safety/resume")
     async def resume(request: Request) -> Response:
         await _json_body(request, empty=True)
-        return _bounded_json(service.resume(operator_token))
+        console.set_paused(False)
+        return _bounded_json(console.status_dict())
 
-    @app.get("/v1/safety/unknown")
-    async def unknown() -> Response:
-        return _bounded_json(
-            {"records": await service.list_unknown_executions(operator_token, limit=20)}
-        )
+    @app.get("/v1/persona")
+    async def get_persona() -> Response:
+        return _bounded_json(console.persona())
 
-    @app.post("/v1/agent-rpc/{tool_name}")
-    async def agent_rpc(tool_name: str, request: Request) -> Response:
-        if tool_name not in AGENT_TOOL_NAMES:
-            return _error(404, "unknown_tool")
-        args = await _json_body(request, maximum=_MAX_AGENT_INPUT)
-        if set(args) != {"arguments"} or not isinstance(args["arguments"], dict):
-            raise _BadRequest
+    @app.put("/v1/persona")
+    async def put_persona(request: Request) -> Response:
+        data = await _json_body(request, maximum=32_768)
         try:
-            dispatch = dispatch_agent_tool(service, tool_name, args["arguments"])
-            result = (
-                await _while_connected(request, dispatch)
-                if tool_name == "wait_for_live_event"
-                else await dispatch
-            )
-            return _bounded_json({"result": result}, maximum=agent_output_limit(tool_name))
-        except AgentDispatchError as exc:
-            statuses = {
-                "unknown_tool": 404,
-                "invalid_arguments": 400,
-                "lease_invalid": 403,
-                "scope_unavailable": 409,
-                "conflict": 409,
-                "operation_failed": 503,
-            }
-            if exc.code in statuses:
-                return _error(statuses[exc.code], exc.code)
-            return _error(503, "operation_failed")
+            draft = PersonaDraft.model_validate(data)
+            saved = console.save_persona(draft)
+        except ValueError:
+            return _error(400, "invalid_persona")
+        desktop.watch.sync_persona({k: saved[k] for k in ("name", "instructions") if k in saved})
+        return _bounded_json(saved)
 
+    @app.post("/v1/persona/preview")
+    async def preview_persona(request: Request) -> Response:
+        await _json_body(request, empty=True)
+        return _bounded_json(console.preview_persona())
+
+    if mount_ui:
+        mount_web_ui(app, directory=ui_dir)
+
+    desktop.mount(app, operator_token, console)
     return app
