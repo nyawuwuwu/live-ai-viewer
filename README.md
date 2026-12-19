@@ -2,14 +2,17 @@
 
 # live-ai-viewer
 
-**面向个人桌面的直播 AI 观众陪看工作台**
+**面向个人桌面的 B 站直播 AI 观众陪看工作台**
 
 能看画面 · 能听语音 · 懂人设 · 会发弹幕 · 可控预算送礼 · 复用本机 CLI 订阅零额外 API 费
+
+**简体中文** · [English](README.en.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Node 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-339933.svg)](web/package.json)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Desktop-Windows%2010%2F11-0078D6.svg)](docs/quickstart-windows.md)
+[![Live Platform: Bilibili Only](https://img.shields.io/badge/Platform-Bilibili%20Live%20Only-FB7299.svg)](#核心能力)
 
 [快速开始](#windows-工作台快速开始) · [核心能力](#核心能力) · [界面预览](#工作台页面与界面预览) · [安全边界](#安全边界与交互风控) · [路线图与待办](ROADMAP.md) · [文档中心](docs/README.md)
 
@@ -22,6 +25,9 @@
 - **双 CLI 主力 + 直连 API 三脑任选**：一键复用本机已登录的 **Codex CLI** 或 **Antigravity CLI（`agy`）**（无需另配昂贵的云端 API 密钥、无需折腾反代），同时也支持接入 **自定义大模型 API**（OpenAI 兼容 / Gemini 原生 / Anthropic Claude / 本机 Ollama）。
 - **本地私有存储、可控消费风控**：仅监听本机回环 `127.0.0.1:8765`，独立浏览器登录态、人设库、会话记忆与 SQLite 电池账本全量存放在 `.runtime/`；发弹幕与送礼物独立授权，默认全部关闭。
 - **轻量精简的现代代码库**：已移除早期离线模拟实验室与冗余框架代码，全仓聚焦桌面陪看核心、合成浏览器测试与本机 SenseVoice 语音底座。
+
+> [!NOTE]
+> **平台范围说明**：本项目**目前暂时只考虑 B 站（Bilibili）直播**，所有页面采集、弹幕解析、自动发言与电池送礼风控均围绕 B 站直播间设计与维护，暂不计划适配其他直播平台。
 
 > [!WARNING]
 > **首次使用请保持「发弹幕」「送礼物」关闭**（默认即关闭），此时 AI 回复仅在本地工作台展示。
@@ -38,7 +44,7 @@
 | 输入源 | 工作方式 | 真实互动（发弹幕 / 送礼） |
 | --- | --- | --- |
 | **后台看直播（推荐）** | 独立无头 Microsoft Edge 静音挂机：每约 3 秒仅截取 `<video>` 画面、解析富文本弹幕（识别主播/房管/舰长、`[SC]`、`[礼物]`、`[上舰]` 与短房号），并通过 WebAudio 零增益节点在**本机扬声器完全不出声**的前提下采集 16kHz PCM 音频；推流卡顿自动恢复。 | ✅ 支持（在独立 Edge 点击「登录 B 站」后生效） |
-| **共享标签页** | 捕获任意浏览器标签页画面与可选音频（可陪看 B 站以外任意平台）；断帧满 **18 秒**暂停实发、满 **30 秒**自动结束共享。 | ✅ 填写 B 站房号时自动挂载后台控件支持；不填房号仅本地回复 |
+| **共享标签页** | 捕获当前浏览器中的 B 站直播标签页画面与可选音频；断帧满 **18 秒**暂停实发、满 **30 秒**自动结束共享。 | ✅ 填写 B 站房号时自动挂载后台控件支持；不填房号仅本地回复 |
 
 - 适配新版 B 站图标式发送按钮、房间弹幕字数上限与限单件礼物；提供游客/验证码检测、弹幕滑窗去重、自回声过滤、礼物重扫、送礼历史与顶部实时运行体检条。
 
@@ -209,7 +215,8 @@ npm.cmd --prefix .deployment/reader ci --ignore-scripts --no-audit --no-fund
 
 ```text
 live-ai-viewer/
-├── README.md                            # 项目首页展示与总览
+├── README.md                            # 项目首页展示与总览（简体中文）
+├── README.en.md                         # 英文版 README（English）
 ├── ROADMAP.md                           # 迈向真正 AI 观众的待办清单与技术方案（CLI+API 双主力）
 ├── 启动工作台.cmd                        # Windows 桌面工作台一键启动入口
 ├── pyproject.toml                       # Python 打包配置、依赖分组与 pytest/ruff 设置

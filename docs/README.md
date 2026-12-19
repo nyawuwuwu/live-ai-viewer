@@ -2,7 +2,7 @@
 
 本目录汇集 **live-ai-viewer** 桌面 AI 观众工作台的上手指南、本地语音模型校验参考、开发验收规范，以及历史阶段归档报告。
 
-- 项目总览与快速开始：[README.md](../README.md)
+- 项目总览与快速开始：[README.md（简体中文）](../README.md) · [README.en.md（English）](../README.en.md)
 - 演进待办与技术方案（CLI + API 双主力，零额外 API 账单优先）：[ROADMAP.md](../ROADMAP.md)
 
 ---
