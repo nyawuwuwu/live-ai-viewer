@@ -742,6 +742,7 @@ class Watch:
                     exact_room=self.exact_room, logged_in=self.logged_in, chat_max_length=self.chat_max_length,
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
                     outputs=outputs, owner_message=receipt,
+                    delivery_room_epoch=self.room_verification_epoch,
                     ready=self.ready(), can_write=self.can_write(), runner=self.runner.snapshot(),
                     sessions=self.session_status(ms), media=ms.public_dict(),
                     capture_epoch=self.capture_epoch if self.source == "share" else "",
@@ -1559,15 +1560,40 @@ class Desktop:
                     or type(data.get("revision")) is not int or data["revision"] != d.revision
                     or type(chat) is not bool or type(gift) is not bool):
                 return _error(409, "stale")
-            if (chat and not d.chat or gift and not d.gift) and not watch.can_write():
+            enabling = (chat and not d.chat) or (gift and not d.gift)
+            if enabling and not watch.can_write():
                 return _error(409, "unavailable")
             scan = gift and not d.gift
+            confirmation = data.get("confirmation")
+            if "confirmation" in data:
+                # An owner is committing a non-persisted draft, not authorizing a
+                # future automatic arm. Fence that confirmation to what they saw.
+                if (not isinstance(confirmation, dict)
+                        or set(confirmation) != {"room", "run", "room_epoch", "budget"}
+                        or type(confirmation.get("room_epoch")) is not int):
+                    return _error(400, "invalid_confirmation")
+                if (not enabling or not watch.owner_messages_available()
+                        or confirmation["room"] != watch.room
+                        or confirmation["run"] != watch.owner_inbox.run
+                        or confirmation["room_epoch"] != watch.room_verification_epoch):
+                    return _error(409, "stale_confirmation")
+                if (not scan and confirmation["budget"] is not None):
+                    return _error(400, "invalid_confirmation")
+                if scan and (watch.pending or (d.gift_history and d.gift_history[-1]["delivery"] == "unknown")):
+                    return _error(409, "gift_review_required")
             if scan:
                 caps = watch.budget()
                 if caps.get("budget_unavailable"):
                     return _error(503, "budget_unavailable")
                 if caps["once"] <= 0 or caps["used"] >= caps["daily"]:
                     return _error(409, "limit")
+                if confirmation is not None:
+                    quoted = confirmation["budget"]
+                    checked = {key: caps[key] for key in ("once", "daily", "used", "day")}
+                    if (not isinstance(quoted, dict) or set(quoted) != set(checked)
+                            or any(type(quoted[k]) is not type(checked[k]) for k in checked)
+                            or quoted != checked):
+                        return _error(409, "stale_budget")
                 d.menu = []
                 d.scanned = False
             d.chat, d.gift = chat, gift

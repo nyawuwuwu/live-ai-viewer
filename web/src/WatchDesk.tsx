@@ -8,6 +8,8 @@ import { captureTab } from './share'
 import { watchTask } from './watchShared'
 import { beginQuickWatch, companionModes, quickStages, watchRoomNumber, QuickStartError,
   type CompanionMode, type QuickStage } from './watchQuickStart'
+import { currentInteractionDraft, toggleInteractionDraft, type DraftContext,
+  type InteractionChannel, type InteractionDraft } from './interactionDraft'
 import './watch.css'
 
 type Source = 'page' | 'share'
@@ -21,6 +23,7 @@ interface State {
   media?: MediaSettingsPublic
   id: string, status: string, source: Source | 'login' | '', allowed: boolean, room: string
   capture_epoch?: string
+  delivery_room_epoch?: number
   owner_message?: OwnerMessageReceipt
   lines: string[], speech?: SpeechRow[], jpeg: string, audio: boolean
   audio_mode?: 'off' | 'api' | 'local', audio_api_status?: string, audio_dropped_ms?: number, audio_rms?: number, last_diff?: number | null
@@ -88,6 +91,8 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     return 'codex'
   })
   const [quickStage, setQuickStage] = useState<QuickStage | null>(null)
+  const [interactionDraft, setInteractionDraft] = useState<InteractionDraft | null>(null)
+  const [startedId, setStartedId] = useState('')
   const quick = useRef<ReturnType<typeof beginQuickWatch> | null>(null)
   const capture = useRef<{id: string, tab: Capture} | null>(null)
   const manualBusy = useRef(false)
@@ -105,6 +110,31 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
   const running = ['starting','waiting','running','stopping'].includes(info?.runner?.phase ?? '')
   const controlsBusy = busy || quickStage !== null
   const ready = Boolean(info?.ready && showRoomInput && !paused && !unavailable)
+  const draftContext: DraftContext = {
+    room: effective === 'page' ? (active ? info?.room || '' : watchRoomNumber(room)) : '',
+    watch: info, startedId, starting: controlsBusy, blocked: paused || unavailable || finished || login,
+  }
+  const visibleDraft = currentInteractionDraft(interactionDraft, draftContext, Date.now())
+  const confirmedSelection = !unavailable && (effective === 'page' ? Boolean(info?.exact_room) : ready)
+  const selectionStatus = !active || login || finished ? '未选择直播'
+    : confirmedSelection ? '已选择' : '已选择 · 等待确认'
+
+  useEffect(() => {
+    if (visibleDraft !== interactionDraft) setInteractionDraft(current => current === interactionDraft ? visibleDraft : current)
+  }, [interactionDraft, visibleDraft])
+  useEffect(() => {
+    if (!interactionDraft) return
+    const timer = window.setTimeout(() => setInteractionDraft(current => current === interactionDraft ? null : current),
+      Math.max(0, interactionDraft.expiresAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [interactionDraft])
+  useEffect(() => { setInteractionDraft(null); setStartedId('') }, [api]);
+
+  function clearInteraction() { setInteractionDraft(null) }
+  function abandonWatchIntent() { clearInteraction(); setStartedId('') }
+  function prepareInteraction(channel: InteractionChannel) {
+    setInteractionDraft(old => toggleInteractionDraft(old, draftContext, channel, Date.now()))
+  }
   const reason = unavailable ? '工作台连接中断，正在重连。'
     : paused ? '工作台已暂停，请先恢复。'
     : !info ? '正在连接工作台…'
@@ -202,6 +232,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     await api.post('/v1/watch/stop', {id})
   }
   function launch(kind: 'codex'|'agy'|'api'|'stop') {
+    if (kind === 'stop') clearInteraction()
     void run(async () => {
       await api.post('/v1/watch/client', {id:info?.id, kind})
     })
@@ -221,6 +252,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     })
   }
   async function start(mode: Source | 'login') {
+    if (mode !== 'page') abandonWatchIntent()
     let tab: Capture | undefined
     let id = ''
     let ended = false
@@ -244,7 +276,10 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
       if (!alive.current || ended) { await stop(id); return }
       // A GET that began before this POST must not tear down the new capture.
       ++serial.current
-      if (mode === 'page') rememberRoom(watchRoomNumber(room))
+      if (mode === 'page') {
+        setStartedId(id)
+        rememberRoom(watchRoomNumber(room))
+      }
       if (tab) {
         capture.current = {id, tab}
         tab.setEpoch(result.capture_epoch ?? '')
@@ -286,6 +321,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     try { localStorage.setItem('watch-room', number) } catch { /* optional */ }
   }
   function chooseEngine(kind: CompanionMode) {
+    if (engine !== kind) clearInteraction()
     setEngine(kind)
     try { localStorage.setItem('watch-launch-kind', kind) } catch { /* optional */ }
   }
@@ -298,7 +334,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
     setQuickStage('opening')
     const job = beginQuickWatch(api, {room: number, kind: engine}, stage => {
       if (alive.current) setQuickStage(stage)
-    })
+    }, {onWatchStarted: id => { if (alive.current) setStartedId(id) }})
     quick.current = job
     void job.done.catch(error => {
       if (alive.current && quick.current === job) setError(error instanceof QuickStartError
@@ -353,7 +389,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
         <h2>{paused ? '已暂停' : '工作台安全控制'}</h2>
         <button type="button" className={'button compact ' + (paused ? '' : 'danger')} disabled={busy || unavailable}
           onClick={() => void run(async () => {
-            if (!paused) quick.current?.cancel()
+            if (!paused) { abandonWatchIntent(); quick.current?.cancel() }
             await api.post(paused ? '/v1/safety/resume' : '/v1/safety/pause')
             onRefresh()
           })}>{paused ? '恢复工作台' : '暂停工作台'}</button>
@@ -365,17 +401,21 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
         {quickStage && <div className="card section-header">
           <p role="status">{quickStages[quickStage]}</p>
           <button type="button" className="button danger compact" disabled={quickStage === 'cancelling'}
-            onClick={() => quick.current?.cancel()}>停止启动并结束观看</button>
+            onClick={() => { abandonWatchIntent(); quick.current?.cancel() }}>停止启动并结束观看</button>
         </div>}
         <article className="card">
           {!active ? <form id={sourceForm} ref={form} className="watch-form" autoComplete="off"
             onSubmit={e => { e.preventDefault(); if (source === 'page') startTogether(); else void run(() => start(source)) }}>
             <div className="watch-switch">{inputs.map(([id, label]) =>
               <button type="button" key={id} aria-pressed={source === id} disabled={controlsBusy}
-                onClick={() => {choose(id); setError('')}}>{label}</button>)}</div>
+                onClick={() => { if (source !== id) abandonWatchIntent(); choose(id); setError('') }}>{label}</button>)}</div>
             <div className="field">
               <label htmlFor="watch-room">{source === 'share' ? '另读 B 站房间弹幕（可选：房间号或链接）' : 'B 站直播间号或链接'}</label>
-              <input id="watch-room" value={source === 'share' ? shareRoom : room} onChange={e => (source === 'share' ? setShareRoom : setRoom)(e.target.value)}
+              <input id="watch-room" value={source === 'share' ? shareRoom : room} onChange={e => {
+                  const next = e.target.value
+                  if (source === 'share') setShareRoom(next)
+                  else { if (watchRoomNumber(next) !== watchRoomNumber(room)) abandonWatchIntent(); setRoom(next) }
+                }}
                 required={source !== 'share'} maxLength={2048} disabled={controlsBusy}
                 placeholder={source === 'share' ? '可选：读取指定房间的弹幕，不会发送' : '房间号或 https://live.bilibili.com/…'} />
             </div>
@@ -390,7 +430,7 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
           </form> : <>
             <div className="section-header">
               <h2>{login ? '独立浏览器登录' : effective === 'share' ? (info?.room ? '标签页共享 · 另读弹幕 ' + info.room : '标签页共享') : '房间 ' + info?.room}</h2>
-              {!quickStage && <button type="button" className="button danger compact" disabled={busy || !info?.id} onClick={() => void run(() => stop(info?.id ?? ''))}>
+              {!quickStage && <button type="button" className="button danger compact" disabled={busy || !info?.id} onClick={() => { abandonWatchIntent(); void run(() => stop(info?.id ?? '')) }}>
                 {finished ? '返回' : login ? '关闭登录窗口' : '停止观看'}</button>}
             </div>
             <p className={finished && info?.status !== 'closed' ? 'notice error' : 'muted'}>{login && !finished ? '请在登录窗口操作。' : messages[info?.status || '']}</p>
@@ -440,17 +480,22 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
             onResetSession={resetSession} reason={launchReason} />
           {!running && !quickStage && (ready || granted) && <div className="actions"><button type="button" className={'button compact ' + (granted ? 'danger' : 'secondary')}
             disabled={busy}
-            onClick={() => void run(async () => {await api.post('/v1/watch/access', {id:info?.id, allow:!granted})})}>
+            onClick={() => void run(async () => {
+              if (granted) clearInteraction()
+              await api.post('/v1/watch/access', {id:info?.id, allow:!granted})
+            })}>
             {granted ? '撤销陪看' : '允许 Agent 陪看'}</button>
             <small>{granted ? '撤销会关闭互动' : '只授权，稍后再启动'}</small></div>}
-          {!active && !busy && !paused && <div className="actions"><button type="button" className="button compact secondary" onClick={goToSource}>前往选择直播</button></div>}
+          <p className="muted" role="status">{selectionStatus}</p>
           <div className="actions"><small>想用自己的 MCP 客户端？</small>
             <button type="button" className="button secondary compact" onClick={onIntegrations}>前往外部接入</button>
             {info?.external && <button type="button" className="button secondary compact" onClick={()=>void copy(watchTask)}>
               {copied === watchTask ? '已复制' : '复制陪看指令'}</button>}
           </div>
         </article>
-        <DeliveryControls api={api} info={info} refresh={refresh} reason={interactionReason} budgetOnly={budgetOnly} goToSource={goToSource} />
+        <DeliveryControls api={api} info={info} refresh={refresh} reason={interactionReason} budgetOnly={budgetOnly}
+          goToSource={goToSource} draft={visibleDraft} draftContext={draftContext}
+          onPrepare={prepareInteraction} onClearDraft={clearInteraction} />
         <article className="card" hidden={budgetOnly}>
           <div className="section-header"><h2>她的回复</h2><span className="tag">{info?.outputs.chat ? '自动弹幕已开' : '仅本地'}</span></div>
           {!info?.replies.length && <p className="muted">她决定接话时，弹幕和提交状态会出现在这里。</p>}

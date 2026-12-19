@@ -81,12 +81,13 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
     setSelection(id); history.current = []; setError(''); setNotice('')
   }
   function edit(patch:Partial<Persona>) {
-    select('custom')
-    setDraft({...draft,...patch})
+    if (selection !== 'custom') return
+    setDraft(current => ({...current,...patch}))
+    history.current = []; setError(''); setNotice('')
   }
   const validPersona = Boolean(draft.name.trim() && draft.instructions.trim() && utf8Length(draft.instructions)<=4096)
   async function apply() {
-    if (!active || busy || !validPersona) return
+    if (selection !== 'custom' || !active || busy || !validPersona) return
     setBusy(true); setError(''); setNotice('')
     try {
       const saved = await api.put<Active>('/v1/persona',{
@@ -147,27 +148,29 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
     </div>}
     <fieldset disabled={busy || !active} className="tools-fields">
       <div className="tools-pair">
-        <label className="field">试聊人设
-          <select value={selection} onChange={e=>select(e.target.value)}>
-            <option value="active">当前人设 · {active?.name}</option>
-            {!!presets.length && <optgroup label="我的自定义人设">{presets.map(p=>
-              <option key={p.id} value={p.id}>{p.label} · {p.name}</option>)}</optgroup>}
-            <option value="custom">临时微调</option>
-          </select>
-        </label>
-        <label className="field">给她的留言（可选）
+        <div className="field trial-persona">
+          <label className="field">试聊人设
+            <select value={selection} onChange={e=>select(e.target.value)}>
+              <option value="active">当前人设 · {active?.name}</option>
+              {!!presets.length && <optgroup label="我的自定义人设">{presets.map(p=>
+                <option key={p.id} value={p.id}>{p.label} · {p.name}</option>)}</optgroup>}
+              <option value="custom">临时自定义</option>
+            </select>
+          </label>
+          {selection === 'custom' && <div className="field trial-persona-editor">
+            <label className="field">昵称<input value={draft.name} maxLength={128} onChange={e=>edit({name:e.target.value})}/></label>
+            <label className="field">风格与指令（{utf8Length(draft.instructions)} / 4096 字节）
+              <textarea rows={4} value={draft.instructions} onChange={e=>edit({instructions:e.target.value})}/></label>
+            <div className="actions">
+              <button type="button" className="button secondary compact" disabled={!validPersona} onClick={apply}>设为当前正式人设</button>
+              <small>保存会更新正式人设和正在陪看的会话。仅试聊不会保存。</small>
+            </div>
+          </div>}
+        </div>
+        <label className="field">给她的话（可选）
           <input value={note} maxLength={300} onChange={e=>setNote(e.target.value)} placeholder="例如，轻松接梗，不要剧透" />
         </label>
       </div>
-      <details open={selection === 'custom'}><summary>查看或临时微调人设</summary>
-        <label className="field">昵称<input value={draft.name} maxLength={128} onChange={e=>edit({name:e.target.value})}/></label>
-        <label className="field">风格与指令（{utf8Length(draft.instructions)} / 4096 字节）
-          <textarea rows={4} value={draft.instructions} onChange={e=>edit({instructions:e.target.value})}/></label>
-      </details>
-      {selection !== 'active' && <div className="actions">
-        <button type="button" className="button secondary compact" disabled={!validPersona} onClick={apply}>设为当前正式人设</button>
-        <small>会更新真实陪看人设。仅试聊无需保存。</small>
-      </div>}
       <div className="actions scene-list">{scenes.map(scene=>
         <button type="button" key={scene.label} aria-pressed={lines===scene.lines && speech===scene.speech}
           className="button secondary compact" onClick={()=>{setLines(scene.lines);setSpeech(scene.speech)}}>{scene.label}</button>)}</div>

@@ -63,7 +63,9 @@ export function beginQuickWatch(
   api: WatchApi,
   { room, kind }: { room: string; kind: CompanionMode },
   onStage: (stage: QuickStage) => void,
-  { deadlineMs = 45_000, pollMs = 1_200 }: { deadlineMs?: number; pollMs?: number } = {},
+  { deadlineMs = 45_000, pollMs = 1_200, onWatchStarted }: {
+    deadlineMs?: number; pollMs?: number; onWatchStarted?: (id: string) => void
+  } = {},
 ) {
   const wait = new AbortController()
   let id = ''
@@ -95,6 +97,7 @@ export function beginQuickWatch(
       const started = await api.post<{id: string}>('/v1/watch/start', {source: 'page', room})
       id = started.id
       if (cancelled) return
+      onWatchStarted?.(id)
       onStage('waiting')
       timer = globalThis.setTimeout(() => { timedOut = true; wait.abort() }, deadlineMs)
       while (!wait.signal.aborted) {

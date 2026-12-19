@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { confirmedInteractionRequest, type DraftContext, type InteractionChannel,
+  type InteractionDraft } from './interactionDraft';
 import type { OperatorApi } from './api';
 
 export type Outputs = {
@@ -26,6 +28,9 @@ type WatchInfo = {
   allowed: boolean;
   can_write: boolean;
   outputs: Outputs;
+  runner?: { phase: string };
+  external?: boolean;
+  agent_age?: number | null;
 };
 
 type DeliveryControlsProps = {
@@ -35,6 +40,10 @@ type DeliveryControlsProps = {
   reason: string;
   budgetOnly: boolean;
   goToSource: () => void;
+  draft: InteractionDraft | null;
+  draftContext: DraftContext;
+  onPrepare: (channel: InteractionChannel) => void;
+  onClearDraft: () => void;
 };
 
 function batteriesToYuanInput(batteries: number): string {
@@ -74,7 +83,8 @@ function toErrorMessage(err: unknown): string {
   return '操作失败，请稍后重试';
 }
 
-export default function DeliveryControls({ api, info, refresh, reason, budgetOnly, goToSource }: DeliveryControlsProps) {
+export default function DeliveryControls({ api, info, refresh, reason, budgetOnly, goToSource,
+  draft, draftContext, onPrepare, onClearDraft }: DeliveryControlsProps) {
   const o = info?.outputs;
   const serverOnce = o?.once;
   const serverDaily = o?.daily;
@@ -84,6 +94,9 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
 
   const [giftBusy, setGiftBusy] = useState(false);
   const [giftError, setGiftError] = useState('');
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmError, setConfirmError] = useState('');
+  const confirming = useRef(false);
 
   const [limitsBusy, setLimitsBusy] = useState(false);
   const [limitsError, setLimitsError] = useState('');
@@ -122,7 +135,9 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
   const giftOn = o?.gift ?? false;
   const whitelistCount = o?.whitelist?.length ?? 0;
 
-  const pageReady = Boolean(info?.can_write && !reason);
+  const activeAgent = info?.runner?.phase === 'running' ||
+    (info?.external && info.agent_age != null && info.agent_age < 90);
+  const pageReady = Boolean(info?.can_write && activeAgent && !reason);
   const budgetReason = o?.budget_unavailable ? '电池账本暂时无法读取，已停用送礼。恢复后需要手动开启。'
     : limitsDirty ? '请先保存修改后的送礼上限。'
     : !o ? '' : !o.once || !o.daily ? '送礼需先填写并保存两项大于 0 元的上限。'
@@ -131,12 +146,42 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
   const hasGiftBudget = o !== undefined && o.once > 0 && o.daily > o.used;
   const canToggleChat = info !== undefined && (chatOn || pageReady);
   const canToggleGift = info !== undefined && (giftOn || (pageReady && hasGiftBudget));
+  const prepareChat = !chatOn && (!pageReady || Boolean(draft));
+  const prepareGift = !giftOn && (!pageReady || Boolean(draft));
+  const canPrepare = Boolean(draftContext.room && draftContext.watch && !draftContext.blocked &&
+    !['offline', 'verify', 'login', 'stopping'].includes(info?.status ?? ''));
+  const hasConfirm = Boolean(confirmedInteractionRequest(draft, draftContext, Date.now()));
+
+  function prepare(channel: InteractionChannel) {
+    setConfirmError('');
+    onPrepare(channel);
+  }
+
+  async function confirmInteraction() {
+    if (confirming.current || chatBusy || giftBusy || limitsBusy || (draft?.gift && limitsDirty)) return;
+    const request = confirmedInteractionRequest(draft, draftContext, Date.now());
+    if (!request) return;
+    confirming.current = true;
+    setConfirmBusy(true);
+    setConfirmError('');
+    onClearDraft(); // One explicit commitment; do not replay even when the response is lost.
+    try {
+      await api.post('/v1/watch/permissions', request);
+    } catch {
+      setConfirmError('未能确认启用，请查看当前开关状态。');
+    } finally {
+      await refresh();
+      confirming.current = false;
+      setConfirmBusy(false);
+    }
+  }
 
   async function toggleChat(): Promise<void> {
-    if (chatBusy || !info || !canToggleChat) {
+    if (chatBusy || confirming.current || !info || !canToggleChat) {
       return;
     }
     const current = info.outputs;
+    onClearDraft();
     setChatBusy(true);
     setChatError('');
     try {
@@ -159,10 +204,11 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
   }
 
   async function toggleGift(): Promise<void> {
-    if (giftBusy || !info || !canToggleGift) {
+    if (giftBusy || confirming.current || !info || !canToggleGift) {
       return;
     }
     const current = info.outputs;
+    onClearDraft();
     setGiftBusy(true);
     setGiftError('');
     try {
@@ -237,7 +283,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
   }
 
   async function saveLimits(): Promise<void> {
-    if (limitsBusy) {
+    if (limitsBusy || confirming.current) {
       return;
     }
     const once = parseYuanToBatteries(onceInput);
@@ -251,6 +297,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
       return;
     }
     if (once > daily) { setLimitsError('单次上限不能高于每日上限。'); return; }
+    onClearDraft();
     setLimitsBusy(true);
     setLimitsError('');
     try {
@@ -274,11 +321,11 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
     <section className="card" aria-label="互动设置">
       <div className="section-header">
         <h2>互动设置</h2>
-        <span className="tag">{pageReady ? (chatOn || giftOn ? '互动已开' : '可开启') : info?.id ? '仅本地' : '未观看'}</span>
+        <span className="tag">{chatOn || giftOn ? '互动已开' : draft ? '待启用' : pageReady ? '可开启' : info?.id ? '仅本地' : '未观看'}</span>
       </div>
 
       <p className="muted">
-        关闭弹幕时只在本地显示。开启对应开关后，她可自行发言或决定送什么、送几个。送礼会消耗真实电池，不再逐笔询问。
+        送礼开启后会自动扣电池，不逐笔确认。
       </p>
 
       {reason && <p className="notice" id="watch-delivery-reason">{reason}</p>}
@@ -286,20 +333,22 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
       <div className="field">
         <div className="section-header">
           <span>发弹幕</span>
-          <button
+          {prepareChat ? <button type="button" className="button secondary compact"
+            aria-label="预设发弹幕" aria-pressed={draft?.chat ?? false} disabled={!canPrepare || confirmBusy}
+            onClick={() => prepare('chat')}>{draft?.chat ? '待启用' : '预设'}</button> : <button
             type="button"
             role="switch"
             aria-checked={chatOn}
             aria-label="发弹幕"
             aria-describedby={reason ? 'watch-delivery-reason' : undefined}
             className={chatOn ? 'button compact' : 'button secondary compact'}
-            disabled={chatBusy || giftBusy || !canToggleChat}
+            disabled={chatBusy || giftBusy || confirmBusy || !canToggleChat}
             onClick={() => {
               void toggleChat();
             }}
           >
             {chatBusy ? '处理中…' : chatOn ? '已开启' : '已关闭'}
-          </button>
+          </button>}
         </div>
         {chatError ? (
           <div className="notice error" role="alert">
@@ -311,25 +360,27 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
       <div className="field">
         <div className="section-header">
           <span>送礼物</span>
-          <button
+          {prepareGift ? <button type="button" className="button secondary compact"
+            aria-label="预设送礼物" aria-pressed={draft?.gift ?? false} disabled={!canPrepare || confirmBusy}
+            aria-describedby="watch-gift-scope" onClick={() => prepare('gift')}>{draft?.gift ? '待启用' : '预设'}</button> : <button
             type="button"
             role="switch"
             aria-checked={giftOn}
             aria-label="送礼物"
             aria-describedby={['watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason'].filter(Boolean).join(' ')}
             className={giftOn ? 'button compact' : 'button secondary compact'}
-            disabled={giftBusy || chatBusy || !canToggleGift || (!giftOn && (limitsDirty || limitsBusy))}
+            disabled={giftBusy || chatBusy || confirmBusy || !canToggleGift || (!giftOn && (limitsDirty || limitsBusy))}
             onClick={() => {
               void toggleGift();
             }}
           >
             {giftBusy ? '处理中…' : giftOn ? '已开启' : '已关闭'}
-          </button>
+          </button>}
         </div>
         <p className="muted" id="watch-gift-scope">
           {whitelistCount > 0
-            ? "已设白名单：开启后，只可自动送出名单内、在当前房间已核实价格且符合单次和每日上限的礼物。"
-            : "白名单为空表示不限制礼物种类。开启后，AI 可从当前房间所有已识别且已核价的礼物中选择，在单次和每日上限内自动送出。要禁止送礼，请保持开关关闭。"}
+            ? "仅选白名单内已核价礼物。"
+            : "白名单为空表示不限制礼物种类，只选已核价礼物。"}
         </p>
         {giftError ? (
           <div className="notice error" role="alert">
@@ -339,6 +390,19 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
       </div>
 
       {budgetReason && <p className="muted" id="watch-gift-reason">{budgetReason}</p>}
+      {draft && <div className="field">
+        <p className="muted">房间 {draft.room} · {draft.chat && draft.gift ? '弹幕和送礼' : draft.chat ? '弹幕' : '送礼'}待启用
+          {draft.gift && o && hasGiftBudget ? ' · 单次 ' + formatYuan(o.once) + '，今日剩余 ' + formatYuan(o.daily - o.used) : ''}</p>
+        {!hasConfirm && <small>{draft.gift && o?.gift_history?.at(-1)?.delivery === 'unknown'
+          ? '上一笔送礼结果待核对。' : draft.gift && !hasGiftBudget ? '请先保存送礼上限。' : '房间确认、已登录且观众启动后可启用。'}</small>}
+        <div className="actions">
+          <button className="button compact" type="button" disabled={!hasConfirm || confirmBusy || chatBusy || giftBusy ||
+            limitsBusy || Boolean(draft.gift && limitsDirty)} onClick={() => void confirmInteraction()}>启用本场选择</button>
+          <button className="button secondary compact" type="button" onClick={onClearDraft}>取消预设</button>
+        </div>
+      </div>}
+      {confirmBusy && <p role="status">正在启用…</p>}
+      {confirmError && <p className="notice error" role="alert">{confirmError}</p>}
 
       {o?.gift ? (
         <div className="field">
