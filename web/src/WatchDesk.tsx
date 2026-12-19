@@ -261,6 +261,8 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
       : info?.audio && ['agy', 'codex', 'api'].includes(info?.runner?.kind || '')
         ? '含音频（当前客户端需用听声 API）'
         : (info?.audio ? '含音频' : '无音频')
+  const audioMode = info?.media?.audio_mode ?? info?.audio_mode ?? preflight?.audio_mode
+  const audioReady = audioMode === 'api' && (info?.media?.audio_ready ?? preflight?.audio_ready)
   const apiReady = info?.media
     ? Boolean(
         info.media.llm_api_model
@@ -294,8 +296,8 @@ export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, on
       <span className={'tag ' + (apiReady ? 'positive' : '')}>
         对话 API：{apiReady ? (info?.media?.llm_api_model || preflight.llm_api_model || '已配置') : '未配置'}
       </span>
-      <span className={'tag ' + (preflight.audio_ready ? 'positive' : '')}>
-        听声：{preflight.audio_ready ? '已配置' : preflight.audio_mode === 'off' ? '已关闭' : '未配转写'}
+      <span className={'tag ' + (audioReady ? 'positive' : '')}>
+        听声：{audioReady ? '已配置' : audioMode === 'off' ? '已关闭' : '未配转写'}
       </span>
       {active && !login && (effective === 'page' || (effective === 'share' && Boolean(info?.room))) && (
         <span className={'tag ' + (info?.logged_in === false ? '' : 'positive')}>

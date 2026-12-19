@@ -240,8 +240,13 @@ class MediaSettings:
             local_asr_device=self.local_asr_device,
         )
 
+    @property
+    def audio_ready(self) -> bool:
+        return self.audio_mode == "api" and audio_api_configured(self)
+
     def public_dict(self) -> dict[str, object]:
         data = asdict(self)
+        data["audio_ready"] = self.audio_ready
         key = str(data.pop("audio_api_key", ""))
         data["audio_api_has_key"] = bool(key)
         data["audio_api_key_hint"] = mask_key(key)

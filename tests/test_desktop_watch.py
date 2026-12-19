@@ -371,6 +371,22 @@ async def test_share_mode_writer_and_media_http_routes(tmp_path, monkeypatch):
             assert r_test.status_code == 200
             assert r_test.json() == {"ok": True, "status": "ok", "sample": "测试通过"}
 
+            for change, expected in [
+                ({}, True),
+                ({"audio_mode": "off"}, False),
+                ({"audio_mode": "api", "clear_audio_api_key": True}, False),
+                ({"audio_api_base_url": "http://127.0.0.1:8000/v1"}, True),
+                ({"audio_mode": "direct"}, False),
+            ]:
+                if change:
+                    saved = await client.post("/v1/watch/media", headers=headers, json=change)
+                    assert saved.status_code == 200
+                state = (await client.get("/v1/watch/state", headers=headers)).json()
+                check = (await client.get("/v1/watch/preflight", headers=headers)).json()
+                assert state["media"]["audio_ready"] is check["audio_ready"] is expected
+                assert state["media"]["audio_mode"] == check["audio_mode"]
+                assert "audio_api_key" not in state["media"]
+
         await w.stop(ident)
     finally:
         service.close()

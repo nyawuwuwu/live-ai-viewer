@@ -22,6 +22,7 @@ export interface MediaSettingsPublic {
   image_slow_sec: number;
   frame_diff_threshold: number;
   audio_mode: AudioMode;
+  audio_ready: boolean;
   audio_interval_sec: number;
   audio_silence_rms: number;
   reply_cooldown_sec: number;

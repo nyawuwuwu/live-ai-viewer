@@ -35,7 +35,6 @@ from .watch_media import (
     KeyDestinationChanged,
     MediaSettings,
     MediaSettingsStore,
-    audio_api_configured,
     concat_wavs,
     decode_thumb,
     llm_api_configured,
@@ -1298,7 +1297,6 @@ class Desktop:
             has_node = bool(shutil.which("node.exe"))
             has_playwright = (self.root / ".deployment/reader/node_modules/playwright-core").is_dir()
             ms = watch.media.get()
-            audio_ready = ms.audio_mode == "api" and audio_api_configured(ms)
             return _bounded_json({
                 "node": has_node,
                 "playwright": has_playwright,
@@ -1306,7 +1304,7 @@ class Desktop:
                 "codex": bool(installed_cli("codex")),
                 "agy": bool(installed_cli("agy")),
                 "audio_mode": ms.audio_mode,
-                "audio_ready": audio_ready,
+                "audio_ready": ms.audio_ready,
                 "llm_api_ready": llm_api_configured(ms),
                 "llm_api_model": ms.llm_api_model,
             })
