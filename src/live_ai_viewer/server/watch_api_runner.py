@@ -620,7 +620,7 @@ async def run_api_companion(
             status = view.get("status", "")
             if identity[1] == "page" and (
                 status in RECOVERABLE_PAGE_STATES
-                or (status in {"playing", "chat_only"} and not watch.exact_room)
+                or (status in {"playing", "chat_only"} and (not watch.exact_room or not watch.ready()))
             ):
                 companion.phase = "waiting"
                 companion.detail = "直播画面暂时中断，等待当前房间恢复；不会自动开启发送。"
@@ -629,6 +629,13 @@ async def run_api_companion(
                 # Never process a stale observation from before buffering. Poll
                 # again for a fresh turn in the verified original room.
                 companion.detail = f"已恢复当前房间，等待模型（{model_label}）处理新输入…"
+                continue
+            if identity[1] == "share" and (not watch.ready() or watch.waiting_for_share_frame):
+                if watch.share_expired(time.monotonic()):
+                    return "done", "共享画面已停止，本轮陪看结束。"
+                if companion.phase == "running":
+                    companion.phase = "waiting"
+                    companion.detail = "等待共享标签页的新画面…"
                 continue
             if status not in {"playing", "connected", "chat_only"}:
                 return "done", "本轮已结束。"
@@ -691,7 +698,8 @@ async def run_api_companion(
                 return problem
             turn = str(view["turn"])
             if (watch.history_scope() != scope or watch.room_verification_epoch != observation_epoch
-                    or turn not in watch.turns or not watch.ready()):
+                    or turn not in watch.turns or not watch.ready()
+                    or watch.waiting_for_share_frame or watch.waiting_for_page_input):
                 continue
 
             if api_status == "auth_error":

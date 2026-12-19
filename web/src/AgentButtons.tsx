@@ -17,6 +17,7 @@ export interface SessionFlags {
 
 export interface AgentButtonsProps {
   runner: RunnerState;
+  activeWatch?: boolean;
   allowed: boolean;
   ready: boolean;
   busy: boolean;
@@ -52,6 +53,7 @@ const ACTIVE_PHASES = new Set(["starting", "waiting", "running", "stopping"]);
 export default function AgentButtons(props: AgentButtonsProps) {
   const {
     runner,
+    activeWatch,
     allowed,
     ready,
     busy,
@@ -76,23 +78,21 @@ export default function AgentButtons(props: AgentButtonsProps) {
     : "";
   const statusText = (kindLabel ? `${kindLabel} · ${phaseLabel}` : phaseLabel) + sessionLabel;
 
-  const reusableClients: string[] = [];
-  if (sessions?.codex) reusableClients.push("Codex");
-  if (sessions?.agy) reusableClients.push("反重力");
-  if (sessions?.api) reusableClients.push("自定义 API");
-
+  const hasSavedSession = Boolean(sessions?.[selectedKind]);
+  const canResetSession = Boolean(
+    activeWatch && !isActive && hasSavedSession && onResetSession,
+  );
   const hasApiReady = Boolean(apiReady);
   const selectedLabel = companionModes.find(([id]) => id === selectedKind)?.[1] ?? "Codex CLI";
   const launchBlocked = disabled || (selectedKind === "api" && !hasApiReady);
 
   return (
-    <div>
+    <div className="watch-agent-body">
       {!isActive && (
         <div
           className="watch-switch"
           role="group"
           aria-label="选择启动方式"
-          style={{ marginBottom: "0.75rem" }}
         >
           {companionModes.map(([mode, label]) => (
             <button
@@ -134,43 +134,47 @@ export default function AgentButtons(props: AgentButtonsProps) {
           >
             {allowed ? `启动 ${selectedLabel}` : `允许并启动 ${selectedLabel}`}
           </button>
-          {onSettings && (
-            <button
-              type="button"
-              className="button secondary"
-              disabled={busy}
-              onClick={onSettings}
-            >
-              模型与感知设置
-            </button>
-          )}
         </div>
       )}
 
       {!isActive && selectedKind === "api" && !hasApiReady && (
-        <p className="muted">请先进入「模型与感知」配置自定义 API 的模型名称与密钥。</p>
-      )}
-
-      {(isActive || phase === "done" || phase === "error" || detail) && (
-        <div role="status" className={phase === "error" ? "notice error" : "notice"}>
-          <div>{statusText}</div>
-          {detail && <div className="muted">{detail}</div>}
-        </div>
-      )}
-
-      {!isActive && reusableClients.length > 0 && (
-        <div className="actions">
-          <small>下次默认复用会话：{reusableClients.join(" / ")}</small>
-          {onResetSession && (
+        <div className="notice actions">
+          <span>尚未配置自定义 API 模型与密钥。</span>
+          {onSettings && (
             <button
               type="button"
               className="button compact secondary"
               disabled={busy}
-              onClick={onResetSession}
+              onClick={onSettings}
             >
-              新开会话
+              前往配置 API
             </button>
           )}
+        </div>
+      )}
+
+      {(isActive || phase === "done" || phase === "error" || detail) && (
+        <div role="status" className={phase === "error" ? "notice error" : "notice"}>
+          <div><strong>{statusText}</strong></div>
+          {detail && <div className="muted">{detail}</div>}
+        </div>
+      )}
+
+      {canResetSession && (
+        <div className="actions">
+          <small>
+            {selectedKind === "api"
+              ? "该房间已有直连 API 对话记忆，下次将自动续接。"
+              : `该房间已有 ${selectedLabel} 上次会话，下次启动将默认复用。`}
+          </small>
+          <button
+            type="button"
+            className="button compact secondary"
+            disabled={busy}
+            onClick={onResetSession}
+          >
+            清除并新开会话
+          </button>
         </div>
       )}
 
@@ -178,9 +182,13 @@ export default function AgentButtons(props: AgentButtonsProps) {
         <div className="notice" role="status">{reason}</div>
       )}
 
-      <p className="muted">
-        直连 API 只续接同一已核验房间和同一服务的会话；共享标签页和每次单独启动 CLI 都从新会话开始。模型与 API 参数可在「模型与感知」调整。
-      </p>
+      {!isActive && (
+        <p className="muted">
+          {selectedKind === "api"
+            ? "直连 API 按已核验房间记忆上下文；共享标签页每次重新开始。"
+            : "默认按已核验房间复用上次 CLI 会话（共享标签页每次新开）；模型与思考深度可在左侧「模型与感知」调整。"}
+        </p>
+      )}
     </div>
   );
 }

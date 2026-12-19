@@ -1,8 +1,12 @@
 .watch { max-width:1280px; margin:0 auto; }
 .watch [hidden] { display:none !important; }
-.watch.watch-budget { max-width:750px; }
+.watch.watch-budget { max-width:920px; }
 .watch-budget .watch-columns { grid-template-columns:minmax(0,1fr); }
 .watch .watch-safety { margin-bottom:1rem; }
+.watch-preflight { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem; margin-bottom:1rem; }
+.watch-agent-meta { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+.watch-agent-body { display:grid; gap:.75rem; margin-top:.65rem; }
+.watch-agent-body .actions, .watch-agent-body .notice { margin:0; }
 .watch .watch-launch .button { flex:1 1 9rem; padding-inline:.65rem; font-size:.87rem; }
 .watch .watch-agent details { margin-top:.75rem; }
 .watch .notice#watch-delivery-reason { margin-bottom:0; }
@@ -44,3 +48,5 @@
 .watch-owner-message-row input { min-width:0; flex:1; }
 .watch-owner-message-row button { flex:none; white-space:nowrap; }
 .watch .watch-owner-message [role=status], .watch .watch-owner-message [role=alert] { margin:0; }
+.watch-owner-history { display:grid; gap:.2rem; font-size:.82rem; color:var(--muted); line-height:1.5; }
+.watch-owner-history div:first-child { color:var(--ink); }

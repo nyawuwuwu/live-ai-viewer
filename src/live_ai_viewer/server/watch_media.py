@@ -188,7 +188,7 @@ class MediaSettings:
     codex_model: str = ""
     codex_effort: str = ""
     agy_model: str = "gemini-4-hydrogen-high"
-    agy_effort: str = "high"
+    agy_effort: str = ""
     llm_api_provider: str = "openai_chat"
     llm_api_base_url: str = ""
     llm_api_model: str = ""

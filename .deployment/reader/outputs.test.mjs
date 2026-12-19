@@ -536,6 +536,132 @@ try {
     await modernPage.close().catch(() => {});
   }
 
+  // Verify real 2026 Bilibili Live mouse-in DOM: .gift-label hides on hover, inline button says "投喂1个"
+  // inside .user-click-send-area, and .gift-sender-panel provides custom-feed-input + custom-feed-button.
+  const b2026Page = await browser.newPage();
+  const B2026_URL = 'https://live.bilibili.com/32110779';
+  const B2026_HTML = `<!doctype html><html lang="zh-CN"><body>
+    <style>
+      #gift-control-vm { position: relative; padding-top: 100px; }
+      .gift-item { width: 78px; height: 84px; display: inline-block; position: relative; border: 1px solid #ccc; margin: 4px; vertical-align: top; }
+      .gift-item .bottom-btn-section { display: none; }
+      .gift-item.mouse-in .info { display: none; }
+      .gift-item.mouse-in .hover-price { display: block; }
+      .gift-item .hover-price { display: none; }
+      .gift-item.mouse-in .bottom-btn-section { display: block; }
+      .gift-sender-panel { display: none; position: absolute; top: 8px; left: 10px; width: 240px; padding: 8px; border: 1px solid #999; background: #fff; }
+      .gift-sender-panel.open { display: block; }
+      .user-click-send-area, .custom-feed-button { cursor: pointer; display: inline-block; padding: 2px 6px; background: #fb7299; color: #fff; }
+    </style>
+    <div id="gift-control-vm">
+      <div class="gift-sender-panel" id="sender-panel">
+        <form name="gift-sender-form">
+          <div class="feed-items-container">
+            <span>10个</span><span>100个</span>
+            <input class="custom-feed-input" placeholder="自定义" />
+            <div class="custom-feed-button">投喂</div>
+          </div>
+        </form>
+      </div>
+      <div class="gift-list">
+        <div class="gift-item gift-id-36333 normal buy" data-name="才艺盲盒" data-unit="250" data-panel="1">
+          <div class="info"><p class="gift-label">才艺盲盒</p><div class="panel-price">250电池</div></div>
+          <div class="hover-price panel-price">250电池</div>
+          <div class="bottom-btn-section"><div class="user-click-send-area"><div class="user-click-send-text">投喂1个</div></div></div>
+        </div>
+        <div class="gift-item gift-id-33988 normal buy" data-name="人气票" data-unit="1" data-panel="1">
+          <div class="info"><p class="gift-label">人气票</p><div class="panel-price">1电池</div></div>
+          <div class="hover-price panel-price">1电池</div>
+          <div class="bottom-btn-section"><div class="user-click-send-area"><div class="user-click-send-text">投喂1个</div></div></div>
+        </div>
+        <div class="gift-item gift-id-31164 normal buy" data-name="粉丝团灯牌" data-unit="1" data-panel="0">
+          <div class="info"><p class="gift-label">粉丝团灯牌</p><div class="panel-price">1电池</div></div>
+          <div class="hover-price panel-price">1电池</div>
+          <div class="bottom-btn-section"><div class="user-click-send-area"><div class="user-click-send-text">投喂1个</div></div></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      window.__b2026 = { sent: [] };
+      const panel = document.getElementById('sender-panel');
+      const customInput = panel.querySelector('.custom-feed-input');
+      const customBtn = panel.querySelector('.custom-feed-button');
+      let activeGift = null;
+      document.querySelectorAll('.gift-item').forEach(el => {
+        el.addEventListener('mouseenter', () => {
+          document.querySelectorAll('.gift-item').forEach(x => x.classList.remove('mouse-in'));
+          el.classList.add('mouse-in');
+          activeGift = el;
+          customInput.value = '';
+          panel.classList.toggle('open', el.dataset.panel === '1');
+        });
+        el.addEventListener('mouseleave', () => {
+          el.classList.remove('mouse-in');
+        });
+        el.querySelector('.user-click-send-area').addEventListener('click', () => {
+          window.__b2026.sent.push({ via: 'tile', name: el.dataset.name, qty: 1 });
+        });
+      });
+      // Focusing custom-feed-input removes mouse-in from the tile (restoring .gift-label) while keeping panel open.
+      customInput.addEventListener('focus', () => {
+        document.querySelectorAll('.gift-item').forEach(x => x.classList.remove('mouse-in'));
+      });
+      customBtn.addEventListener('click', () => {
+        if (!activeGift) return;
+        window.__b2026.sent.push({ via: 'panel', name: activeGift.dataset.name, qty: Number(customInput.value) });
+      });
+      window.__swapTileUnit = (cls, unitText) => {
+        const el = document.querySelector('.' + cls);
+        el.querySelectorAll('.panel-price').forEach(p => { p.textContent = unitText; });
+      };
+    </script>
+  </body></html>`;
+  try {
+    await b2026Page.route('**/*', async (route) => {
+      const req = route.request();
+      if (req.url() === B2026_URL && req.resourceType() === 'document') {
+        await route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: B2026_HTML });
+        return;
+      }
+      await route.abort();
+    });
+    await b2026Page.goto(B2026_URL, { waitUntil: 'load' });
+    const b2026Offers = await scan(b2026Page, () => true);
+    assert.deepEqual(b2026Offers, [
+      { name: '人气票', unit: 1, supportsQty: true, mode: 'tile-panel', index: 1, giftId: '33988' },
+      { name: '粉丝团灯牌', unit: 1, supportsQty: false, mode: 'tile', index: 2, giftId: '31164' },
+    ]);
+
+    // Quantity 1 on tile-panel clicks inline "投喂1个" directly
+    assert.equal(await deliver(b2026Page, {
+      kind: 'gift', name: '人气票', unit: 1, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers), 'submitted');
+    // Quantity 3 on tile-panel fills custom-feed-input and clicks custom-feed-button
+    assert.equal(await deliver(b2026Page, {
+      kind: 'gift', name: '人气票', unit: 1, quantity: 3, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers), 'submitted');
+    // Single-only tile allows 1 and blocks 2
+    assert.equal(await deliver(b2026Page, {
+      kind: 'gift', name: '粉丝团灯牌', unit: 1, quantity: 2, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers), 'blocked');
+    assert.equal(await deliver(b2026Page, {
+      kind: 'gift', name: '粉丝团灯牌', unit: 1, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers), 'submitted');
+    // Price drift blocks delivery
+    await b2026Page.evaluate(() => window.__swapTileUnit('gift-id-33988', '10电池'));
+    assert.equal(await deliver(b2026Page, {
+      kind: 'gift', name: '人气票', unit: 1, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers), 'blocked');
+    const bState = await b2026Page.evaluate(() => window.__b2026);
+    assert.deepEqual(bState.sent, [
+      { via: 'tile', name: '人气票', qty: 1 },
+      { via: 'panel', name: '人气票', qty: 3 },
+      { via: 'tile', name: '粉丝团灯牌', qty: 1 },
+    ]);
+  } finally {
+    await b2026Page.close().catch(() => {});
+  }
+
   console.log('outputs.test.mjs 测试成功');
 } finally {
   if (page) {

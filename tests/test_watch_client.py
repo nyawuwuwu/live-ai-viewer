@@ -97,12 +97,21 @@ async def test_launch_revoke_and_filter_secrets(tmp_path, monkeypatch, kind):
 
 def test_prepare_agy_settings_hardens_deny_without_blocking_frame(tmp_path, monkeypatch):
     import json
+    from pathlib import Path
 
     (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".runtime" / "data").mkdir(parents=True, exist_ok=True)
     base = tmp_path / ".deployment" / "agy-companion-settings.json"
+    # Even if a legacy base file includes the unsupported top-level "tools" key,
+    # generated runtime settings must emit only valid "permissions".
     base.write_text(
-        json.dumps({"permissions": {"allow": ["mcp(live_companion/watch_live)"], "deny": ["write_file(*)"]}}),
+        json.dumps({
+            "tools": {
+                "allowed": ["mcp(live_companion/watch_live)"],
+                "exclude": ["run_shell_command"],
+            },
+            "permissions": {"allow": ["mcp(live_companion/watch_live)"], "deny": ["write_file(*)"]},
+        }),
         encoding="utf-8",
     )
     monkeypatch.setattr(companion, "assert_private_state_path", lambda *_a, **_kw: None)
@@ -110,15 +119,30 @@ def test_prepare_agy_settings_hardens_deny_without_blocking_frame(tmp_path, monk
     out_path = companion._prepare_agy_settings(tmp_path, base)
     assert out_path == tmp_path / ".runtime" / "data" / "agy-companion-settings.json"
     cfg = json.loads(out_path.read_text(encoding="utf-8"))
+    assert set(cfg) == {"permissions"}
     perms = cfg["permissions"]
     frame_norm = str((tmp_path / "陪看助手" / ".live-frame.jpg").resolve()).replace("\\", "/")
+    assert "mcp(live_companion/watch_live)" in perms["allow"]
+    assert "mcp(live_companion/reply_to_live)" in perms["allow"]
+    assert "mcp(live_companion/gift_to_live)" in perms["allow"]
     assert f"read_file({frame_norm})" in perms["allow"]
     assert "write_file(*)" in perms["deny"]
+    assert "command(*)" in perms["deny"]
     assert "run_command(*)" in perms["deny"]
     runtime_norm = str((tmp_path / ".runtime").resolve()).replace("\\", "/")
     assert f"read_file({runtime_norm})" in perms["deny"]
     companion_norm = str((tmp_path / "陪看助手").resolve()).replace("\\", "/")
     assert f"read_file({companion_norm})" not in perms["deny"]
+
+    repo_settings = Path(__file__).resolve().parents[1] / ".deployment" / "agy-companion-settings.json"
+    repo_cfg = json.loads(repo_settings.read_text(encoding="utf-8"))
+    assert set(repo_cfg) == {"permissions"}
+    assert {
+        "mcp(live_companion/watch_live)",
+        "mcp(live_companion/reply_to_live)",
+        "mcp(live_companion/gift_to_live)",
+    }.issubset(set(repo_cfg["permissions"]["allow"]))
+    assert {"write_file(*)", "command(*)"}.issubset(set(repo_cfg["permissions"]["deny"]))
 
 
 def test_sync_workspace_mcp_configs_uses_runtime_paths(tmp_path):
@@ -189,7 +213,7 @@ async def test_hidden_client_on_line_before_truncation(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["codex", "agy"])
-async def test_cli_resumes_only_within_current_launch(tmp_path, monkeypatch, kind):
+async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path, monkeypatch, kind):
     (tmp_path / ".runtime" / "data").mkdir(parents=True)
     (tmp_path / ".deployment").mkdir()
     (tmp_path / ".deployment" / "agy-companion-settings.json").write_text(
@@ -208,8 +232,6 @@ async def test_cli_resumes_only_within_current_launch(tmp_path, monkeypatch, kin
     w.ingest({"status": "playing", "exactRoom": True, "lines": ["开播了"]})
     w.authorize(True)
 
-    legacy = SessionStore(tmp_path)
-    legacy.set(kind, "room:42", "legacy-session-12345")
     sid = "active-session-12345"
     init_line = (
         f'{{"type":"thread.started","thread_id":"{sid}"}}'.encode("utf-8")
@@ -228,7 +250,7 @@ async def test_cli_resumes_only_within_current_launch(tmp_path, monkeypatch, kin
         if on_line is not None:
             on_line(init_line)
         w.last_read = time.monotonic()
-        if len(runs) >= 2:
+        if len(runs) in (2, 3, 4):
             w.ingest({"status": "offline"})
         return 0, b""
 
@@ -237,19 +259,31 @@ async def test_cli_resumes_only_within_current_launch(tmp_path, monkeypatch, kin
     await asyncio.wait_for(w.runner.task, 4)
     assert w.runner.phase == "done"
     assert len(runs) == 2
-    assert "legacy-session-12345" not in runs[0]
     assert sid not in runs[0] and sid in runs[1]
-    assert reader_epochs[0] == reader_epochs[1]  # Same continuously authorized run.
-    assert w.snapshot()["sessions"][kind] is False
+    assert reader_epochs[0] == reader_epochs[1]
+    assert SessionStore(tmp_path).get(kind, "room:42") == sid
 
+    # Re-launching for the same verified room defaults to resuming the persisted session.
     w.ingest({"status": "playing", "exactRoom": True, "lines": ["又开播了"]})
+    assert w.snapshot()["sessions"][kind] is True
     w.authorize(True)
     w.runner.launch(kind, w)
     w.ingest({"status": "playing", "exactRoom": True, "lines": ["重启后的新输入"]})
-    await asyncio.wait_for(w.runner.task, 1)
+    await asyncio.wait_for(w.runner.task, 2)
     assert len(runs) == 3
-    assert sid not in runs[2] and reader_epochs[2] != reader_epochs[1]
-    assert legacy.get(kind, "room:42") == "legacy-session-12345"
+    assert sid in runs[2] and reader_epochs[2] != reader_epochs[1]
+
+    # Explicitly clearing the saved session starts a fresh conversation.
+    w.ingest({"status": "playing", "exactRoom": True, "lines": ["清会话前"]})
+    assert w.snapshot()["sessions"][kind] is True
+    assert w.runner.sessions.clear("room:42", kind) is True
+    assert w.snapshot()["sessions"][kind] is False
+    w.authorize(True)
+    w.runner.launch(kind, w)
+    w.ingest({"status": "playing", "exactRoom": True, "lines": ["新会话输入"]})
+    await asyncio.wait_for(w.runner.task, 2)
+    assert len(runs) == 4
+    assert sid not in runs[3]
     await w.stop()
 
 

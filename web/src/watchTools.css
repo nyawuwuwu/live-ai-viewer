@@ -1,12 +1,24 @@
 .watch-tools { display:grid; gap:1rem; max-width:1080px; margin:0 auto; overflow-wrap:anywhere; }
-.watch-tools h1 { font-size:1.8rem; font-weight:750; }
-.watch-tools h3 { font-size:1rem; font-weight:650; }
+.watch-tools-form { display:grid; gap:1rem; }
+.watch-tools h1 { font-size:1.82rem; font-weight:750; margin-top:.2rem; line-height:1.25; }
+.watch-tools h3 { font-size:.96rem; font-weight:700; }
 .watch-tools .card, .watch-tools .tools-fields { min-width:0; display:grid; gap:.9rem; }
+.watch-tools fieldset.tools-fields { border:0; margin:0; padding:0; }
 .watch-tools :is(.section-header,.field,.notice,.actions) { margin:0; }
 .watch-tools .section-header { flex-wrap:wrap; gap:.5rem; }
 .watch-tools :is(small,.muted) { color:var(--muted); font-size:.87rem; line-height:1.6; }
 .watch-tools .notice { font-size:.89rem; }
-.watch-tools .tools-pair, .watch-tools .metric-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; }
+.watch-tools .tools-pair, .watch-tools .metric-grid, .watch-tools .settings-subgrid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.9rem; }
+.watch-tools .form-grid-3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; }
+.watch-tools .settings-subcard { display:grid; gap:.75rem; align-content:start; padding:.9rem; border-radius:.8rem; background:#f7f9f2; border:1px solid var(--stroke); min-width:0; }
+.watch-tools .check-row { display:flex; align-items:flex-start; gap:.5rem; font-size:.88rem; color:var(--ink); cursor:pointer; }
+.watch-tools .check-row input { margin-top:.25rem; flex:none; accent-color:var(--forest); }
+.watch-tools .sticky-save-bar { background:var(--surface); }
+.watch-tools .sticky-save-bar.dirty { border-color:#8fb18c; background:#f7faf3; }
+.watch-tools .persona-subsection { display:grid; gap:.75rem; padding-bottom:.85rem; border-bottom:1px solid var(--stroke); }
+.watch-tools .persona-presets { display:grid; gap:.55rem; }
+.watch-tools .persona-preset-list { display:grid; gap:.5rem; }
+.watch-tools .persona-preset-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem; }
 .watch-tools .metric-grid { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .watch-tools .metric-grid>div { background:#f2f5eb; border:1px solid var(--stroke); padding:.85rem; border-radius:.85rem; display:grid; gap:.25rem; align-content:start; }
 .watch-tools .metric-grid strong { font-size:1.07rem; }
@@ -30,6 +42,7 @@
 .watch-tools th:last-child { width:54%; }
 @media(max-width:900px) {
   .watch-tools .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .watch-tools .settings-subgrid, .watch-tools .form-grid-3 { grid-template-columns:minmax(0,1fr); }
 }
 @media(max-width:600px) {
   .watch-tools .tools-pair { grid-template-columns:minmax(0,1fr); }

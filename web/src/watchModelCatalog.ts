@@ -23,17 +23,38 @@ export interface CatalogResult {
   truncated: boolean;
 }
 
-export const OFFLINE_MODELS = {
-  codex: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5-codex', 'o4-mini'],
-  agy: [
-    'gemini-4-hydrogen-high', 'gemini-3.1-pro-high', 'gemini-3.1-pro-low', 'gemini-3-flash',
-    'claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gpt-oss-120b-medium',
-  ],
+export const OFFLINE_MODELS: Record<'codex' | 'agy', string[]> = {
+  codex: [],
+  agy: [],
 };
 export const OFFLINE_CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const EFFORT = /^[a-z][a-z0-9_-]{0,31}$/;
 const safeEffort = (value: unknown): value is string => typeof value === 'string' && EFFORT.test(value)
   && !/\s/.test(value);
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export function catalogStorageKey(
+  source: CatalogSource,
+  input?: Pick<CatalogApiInput, 'provider' | 'base_url'>,
+): string {
+  if (source !== 'api') return `live-viewer-model-catalog:${source}`;
+  const provider = input?.provider ?? 'openai_chat';
+  const base = (input?.base_url ?? '').trim().toLowerCase();
+  return `live-viewer-model-catalog:api:${provider}:${base}`;
+}
+
+function defaultStorage(): StorageLike | null {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
 
 export function catalogApiInput(provider: CatalogApiInput['provider'], base: string, typedKey: string, skipSaved: boolean): CatalogApiInput {
   const apiKey = typedKey.trim();
@@ -82,6 +103,45 @@ export async function readModelCatalog(api: Pick<OperatorApi, 'post'>, source: C
     if (issue instanceof ApiError && issue.code === 'request_timeout') return empty('timeout');
     if (issue instanceof ApiError && issue.code === 'invalid_response') return empty('invalid_response');
     return empty('unavailable');
+  }
+}
+
+export function loadCachedCatalog(
+  source: CatalogSource,
+  input?: Pick<CatalogApiInput, 'provider' | 'base_url'>,
+  storage: StorageLike | null = defaultStorage(),
+): CatalogResult | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(catalogStorageKey(source, input));
+    if (!raw) return null;
+    const parsed = parseCatalog(JSON.parse(raw));
+    return parsed.status === 'ok' && parsed.models.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedCatalog(
+  source: CatalogSource,
+  input: Pick<CatalogApiInput, 'provider' | 'base_url'> | undefined,
+  result: CatalogResult,
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  if (!storage) return;
+  const key = catalogStorageKey(source, input);
+  try {
+    if (result.status === 'ok' && result.models.length > 0) {
+      storage.setItem(key, JSON.stringify({
+        status: 'ok',
+        models: result.models,
+        truncated: result.truncated,
+      }));
+    } else if (result.status === 'empty') {
+      storage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors.
   }
 }
 

@@ -28,6 +28,7 @@ try {
   const errors = []
   const actions = []
   let allowReady = false
+  let allowLocalPreview = true
   let starts = 0
   page.on('pageerror', err => errors.push(err.message))
   await page.addInitScript(() => sessionStorage.setItem('live-viewer-desktop', 'x'.repeat(48)))
@@ -50,7 +51,8 @@ try {
       return send({...state, audio_mode: media.audio_mode, ready, exact_room: ready,
         delivery_room_epoch: ready ? 1 : 0, logged_in: true, allowed: running, can_write: ready && running,
         owner_message: {run: running ? 'fake-agent-run' : '', available: running, sequence: 0},
-        status: ready ? 'playing' : state.status})
+        local_preview_jpeg: !ready && state.id && allowLocalPreview ? '/9hzeW50aGV0aWMtb25seS1waXhlbHP/2Q==' : '',
+        status: ready ? 'playing' : state.id && allowLocalPreview ? 'room_unverified' : state.status})
     }
     if (path === '/v1/watch/start' || path === '/v1/watch/client' || path === '/v1/watch/stop') {
       const body = route.request().postDataJSON()
@@ -71,8 +73,9 @@ try {
     if (path === '/v1/watch/permissions') {
       const body = route.request().postDataJSON()
       actions.push([path, body])
-      if (!allowReady || state.runner.phase !== 'running' || state.id !== body.id ||
-          body.confirmation?.run !== 'fake-agent-run') return route.fulfill({status: 409, json: {error: 'unexpected_write'}})
+      if (!allowReady || state.runner.phase !== 'running' || state.id !== body.id) {
+        return route.fulfill({status: 409, json: {error: 'unexpected_write'}})
+      }
       Object.assign(state.outputs, {chat: body.chat, gift: body.gift, revision: state.outputs.revision + 1})
       return send(state.outputs)
     }
@@ -109,52 +112,53 @@ try {
   await page.getByText('未选择直播', {exact: true}).waitFor()
   await page.locator('#watch-room').fill('https://live.bilibili.com/42/')
   const launch = page.getByRole('button', {name: '一键启动观众'})
-  const confirm = page.getByRole('button', {name: '启用本场选择'})
-  const draftChat = page.getByRole('button', {name: '预设发弹幕'})
-  const draftGift = page.getByRole('button', {name: '预设送礼物'})
-  await draftChat.click()
-  await draftGift.click()
-  assert.deepEqual(actions, [])
-  assert.equal(await confirm.isDisabled(), true)
+  const chatSwitch = page.getByRole('switch', {name: '发弹幕'})
+  const giftSwitch = page.getByRole('switch', {name: '送礼物'})
+  assert.equal(await chatSwitch.isDisabled(), true)
+  assert.equal(await giftSwitch.isDisabled(), true)
+  assert.equal(await page.getByRole('button', {name: '预设发弹幕'}).count(), 0)
+  assert.equal(await page.getByRole('button', {name: '预设送礼物'}).count(), 0)
   await page.getByRole('button', {name: '仅预览'}).click()
-  await page.getByText('已选择 · 等待确认', {exact: true}).waitFor()
+  await page.getByText('已选择 · 本地预览', {exact: true}).waitFor()
+  await page.getByAltText('本地直播预览画面').waitFor()
+  assert.equal(await page.getByText('等待确认房间', {exact: true}).count(), 0)
+  assert.equal(await chatSwitch.isDisabled(), true)
+  assert.equal(await giftSwitch.isDisabled(), true)
   assert.deepEqual(actions, [['/v1/watch/start', {source: 'page', room: 'https://live.bilibili.com/42/'}]])
   allowReady = true
   await page.getByText('已选择', {exact: true}).waitFor()
-  assert.equal(await confirm.isDisabled(), true)
+  assert.equal(await page.getByAltText('本地直播预览画面').count(), 0)
+  assert.equal(await chatSwitch.isDisabled(), true)
   await page.getByRole('button', {name: '允许并启动 自定义 API'}).click()
   await page.getByText('自定义 API · 运行中').waitFor()
   assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 0)
-  await confirm.click()
-  const giftSwitch = page.getByRole('switch', {name: '送礼物'})
+  await chatSwitch.click()
+  await page.getByRole('switch', {name: '发弹幕', checked: true}).waitFor()
+  await giftSwitch.click()
   await page.getByRole('switch', {name: '送礼物', checked: true}).waitFor()
   assert.equal(await giftSwitch.getAttribute('aria-checked'), 'true')
   assert.ok((await giftSwitch.getAttribute('aria-describedby')).includes('watch-gift-scope'))
   assert.deepEqual(actions.at(-1), ['/v1/watch/permissions', {
-    id: 'fake-session-1', revision: 3, chat: true, gift: true,
-    confirmation: {room: '42', run: 'fake-agent-run', room_epoch: 1,
-      budget: {once: 10, daily: 20, used: 0, day: '2026-12-19'}},
+    id: 'fake-session-1', revision: 4, chat: true, gift: true,
   }])
+  await giftSwitch.click()
+  await page.getByRole('switch', {name: '送礼物', checked: false}).waitFor()
   await page.getByRole('button', {name: '停止观看', exact: true}).click()
   await launch.waitFor()
 
   allowReady = false
-  await draftGift.click()
+  allowLocalPreview = false
   await launch.click()
   await page.getByText('等待指定房间的画面或弹幕…').waitFor()
   await page.getByRole('button', {name: '停止启动并结束观看'}).click()
   await launch.waitFor()
-  assert.equal(await confirm.count(), 0)
-  assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 1)
+  assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 3)
   assert.equal(actions.filter(([path]) => path === '/v1/watch/client').length, 1)
   assert.deepEqual(actions.at(-1), ['/v1/watch/stop', {id: 'fake-session-2'}])
-  await draftGift.click()
-  await page.locator('#watch-room').fill('43')
-  assert.equal(await confirm.count(), 0)
   await page.getByRole('button', {name: '共享标签页', exact: true}).click()
-  assert.equal(await draftGift.isDisabled(), true)
+  assert.equal(await giftSwitch.isDisabled(), true)
   assert.deepEqual(errors, [])
-  console.log('PASS pending interaction, explicit same-room activation and cancellation (mock HTTP only)')
+  console.log('PASS direct interaction switches and launch cancellation (mock HTTP only)')
 } finally {
   await browser.close()
 }

@@ -55,10 +55,16 @@ from .watch_sessions import scope_for
 
 _BRIDGE_LEASE_SEC = 90
 MAX_JPEG = 307200
+MAX_PREVIEW_JPEG_B64 = 160 * 1024
+LOCAL_PREVIEW_TTL = 8
 MAX_WAV = MAX_WAV_BYTES
 INPUTS = {"page", "share", "login"}
 STATES = {"opening", "login", "playing", "chat_only", "waiting", "offline", "verify", "stalled",
           "room_unverified", "error", "closed", "cleanup_unknown"}
+ROOM_REJECTION_REASONS = {
+    "route_unrecognized", "room_mismatch", "metadata_missing", "metadata_conflict",
+    "navigation_changed", "document_unverified",
+}
 
 
 def room_number(value: str) -> str:
@@ -108,6 +114,7 @@ class Watch:
         self.source = ""
         self.room = ""
         self.status = "idle"
+        self.room_rejection_reason = ""
         self.task = None
         self.process = None
         self.lock = asyncio.Lock()
@@ -120,6 +127,10 @@ class Watch:
         self.waiting_for_page_input = False
         self._fresh_managed_after_revoke = False
         self.jpeg = self.wav = ""
+        self._local_preview_jpeg = ""
+        self._local_preview_at = 0.0
+        self._video_frame_unavailable = False
+        self._read_only_video = False
         self.agent_jpeg = ""
         self.agent_thumb: bytes | None = None
         self.agent_frame_at = 0.0
@@ -202,6 +213,13 @@ class Watch:
     def _input_room_verified(self) -> bool:
         return self.source != "page" or self.exact_room
 
+    def _capture_ready_for_runner(self) -> bool:
+        return (
+            self.ready()
+            and not self.waiting_for_share_frame
+            and not self.waiting_for_page_input
+        )
+
     def ready(self):
         if (not self.ident or self.lock.locked() or self.source == "login" or self.paused()
                 or not self._input_room_verified()):
@@ -216,7 +234,7 @@ class Watch:
         now = time.monotonic()
         return (self.source == "page" and self.exact_room and self.logged_in
                 and self.status == "playing" and self.allowed and not self.paused()
-                and not self.waiting_for_page_input
+                and not self._read_only_video and not self.waiting_for_page_input
                 and not self.lock.locked() and now - self.last_input < 18)
 
     def _chat_lines(self, lines: list, now: float) -> list[str]:
@@ -276,6 +294,11 @@ class Watch:
             self._delivery_done.set()
 
     def receive(self, item):
+        if "localPreview" in item:
+            # Separate child-IPC lane. It never goes through the verified image,
+            # audio, history, agent liveness or delivery handling below.
+            self._receive_local_preview(item)
+            return
         if "receipt" in item:
             waiter = self.pending.get(item["receipt"])
             if waiter and not waiter.done():
@@ -337,6 +360,26 @@ class Watch:
             return
         if "writer" not in item:
             self.ingest(item)
+
+    def _receive_local_preview(self, item: dict) -> None:
+        if (self.source != "page" or not self.ident or self.paused() or self.lock.locked()
+                or self.status in {"closed", "error", "cleanup_unknown", "stopping"}
+                or item.keys() != {"observationEpoch", "localPreview"}
+                or type(item.get("observationEpoch")) is not int
+                or item["observationEpoch"] != self._reader_observation_epoch):
+            return
+        preview = item["localPreview"]
+        if not isinstance(preview, dict) or preview.keys() != {"room", "jpeg"} or preview["room"] != self.room:
+            return
+        # Apply the normal transition out of a proved room (including cancel
+        # and output revocation) separately from the picture destined for UI.
+        self.ingest({"status": "room_unverified", "exactRoom": False, "roomRejection": "metadata_missing"})
+        jpeg = preview["jpeg"]
+        if not isinstance(jpeg, str) or not jpeg or len(jpeg) > MAX_PREVIEW_JPEG_B64:
+            return
+        with suppress(ValueError):
+            self._local_preview_jpeg = _media(jpeg)
+            self._local_preview_at = time.monotonic()
 
     def _drop_auxiliary_chat(self) -> None:
         # Clear only the independently selected web chat. The operator's
@@ -468,6 +511,10 @@ class Watch:
 
     def clear_input(self, *, preserve_heartbeat: bool = False):
         self.clear_audio()
+        self._clear_local_preview()
+        self._video_frame_unavailable = False
+        # Some resets preserve the input heartbeat for the current room.
+        # Retain its read-only classification until a fresh browser report.
         self.jpeg = self.agent_jpeg = ""
         self.agent_thumb = None
         self.agent_frame_at = 0.0
@@ -483,6 +530,10 @@ class Watch:
             self.last_frame = self.last_input = 0
         self.turns.clear()
         self.signal()
+
+    def _clear_local_preview(self) -> None:
+        self._local_preview_jpeg = ""
+        self._local_preview_at = 0.0
 
     def _queue_audio(self, wav: bytes, now: float, ms: MediaSettings) -> None:
         self._asr_queue.append(wav)
@@ -550,6 +601,9 @@ class Watch:
         status = item.get("status")
         if status not in STATES:
             raise ValueError
+        # An ordinary reader status or observation supersedes an owner-only
+        # preview, even if the backend keeps the same unverified status.
+        self._clear_local_preview()
         if self.source == "login":
             self.status = "login" if status not in {"error", "closed"} else status
             return
@@ -569,6 +623,12 @@ class Watch:
             self.clear_input()
         if page:
             self.exact_room = exact_room
+            # Playback from the supplemental iframe is read-only. The prior
+            # main-document writer predicate is intentionally not expanded.
+            self._read_only_video = bool("readOnlyVideo" in item and item["readOnlyVideo"] is not False)
+            self._video_frame_unavailable = bool(
+                exact_room and status == "playing" and item.get("videoFrameUnavailable") is True
+            )
             if room_changed:
                 self.room_verification_epoch += 1
                 if not exact_room:
@@ -578,11 +638,19 @@ class Watch:
                 self._apply_page_meta(item)
             else:
                 self.chat_max_length = 0
-            if (not exact_room or status != "playing") and (self.outputs.chat or self.outputs.gift):
+            if (not exact_room or status != "playing" or self._read_only_video) and (self.outputs.chat or self.outputs.gift):
                 self.outputs.disable()
                 self.permissions()
         self.status = status
+        self.room_rejection_reason = ""
+        if page and status == "room_unverified":
+            reason = item.get("roomRejection") if item.get("status") == "room_unverified" else None
+            self.room_rejection_reason = (
+                reason if isinstance(reason, str) and reason in ROOM_REJECTION_REASONS else "document_unverified"
+            )
         if not self._input_room_verified() or status not in {"playing", "connected", "chat_only"}:
+            if self.runner.task and self.runner.phase == "running" and not self._capture_ready_for_runner():
+                self.runner.mark_waiting_capture()
             return
         lines = item.get("lines", [])
         if not isinstance(lines, list) or len(lines) > 40:
@@ -652,6 +720,8 @@ class Watch:
             if accept_image:
                 self.agent_frame_version = self.version
             self.signal()
+        if self.runner.task and self.runner.phase == "running" and not self._capture_ready_for_runner():
+            self.runner.mark_waiting_capture()
 
     def _disable_gifts(self):
         if self.outputs.gift:
@@ -675,15 +745,19 @@ class Watch:
 
     def session_status(self, settings: MediaSettings | None = None) -> dict[str, bool]:
         scope = self.history_scope()
+        if not scope:
+            return {"codex": False, "agy": False, "api": False}
+        cli = self.runner.sessions.status(scope)
         return {
-            "codex": False, "agy": False,
-            "api": bool(scope and self.runner.api_memory.load(scope, settings or self.media.get())),
+            "codex": bool(cli.get("codex")),
+            "agy": bool(cli.get("agy")),
+            "api": bool(self.runner.api_memory.load(scope, settings or self.media.get())),
         }
 
     def owner_messages_available(self) -> bool:
         return bool(
             self.owner_inbox.run and self.allowed and self.runner.task
-            and self.runner.phase == "running" and self.ready()
+            and self.runner.phase == "running" and self._capture_ready_for_runner()
         )
 
     def _owner_input_client(self, generation) -> bool:
@@ -731,6 +805,11 @@ class Watch:
         if self.owner_inbox.run:
             receipt["gift_blocker"] = self._owner_gift_blocker(outputs, now)
         trusted_input = self._input_room_verified()
+        if now - self._local_preview_at > LOCAL_PREVIEW_TTL:
+            self._clear_local_preview()
+        local_preview = self._local_preview_jpeg if (
+            self.source == "page" and self.status == "room_unverified" and not self.paused()
+        ) else ""
         age = round(now - self.last_input) if trusted_input and self.last_input else None
         ms = self.media.get()
         audio_fresh = bool(
@@ -739,16 +818,22 @@ class Watch:
             and now - self.last_audio <= max(ms.audio_interval_sec + 12, 18)
         )
         return dict(id=self.ident, source=self.source, room=self.room, status=self.status,
+                    room_rejection_reason=self.room_rejection_reason
+                    if self.source == "page" and self.status == "room_unverified" else "",
                     exact_room=self.exact_room, logged_in=self.logged_in, chat_max_length=self.chat_max_length,
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
                     outputs=outputs, owner_message=receipt,
                     delivery_room_epoch=self.room_verification_epoch,
-                    ready=self.ready(), can_write=self.can_write(), runner=self.runner.snapshot(),
+                    ready=self.ready(), can_write=self.can_write(),
+                    runner=self.runner.snapshot(capture_ready=self._capture_ready_for_runner()),
                     sessions=self.session_status(ms), media=ms.public_dict(),
                     capture_epoch=self.capture_epoch if self.source == "share" else "",
                     external=bool(self.client and not self.runner.task),
                     allowed=self.allowed, version=self.version, age=age,
                     jpeg=self.jpeg if trusted_input and now - self.last_frame <= 12 else "",
+                    local_preview_jpeg=local_preview,
+                    video_frame_unavailable=self._video_frame_unavailable if self.source == "page" else False,
+                    read_only_video=self._read_only_video if self.source == "page" else False,
                     audio=audio_fresh, audio_mode=ms.audio_mode,
                     audio_api_status=self.audio_api_status, audio_rms=self.audio_rms,
                     audio_dropped_ms=(self._asr_queue.dropped_bytes * 1000 // PCM_BYTES_PER_SECOND),
@@ -776,7 +861,7 @@ class Watch:
             replies=list(self.replies), session_batteries=self._session_batteries,
             outputs=dict(chat=self.outputs.chat, gift=self.outputs.gift,
                          gift_history=list(self.outputs.gift_history), whitelist=list(self.outputs.whitelist)),
-            runner=self.runner.snapshot(),
+            runner=self.runner.snapshot(capture_ready=self._capture_ready_for_runner()),
             agent_age=round(now - self.last_read) if self.last_read else None,
         )
 
@@ -848,6 +933,7 @@ class Watch:
             self.chat_max_length = 0
             self.writer_ready = False
             self.writer_status = "opening" if (source == "share" and room) else ""
+            self._read_only_video = False
             self.clear_input()
             self.authorize(False)
             # A new operator-started preview may use its configured listening mode.
@@ -855,6 +941,7 @@ class Watch:
             self._audio_revoked = False
             self.last_ui = time.monotonic()
             self.status = "opening"
+            self.room_rejection_reason = ""
             if source != "share" or room:
                 self.task = asyncio.create_task(self._worker())
             return self.ident
@@ -956,6 +1043,7 @@ class Watch:
                 self.task = None
             self.clear_input()
             self.ident = self.source = self.room = self.note = ""
+            self.room_rejection_reason = ""
             if self.status != "cleanup_unknown":
                 self.status = "idle"
             return True
@@ -1492,7 +1580,7 @@ class Desktop:
                 if not watch.allowed:
                     grant()
                 watch.runner.launch(kind, watch)
-            return _bounded_json(watch.runner.snapshot())
+            return _bounded_json(watch.runner.snapshot(capture_ready=watch._capture_ready_for_runner()))
 
         @app.post("/v1/watch/owner-message")
         async def owner_message(request: Request):
@@ -1531,11 +1619,14 @@ class Desktop:
             if not watch.ident or data.get("id") != watch.ident or watch.runner.task:
                 return _error(409, "inactive_or_busy")
             scope = watch.history_scope()
-            if scope and kind in ("api", "all"):
-                try:
-                    watch.runner.api_memory.clear(scope)
-                except OSError:
-                    return _error(503, "history_storage_unavailable")
+            if scope:
+                if kind in ("codex", "agy", "all"):
+                    watch.runner.sessions.clear(scope, kind)
+                if kind in ("api", "all"):
+                    try:
+                        watch.runner.api_memory.clear(scope)
+                    except OSError:
+                        return _error(503, "history_storage_unavailable")
             return _bounded_json({"sessions": watch.session_status()})
 
         @app.post("/v1/watch/limits")

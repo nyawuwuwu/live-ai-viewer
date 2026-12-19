@@ -46,10 +46,8 @@ const TOOL_ROWS: ReadonlyArray<{ name: string; scope: string; detail: string }> 
 
 export default function WatchMcpIntegrations({
   api,
-  onWatch,
 }: {
   api: OperatorApi;
-  onWatch: () => void;
 }) {
   const [info, setInfo] = useState<WatchMcpInfo | null>(null);
   const [error, setError] = useState("");
@@ -159,7 +157,13 @@ export default function WatchMcpIntegrations({
 
   return (
     <section className="watch-tools" aria-label="直播陪看 MCP 集成">
-      <h1>外部接入</h1>
+      <header className="section-header">
+        <div>
+          <p className="eyebrow">MCP INTEGRATIONS</p>
+          <h1>外部接入</h1>
+          <p className="muted">将本机 live_companion MCP 桥接接入 Claude Desktop、Cursor、Windsurf、Codex 或反重力等外部客户端。</p>
+        </div>
+      </header>
       <article className="card">
         <header className="section-header">
           <div>
@@ -221,10 +225,7 @@ export default function WatchMcpIntegrations({
             disabled={busy}
             onClick={() => void handleSyncWorkspace()}
           >
-            重新同步陪看助手配置
-          </button>
-          <button type="button" className="button secondary" onClick={onWatch}>
-            返回直播陪看
+            同步工作区配置
           </button>
         </div>
       </article>
@@ -251,7 +252,7 @@ export default function WatchMcpIntegrations({
           <textarea
             id="watch-mcp-preview"
             readOnly
-            rows={generator === "ps" ? 2 : generator === "toml" ? 5 : 10}
+            rows={generator === "ps" ? 2 : generator === "toml" ? 6 : 14}
             value={configText}
             placeholder={configError || "等待有效的 Python 与桥接路径…"}
           />

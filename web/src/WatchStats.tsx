@@ -15,6 +15,10 @@ type Stats = {
   outputs:{day:string, used:number, daily:number, once:number, chat:boolean, gift:boolean, budget_unavailable?:boolean,
     whitelist:string[], gift_history:{time:string,name:string,quantity:number,total:number,delivery:Delivery}[]}
 }
+function formatYuan(batteries: number) {
+  return `${(Math.max(0, Math.trunc(batteries)) / 10).toFixed(1)}元`
+}
+
 function duration(seconds:number) {
   return [Math.floor(seconds/3600), Math.floor(seconds/60)%60, seconds%60]
     .map(value => String(value).padStart(2,'0')).join(':')
@@ -65,15 +69,17 @@ export default function WatchStats({api}:{api:OperatorApi}) {
         <div><small>语音转写 / 近期弹幕</small><strong>{stats.speech_count} / {stats.line_count} 条</strong></div>
       </div>}
       {out.budget_unavailable ? <p role="alert">电池账本暂不可用，本场占用 {stats.session_batteries} 电池。</p> : <div className="budget-line">
-        <strong>今日电池 {out.used} / {out.daily}</strong>
+        <strong>今日已用 {formatYuan(out.used)} / {formatYuan(out.daily)}（{out.used}/{out.daily} 电池）</strong>
         <progress aria-label="今日电池使用进度" max={Math.max(1,out.daily)} value={out.used} />
-        <span>剩余 {Math.max(0,out.daily-out.used)} · 本场占用 {stats.session_batteries}</span>
+        <span>剩余 {formatYuan(Math.max(0,out.daily-out.used))} · 本场占用 {formatYuan(stats.session_batteries)}</span>
       </div>}
-      <p className="muted">含待核对金额，按北京时间每日重置。已提交表示已操作网页，到账结果以平台为准。</p>
+      <p className="muted">含待核对金额，按北京时间 0 点重置。已提交表示已操作网页，到账结果以平台为准。</p>
       {hasSession && <>
         <div className="actions">
           <strong>回复 {stats.reply_counts.total} 条</strong>
-          {states.map(k => <span key={k} className="tag">{delivery[k]} {stats.reply_counts[k]}</span>)}
+          {states.filter(k => stats.reply_counts[k] > 0).map(k => (
+            <span key={k} className="tag">{delivery[k]} {stats.reply_counts[k]}</span>
+          ))}
         </div>
         <div className="tools-pair">
           <div><h3>最近回复</h3>

@@ -100,3 +100,16 @@ test('a lost client response clears its owned session instead of claiming succes
   await assert.rejects(beginQuickWatch(f.api, request, () => {}).done, /已停止本次观看/)
   assert.deepEqual(f.posts.at(-1), ['/v1/watch/stop', {id}])
 })
+
+test('timeout reports specific last diagnostic state and login stops immediately', async () => {
+  const unverified = fixture([{...opening, status: 'room_unverified', room_rejection_reason: 'metadata_missing'}])
+  await assert.rejects(
+    beginQuickWatch(unverified.api, request, () => {}, {deadlineMs: 25, pollMs: 3}).done,
+    /超时（未能核实当前房间信息）/,
+  )
+  const loginNeeded = fixture([{...opening, status: 'login'}])
+  await assert.rejects(
+    beginQuickWatch(loginNeeded.api, request, () => {}, {deadlineMs: 200, pollMs: 3}).done,
+    /后台需要登录/,
+  )
+})

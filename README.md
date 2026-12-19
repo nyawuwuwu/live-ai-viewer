@@ -48,12 +48,12 @@
 
 后台模式会核验实际采集页面的房号。遇到房号冲突会暂停采集；播放器不允许安全读出视频像素时，不会退回整窗截图。
 
-- 适配新版 B 站图标式发送按钮、房间弹幕字数上限与限单件礼物；提供游客/验证码检测、弹幕滑窗去重、自回声过滤、礼物重扫、送礼历史与顶部实时运行体检条。
+- 适配 2026 新版 B 站活动页/主题房内嵌 `/blanc/` 播放器、图标式发送按钮、新版悬停礼物栏（`投喂1个` 与 `.gift-sender-panel` 自定义数量）及房间弹幕字数上限；提供游客/验证码即时检测、弹幕滑窗去重、自回声过滤、礼物重扫、送礼历史与顶部实时运行体检条。
 
 ### 2. 三种陪看大脑与分房间连续记忆
-- **Codex CLI & 反重力 CLI（主力免密钥方案）**：通过专用 `live_companion` stdio MCP 桥（[.deployment/watch-mcp.py](.deployment/watch-mcp.py)）直连本机工作台，复用本机已登录订阅；在「模型与感知」中自选模型与思考深度（按需查询本机 CLI；在线列表与离线预设分开），启动时自动同步 `陪看助手/` MCP 配置，支持后台隐藏或弹出带时间戳的 UTF-8 实时观察窗。
+- **Codex CLI & 反重力 CLI（主力免密钥方案）**：通过专用 `live_companion` stdio MCP 桥（[.deployment/watch-mcp.py](.deployment/watch-mcp.py)）直连本机工作台，复用本机已登录订阅；在「模型与感知」中按需查询本机 CLI 模型目录（Codex 支持自选模型与思考深度，反重力直接选择自带思考强度后缀的模型 ID），启动时自动同步 `陪看助手/` MCP 配置，支持后台隐藏或弹出带时间戳的 UTF-8 实时观察窗。
 - **自定义直连 LLM API（`kind="api"`）**：后端异步循环直连 **OpenAI 兼容**（DeepSeek、硅基流动、OpenAI、本机 Ollama 等）、**Gemini 原生** 与 **Anthropic Claude**，支持一键预设、「测试对话 API」与**看图开关**（纯文本模型可关闭看图节省开销）。
-- **首页精简启动 & 无轮数上限**：首页右上角三选一切换大脑并一键启动；仅直连 API 在已核验的后台房间、相同服务地址与账号下跨场复用上下文。共享标签页每场都从空白开始；CLI 只在当前启动内续接，下一次启动另开会话。停止 AI 后，本机预览可继续；再次启动会自动等待新画面或新直播输入，无需再次点击或重选标签页。旧版未隔离的记忆不会自动导入。可通过「新开会话」清除该房间的直连 API 记忆。
+- **首页精简启动 & 无轮数上限**：首页右上角三选一切换大脑并一键启动；Codex CLI、反重力 CLI 与直连 API 均默认按已核验的后台房间跨场复用上次会话/上下文（共享标签页每次重新开始），会话失效时自动回退新开。停止 AI 后，本机预览可继续；再次启动会自动等待新画面或新直播输入，无需再次点击或重选标签页。可通过「清除并新开会话」清除该房间的已保存会话。
 - **运行中带话**：在主页给正在陪看的 AI 输入一句话并点「发送」，只交给它下一轮处理。带话不会开启弹幕或送礼。只有后台房间已核实、送礼原本开启且符合礼物名单、预算与冷却时，才可能送出礼物；是否送出看实际回执。工作台不把带话写入历史；当前运行只在内存比较最近五分钟的最多 32 条带话，以拦截原文复述。无法保证识别改述，所选客户端或模型服务也可能留存对话。
 
 ### 3. 智能节流、听声转写与 32 套自定义人设库
@@ -164,7 +164,7 @@ npm.cmd --prefix .deployment/reader ci --ignore-scripts --no-audit --no-fund
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| **Codex / 反重力 CLI** | 默认配置 / `gemini-4-hydrogen-high` | 支持自选模型 ID 与思考深度；「后台隐藏 CLI 窗口」默认开启，取消勾选可弹出实时输出窗 |
+| **Codex / 反重力 CLI** | 默认配置 / `gemini-4-hydrogen-high` | Codex 支持自选模型 ID 与思考深度，反重力直接选择带强度档位的模型 ID；「后台隐藏 CLI 窗口」默认开启，取消勾选可弹出实时输出窗 |
 | **直连 LLM API** | 未配置 | 支持 `openai_chat` / `gemini_native` / `anthropic_messages`、温度 `0.0–1.5` 与看图开关 |
 | **画面帧差采样间隔** | 变化大 `5s` / 变化小 `30s` | 基于 16×16 缩略图帧差（默认阈值 `0.06`）控制发给 AI 的图片频次 |
 | **语音切片与静音阈值** | `6s` / RMS `0.008` | 音频切片间隔（3–60s），低于 RMS 阈值自动跳过不送转写 |
@@ -231,15 +231,16 @@ live-ai-viewer/
 │   ├── watch-mcp.py                     # live_companion stdio MCP 服务（watch/reply/gift）
 │   ├── agy-companion-settings.json      # Antigravity 最小权限基础模板
 │   └── reader/                          # 无头 Edge 画面/弹幕/静音音频采集与控件交付测试
-├── src/live_ai_viewer/                  # 精简 Python 核心包（仅 24 个文件）
+├── src/live_ai_viewer/                  # 精简 Python 核心包
 │   ├── cli.py / server_cli.py           # 桌面工作台 CLI 与私有数据目录校验
 │   ├── config.py                        # 基础配置模型
 │   ├── core/                            # 事件结构与时间边界校验
 │   ├── perception/                      # SenseVoiceSmall ONNX 与 Silero VAD 语音切片基座
 │   ├── server/                          # 桌面陪看核心（watch / watch_api_runner / watch_media /
 │   │                                    #   watch_delivery / watch_personas / watch_sandbox /
-│   │                                    #   watch_sessions / companion / hidden_client /
-│   │                                    #   cli_console / http_api / private_state / web_ui）
+│   │                                    #   watch_sessions / watch_owner_message / watch_audio_queue /
+│   │                                    #   watch_cli_catalog / watch_model_catalog / companion /
+│   │                                    #   hidden_client / cli_console / http_api / private_state / web_ui）
 │   └── web_dist/                        # 预构建前端静态资源（随包附带）
 ├── web/                                 # React + TypeScript + Vite 桌面前端源码与单测
 ├── tests/                               # Python 桌面陪看、安全边界、私有 ACL 与 SenseVoice 单测
@@ -283,6 +284,7 @@ try {
 
 ### 3. 无头 Edge 浏览器控件与体检回归
 ```powershell
+node --test .deployment/reader/room-proof.test.mjs
 node .deployment/reader/outputs.test.mjs
 node .deployment/reader/watch-desk.test.mjs
 ```

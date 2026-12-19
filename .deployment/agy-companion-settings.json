@@ -1,14 +1,14 @@
 {
-  "tools": {
-    "allowed": [
+  "permissions": {
+    "allow": [
       "mcp(live_companion/watch_live)",
       "mcp(live_companion/reply_to_live)",
       "mcp(live_companion/gift_to_live)"
     ],
-    "exclude": [
-      "run_shell_command",
-      "write_file",
-      "replace"
+    "deny": [
+      "write_file(*)",
+      "command(*)",
+      "run_command(*)"
     ]
   }
 }

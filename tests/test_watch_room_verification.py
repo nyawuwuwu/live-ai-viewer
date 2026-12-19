@@ -180,3 +180,38 @@ async def test_shared_auxiliary_reader_requires_matching_proof_without_hiding_sh
         assert not view["lines"] and view["jpeg"] == _FRAME
         assert not w.can_write()
         await client.post("/v1/watch/stop", headers=_OWNER_HEADERS, json={"id": ident})
+
+
+@pytest.mark.asyncio
+async def test_room_reason_is_allowlisted_owner_only_and_cleared_after_fresh_proof(tmp_path, monkeypatch):
+    desk, client = _desk(tmp_path, monkeypatch)
+    w = desk.watch
+    async with client:
+        resp = await client.post("/v1/watch/start", json={"source": "page", "room": "42"}, headers=_OWNER_HEADERS)
+        ident = resp.json()["id"]
+        w.receive({"status": "playing", "exactRoom": True, "lines": ["已核实"]})
+        permission = await client.post("/v1/watch/access", json={"id": ident, "allow": True},
+                                       headers=_OWNER_HEADERS)
+        assert permission.status_code == 200
+        try:
+            for reason, expected in [
+                ("metadata_missing", "metadata_missing"),
+                ("https://private.invalid/?token=not-for-output", "document_unverified"),
+                (["room_mismatch"], "document_unverified"),
+            ]:
+                w.receive({"status": "room_unverified", "exactRoom": False, "roomRejection": reason})
+                state = (await client.get("/v1/watch/state", headers=_OWNER_HEADERS)).json()
+                assert state["room_rejection_reason"] == expected
+                assert not state["exact_room"] and not state["ready"]
+            agent = await client.post("/v1/watch-agent/call", json={"action": "watch", "client": "fixture"},
+                                      headers={"Authorization": f"Bearer {desk.agent}"})
+            assert agent.status_code == 200 and agent.json()["status"] == "room_unverified"
+            assert "room_rejection_reason" not in agent.json()
+            denied = await client.get("/v1/watch/state", headers={"Authorization": f"Bearer {desk.agent}"})
+            assert denied.status_code in {401, 403}
+            w.receive({"status": "playing", "exactRoom": True, "lines": ["已核实"]})
+            after = (await client.get("/v1/watch/state", headers=_OWNER_HEADERS)).json()
+            assert after["room_rejection_reason"] == ""
+            assert after["exact_room"] and not after["outputs"]["chat"] and not after["outputs"]["gift"]
+        finally:
+            await client.post("/v1/watch/stop", json={"id": ident}, headers=_OWNER_HEADERS)

@@ -36,10 +36,11 @@ a { color: inherit; }
 
 .skip-link {
   position: fixed; inset: .65rem auto auto .65rem; z-index: 5;
-  transform: translateY(-190%); background: var(--forest); color: white; padding: .6rem .9rem;
-  border-radius: .45rem; transition: transform 120ms ease;
+  transform: translateY(-260%); opacity: 0; pointer-events: none;
+  background: var(--forest); color: white; padding: .6rem .9rem;
+  border-radius: .45rem; transition: transform 120ms ease, opacity 120ms ease;
 }
-.skip-link:focus { transform: none; }
+.skip-link:focus { transform: none; opacity: 1; pointer-events: auto; }
 .eyebrow {
   color: #546b56; font-size: .69rem; font-weight: 750; line-height: 1.35;
   letter-spacing: .13em; text-transform: uppercase;

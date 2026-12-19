@@ -50,15 +50,27 @@ def contains_private_quote(note: str, reply: str) -> bool:
     return _matches_quote(_quote_key(note), _quote_key(reply))
 
 
+MAX_RECEIPT_HISTORY = 8
+
+
 class OwnerInbox:
-    """One waiting message, one receipt and a small per-run literal guard."""
+    """One waiting message, per-message receipts and a small per-run literal guard."""
 
     def __init__(self):
         self.run = self.ident = self.reason = self.notice = ""
         self.sequence = 0
         self.state = "idle"
         self._pending: OwnerMessage | None = None
+        self._history: deque[dict[str, str | int]] = deque(maxlen=MAX_RECEIPT_HISTORY)
         self._echo_guards: deque[tuple[float, _QuoteKey]] = deque(maxlen=MAX_ECHO_GUARDS)
+
+    def _find_record(self, ident: str) -> dict[str, str | int] | None:
+        if not ident:
+            return None
+        for row in reversed(self._history):
+            if row["id"] == ident:
+                return row
+        return None
 
     def begin(self) -> None:
         self.__init__()
@@ -81,18 +93,31 @@ class OwnerInbox:
             return "already_accepted"
         if sequence != self.sequence + 1:
             return "stale_owner_message"
-        if self._pending is not None:
+        # Do not accept a new note while the prior one is still queued or
+        # awaiting direct-API confirmation, or its receipt would be clobbered.
+        if self._pending is not None or self.state == "sending":
             return "owner_message_pending"
         self.sequence, self.ident = sequence, ident
         self.state, self.reason, self.notice = "queued", "", ""
         self._pending = OwnerMessage(ident, text, now + MESSAGE_TTL_SEC)
+        self._history.append({
+            "sequence": sequence,
+            "id": ident,
+            "state": "queued",
+            "reason": "",
+            "notice": "",
+        })
         return "accepted"
 
     def take(self, now: float, *, api: bool) -> OwnerMessage | None:
         self.expire(now)
         message, self._pending = self._pending, None
         if message is not None:
-            self.state = "sending" if api else "forwarded"
+            next_state = "sending" if api else "forwarded"
+            self.state = next_state
+            if record := self._find_record(message.ident):
+                record["state"] = next_state
+                record["reason"] = ""
             key = _quote_key(message.text)
             # Repeated notes renew their protection without evicting distinct
             # live notes. Only verified handoffs invoke take().
@@ -113,25 +138,44 @@ class OwnerInbox:
     def mark_blocked_echo(self) -> None:
         if self.run:
             self.notice = "private_quote_blocked"
+            for row in reversed(self._history):
+                if row["state"] in {"forwarded", "sending", "unknown"}:
+                    row["notice"] = "private_quote_blocked"
+                    break
 
     def api_receipt(self, ident: str, received: bool) -> None:
+        next_state = "forwarded" if received else "unknown"
+        next_reason = "" if received else "model_unconfirmed"
+        if record := self._find_record(ident):
+            if record["state"] == "sending":
+                record["state"] = next_state
+                record["reason"] = next_reason
         if ident == self.ident and self.state == "sending":
-            self.state = "forwarded" if received else "unknown"
-            self.reason = "" if received else "model_unconfirmed"
+            self.state = next_state
+            self.reason = next_reason
 
     def cancel_pending(self, reason: str) -> None:
         if self._pending is not None:
+            cancelled_id = self._pending.ident
             self._pending = None
-            self.state, self.reason = "not_sent", reason
+            if record := self._find_record(cancelled_id):
+                record["state"] = "not_sent"
+                record["reason"] = reason
+            if cancelled_id == self.ident:
+                self.state, self.reason = "not_sent", reason
 
     def end(self, reason: str) -> None:
         self.cancel_pending(reason)
         if self.state == "sending":
+            if record := self._find_record(self.ident):
+                record["state"] = "unknown"
+                record["reason"] = reason
             self.state, self.reason = "unknown", reason
         self.run = self.notice = ""
         self._echo_guards.clear()
 
-    def receipt(self, now: float) -> dict[str, str | int]:
+    def receipt(self, now: float) -> dict[str, object]:
         self.expire(now)
         return dict(run=self.run, sequence=self.sequence, id=self.ident,
-                    state=self.state, reason=self.reason, notice=self.notice)
+                    state=self.state, reason=self.reason, notice=self.notice,
+                    recent=[dict(row) for row in self._history])

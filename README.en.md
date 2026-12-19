@@ -48,12 +48,12 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 
 Background Watch pauses if the actual page or embedded reader cannot prove its room. When a verified player does not let the workbench read the video pixels safely, it leaves the preview blank rather than capturing the window.
 
-- Supports Bilibili's icon-style send button, room chat length limits, single-unit-only gifts, guest/CAPTCHA detection, sliding-window danmaku deduplication, self-echo filtering, gift rescanning, gift history, and a live preflight status bar.
+- Supports 2026 Bilibili activity/themed `/blanc/` iframe rooms, icon-style send buttons, modern hover gift bar (`投喂1个` and `.gift-sender-panel` custom quantities), room chat length limits, instant guest/CAPTCHA detection, sliding-window danmaku deduplication, self-echo filtering, gift rescanning, gift history, and a live preflight status bar.
 
 ### 2. Three Companion Brains & Per-Room Session Continuity
-- **Codex CLI & Antigravity CLI (`agy`)**: Connect through a dedicated `live_companion` stdio MCP bridge ([.deployment/watch-mcp.py](.deployment/watch-mcp.py)) using your existing CLI logins. Pick models and reasoning effort inside **Model & Perception** (including automatic `agy models` discovery), auto-sync workspace MCP configs under `陪看助手/`, and optionally pop open a timestamped UTF-8 live CLI observation window.
+- **Codex CLI & Antigravity CLI (`agy`)**: Connect through a dedicated `live_companion` stdio MCP bridge ([.deployment/watch-mcp.py](.deployment/watch-mcp.py)) using your existing CLI logins. Discover local CLI models on demand inside **Model & Perception** (Codex supports model + reasoning effort; Antigravity selects effort-qualified model IDs directly), auto-sync workspace MCP configs under `陪看助手/`, and optionally pop open a timestamped UTF-8 live CLI observation window.
 - **Direct LLM API (`kind="api"`)**: Built-in async loop supporting **OpenAI-compatible** (DeepSeek, SiliconFlow, OpenAI, local Ollama, etc.), **Gemini native**, and **Anthropic Claude**, with presets, a connection test button, and a **vision toggle** for text-only models.
-- **Continuous Reuse & No Turn Cap**: Direct API history can be reused across runs only for a verified background room and the same API destination and account. Tab-share starts fresh every time. The managed CLI can resume within one active launch, not across separate launches. Stopping the AI can leave the local preview open. The next launch automatically waits for a fresh frame or other live input, without another click or tab selection. Legacy unscoped history is not imported; "New Session" clears that room’s Direct API history.
+- **Continuous Reuse & No Turn Cap**: Codex CLI, Antigravity CLI, and Direct API all default to reusing the last saved session/history per verified background room across launches (tab-share always starts fresh), automatically falling back to a fresh session if a saved CLI conversation expires. Stopping the AI leaves the local preview open; the next launch waits for fresh live input automatically. Use "Clear & New Session" (`清除并新开会话`) to start fresh for that room.
 - **Speak to the running companion:** Use the home panel to send a private message for its next turn. This does not enable chat or gifting. A gift still requires a verified background room, gifting already on, and an eligible gift within the budget and cooldown. Check the gift receipt, not the message status. The workbench does not save these messages in history. It keeps an in-memory literal comparison guard for up to 32 messages from the last five minutes of the current run. This cannot guarantee detecting paraphrases, and the selected client or provider may still retain the message.
 
 ### 3. Adaptive Frame Throttling, Audio Transcription & Persona Library
@@ -210,15 +210,16 @@ live-ai-viewer/
 │   ├── watch-mcp.py                     # live_companion stdio MCP server (watch/reply/gift)
 │   ├── agy-companion-settings.json      # Antigravity least-privilege base template
 │   └── reader/                          # Headless Edge capture, muted WebAudio PCM & E2E tests
-├── src/live_ai_viewer/                  # Lean Python package (24 files)
+├── src/live_ai_viewer/                  # Lean Python package
 │   ├── cli.py / server_cli.py           # CLI entry point & private data-directory verification
 │   ├── config.py                        # Core config models
 │   ├── core/                            # Event models & UTC time bounds
 │   ├── perception/                      # SenseVoiceSmall ONNX & Silero VAD audio foundation
 │   ├── server/                          # Desktop backend (watch / watch_api_runner / watch_media /
 │   │                                    #   watch_delivery / watch_personas / watch_sandbox /
-│   │                                    #   watch_sessions / companion / hidden_client /
-│   │                                    #   cli_console / http_api / private_state / web_ui)
+│   │                                    #   watch_sessions / watch_owner_message / watch_audio_queue /
+│   │                                    #   watch_cli_catalog / watch_model_catalog / companion /
+│   │                                    #   hidden_client / cli_console / http_api / private_state / web_ui)
 │   └── web_dist/                        # Prebuilt frontend static bundle
 ├── web/                                 # React + TypeScript + Vite desktop frontend & unit tests
 ├── tests/                               # Python desktop, security, ACL & SenseVoice unit tests
@@ -250,7 +251,8 @@ try {
     Pop-Location
 }
 
-# 3. Headless Edge synthetic delivery, muted audio & preflight badge E2E tests
+# 3. Headless Edge room proof, synthetic delivery, muted audio & preflight badge E2E tests
+node --test .deployment/reader/room-proof.test.mjs
 node .deployment/reader/outputs.test.mjs
 node .deployment/reader/watch-desk.test.mjs
 ```

@@ -83,7 +83,7 @@ export function SaveStatus({ message, error, dirty }: { message: string; error: 
     <>
       {error && <p role="alert" className="notice error">{error}</p>}
       <p role="status" aria-live="polite" className={message ? 'notice' : 'muted'}>
-        {message || (dirty ? '有未保存的改动。' : '草稿已与已保存的设置同步。')}
+        {message || (dirty ? '有未保存的改动。' : '已与当前生效人设同步。')}
       </p>
     </>
   );

@@ -161,6 +161,8 @@ async def test_desktop_session_reset_endpoint(tmp_path, monkeypatch):
         "llm_api_base_url": "http://127.0.0.1:8081/v1", "llm_api_model": "local-model",
     })
     desktop.watch.runner.api_memory.save("room:42", media, [{"role": "user", "content": "hi"}])
+    desktop.watch.runner.sessions.set("codex", "room:42", "codex-thread-12345")
+    desktop.watch.runner.sessions.set("agy", "room:42", "agy-conv-12345")
 
     headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
@@ -169,12 +171,20 @@ async def test_desktop_session_reset_endpoint(tmp_path, monkeypatch):
         assert state.json()["sessions"] == {"codex": False, "agy": False, "api": False}
         desktop.watch.ingest({"status": "playing", "exactRoom": True, "lines": ["正在直播"]})
         state = await client.get("/v1/watch/state", headers=headers)
-        assert state.json()["sessions"] == {"codex": False, "agy": False, "api": True}
+        assert state.json()["sessions"] == {"codex": True, "agy": True, "api": True}
+
+        reset_agy = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "agy"})
+        assert reset_agy.status_code == 200
+        assert reset_agy.json()["sessions"] == {"codex": True, "agy": False, "api": True}
 
         reset_api = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "api"})
         assert reset_api.status_code == 200
-        assert reset_api.json()["sessions"]["api"] is False
+        assert reset_api.json()["sessions"] == {"codex": True, "agy": False, "api": False}
         assert desktop.watch.runner.api_memory.load("room:42", media) == []
+
+        reset_all = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "all"})
+        assert reset_all.status_code == 200
+        assert reset_all.json()["sessions"] == {"codex": False, "agy": False, "api": False}
 
         desktop.watch.runner.task = asyncio.create_task(asyncio.sleep(1))
         try:

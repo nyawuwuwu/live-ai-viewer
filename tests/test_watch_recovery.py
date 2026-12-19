@@ -382,3 +382,48 @@ async def test_api_reports_running_only_after_a_valid_model_decision(tmp_path, m
         if not task.done():
             w.authorize(False)
             await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.asyncio
+async def test_runner_never_reports_running_when_capture_is_not_ready(tmp_path, monkeypatch):
+    w = Watch(tmp_path)
+    _page(w)
+    read_once = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def run(proc, _argv, _timeout, **_kw):
+        await w.agent({"action": "watch", "client": "synthetic-cli",
+                       "managed_run": proc.env[companion.MANAGED_BRIDGE_ENV]})
+        read_once.set()
+        await finish.wait()
+        return 0, b""
+
+    monkeypatch.setattr(companion, "installed_cli", lambda _k: "fake-codex")
+    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _r: [])
+    monkeypatch.setattr(HiddenClient, "run", run)
+    monkeypatch.setattr(HiddenClient, "stop", lambda _self: finish.set())
+
+    w.runner.launch("codex", w)
+    task = w.runner.task
+    try:
+        await asyncio.wait_for(read_once.wait(), 2)
+        assert w.snapshot()["runner"]["phase"] == "running"
+        assert w.owner_messages_available()
+
+        # Silent capture staleness (no ingest call yet) must not report "running".
+        w.last_input = time.monotonic() - 35
+        assert not w.ready()
+        assert w.snapshot()["runner"]["phase"] == "waiting"
+        assert not w.owner_messages_available()
+
+        # Restoring fresh verified input restores running; stalling downgrades runner.phase itself.
+        w.ingest({"status": "playing", "exactRoom": True, "lines": ["恢复正常"]})
+        assert w.snapshot()["runner"]["phase"] == "running"
+        w.ingest({"status": "stalled"})
+        assert w.runner.phase == "waiting"
+        assert w.snapshot()["runner"]["phase"] == "waiting"
+        assert not w.owner_messages_available()
+    finally:
+        finish.set()
+        w.authorize(False)
+        await asyncio.wait_for(task, 2)

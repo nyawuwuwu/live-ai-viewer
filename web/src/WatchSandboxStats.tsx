@@ -167,7 +167,7 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
             </div>
           </div>}
         </div>
-        <label className="field">给她的话（可选）
+        <label className="field">陪看留言 / 额外指示（可选）
           <input value={note} maxLength={300} onChange={e=>setNote(e.target.value)} placeholder="例如，轻松接梗，不要剧透" />
         </label>
       </div>
@@ -213,7 +213,13 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
 
 export default function WatchSandboxStats({api,onNavigate}:{api:OperatorApi,onNavigate:(tab:'perception')=>void}) {
   return <section className="watch-tools">
-    <h1>试聊与统计</h1>
+    <header className="section-header">
+      <div>
+        <p className="eyebrow">SANDBOX &amp; STATS</p>
+        <h1>试聊与统计</h1>
+        <p className="muted">无需进入真实直播间即可用模拟弹幕验证人设效果，并查看本场陪看统计与复盘。</p>
+      </div>
+    </header>
     <Sandbox api={api} onSettings={()=>onNavigate('perception')} />
     <WatchStats api={api} />
   </section>

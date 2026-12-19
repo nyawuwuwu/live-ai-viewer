@@ -52,9 +52,10 @@ if (!profileDir || !target || (target !== 'login' && !/^\d+$/.test(target))) {
 }
 
 const isLogin = target === 'login';
-const inRoom = (url) => /^https:\/\/live\.bilibili\.com\/\d+\/?(?:[?#]|$)/.test(url);
+const roomPathId = (url) => /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(url)?.[1] || '';
+const blancPathId = (url) => /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(url)?.[1] || '';
 const blancRe = (ids) => {
-  const escaped = ids.filter(Boolean).join('|');
+  const escaped = [...new Set(ids.filter(Boolean))].join('|');
   return new RegExp(`^https:\\/\\/live\\.bilibili\\.com\\/blanc\\/(?:${escaped})(?:[/?#]|$)`);
 };
 
@@ -64,30 +65,37 @@ const isRoomId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
 // from a matching URL or an earlier asynchronous metadata lookup.
 const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl }) => {
   const numericId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
+  const topRouteId = href => /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
+  const blancRouteId = href => /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
+  const isActivityShell = win => Boolean(win && (win.__BILIACT_ENV__ || win.__BILIACT_PAGEINFO__ || win.__initialState));
   const roomIdentity = context => {
+    const ids = new Set();
+    const shorts = new Set();
+    const addRoom = value => { const s = String(value ?? ''); if (numericId(s)) ids.add(s); };
+    const addShort = (value, roomRef) => {
+      const s = String(value ?? '');
+      if (numericId(s) && s !== String(roomRef ?? '')) shorts.add(s);
+    };
     const state = context.__NEPTUNE_IS_MY_WAIFU__;
-    const candidates = [state?.roomInitRes?.data, state?.roomInfoRes?.data?.room_info];
-    const ids = [...new Set(candidates.map(row => String(row?.room_id || '')).filter(numericId))];
-    const shorts = [...new Set(candidates.map(row => String(row?.short_id || '')).filter(numericId))];
-    if (ids.length !== 1 || shorts.length > 1) return null;
-    return { roomId: ids[0], shortId: shorts[0] || '' };
-  };
-  const matchingContext = (binding, href) => {
-    try {
-      if (!binding || location.href !== href || window.top.location.href !== binding.topUrl) return false;
-      const host = roomIdentity(window.top);
-      const source = roomIdentity(window);
-      return !!host && !!source && host.roomId === binding.roomId && source.roomId === binding.roomId &&
-        (binding.target === host.roomId || binding.target === host.shortId) &&
-        (!host.shortId || !source.shortId || host.shortId === source.shortId);
-    } catch {
-      return false; // Cannot prove the actual document and its parent are the same room.
+    for (const row of [state?.roomInitRes?.data, state?.roomInfoRes?.data?.room_info]) {
+      addRoom(row?.room_id);
+      addShort(row?.short_id, row?.room_id);
     }
+    const bl = context.BilibiliLive;
+    if (bl && typeof bl === 'object') {
+      addRoom(bl.ROOMID);
+      addShort(bl.SHORT_ROOMID, bl.ROOMID);
+    }
+    const storeRoom = context.__STORE__?.baseInfoRoom;
+    if (storeRoom && typeof storeRoom === 'object') {
+      addRoom(storeRoom.roomID);
+    }
+    if (ids.size > 1 || shorts.size > 1) return { reason: 'metadata_conflict' };
+    if (!ids.size) return { reason: 'metadata_missing' };
+    const [roomId] = ids;
+    const [shortId = ''] = shorts;
+    return { roomId, shortId };
   };
-  if (mode === 'identity') return location.href === expectedUrl ? roomIdentity(window) : null;
-  const verified = matchingContext(proof, expectedUrl);
-  if (mode === 'check') return verified;
-  if (!verified) return { verified: false };
   const onScreen = el => {
     const rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1 && rect.right > 0 && rect.bottom > 0 &&
@@ -95,16 +103,90 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
       el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   };
   const visible = (selector) => [...document.querySelectorAll(selector)].some(onScreen);
-  const verify = visible('.geetest_panel, .geetest_popup_box, .geetest_captcha, .geetest_boxShow, .geetest_popup_ghost, [class*="bili-verify"], iframe[src*="captcha"], iframe[src*="geetest"]');
-  const login = visible('.login-panel-popover, .passport-login-container, [class*="login-modal"], iframe[src*="passport.bilibili.com"]');
-  if (verify || login) return { verified: true, verify, login, lines: [] };
-  const visitorHint = visible('.visitor-hint, .unlogin-popover');
+  const checkChallenges = () => ({
+    verify: visible('.geetest_panel, .geetest_popup_box, .geetest_captcha, .geetest_boxShow, .geetest_popup_ghost, [class*="bili-verify"], .bili-captcha, iframe[src*="captcha"], iframe[src*="geetest"]'),
+    login: visible('.login-panel-popover, .passport-login-container, .bili-mini-login-wrapper, .bili-mini-content-wp, [class*="login-modal"], iframe[src*="passport.bilibili.com"]'),
+  });
+  const matchingContext = (binding, href) => {
+    try {
+      if (!binding || location.href !== href || window.top.location.href !== binding.topUrl) return false;
+      const topPath = topRouteId(binding.topUrl);
+      if (!topPath) return false;
+      const host = roomIdentity(window.top);
+      const source = roomIdentity(window);
+      if (!source || source.reason || source.roomId !== binding.roomId) return false;
+      const matchesSource = id => Boolean(id) && (id === source.roomId || (Boolean(source.shortId) && id === source.shortId));
+      if (!matchesSource(binding.target) || !matchesSource(topPath)) return false;
+      if (binding.activityShell) {
+        if (window === window.top) return false;
+        if (!host || host.reason !== 'metadata_missing' || !isActivityShell(window.top)) return false;
+        const childPath = blancRouteId(href);
+        if (!matchesSource(childPath)) return false;
+        const frameEl = window.frameElement;
+        if (!frameEl || frameEl.tagName !== 'IFRAME') return false;
+        return true;
+      }
+      return !!host && !host.reason && host.roomId === binding.roomId &&
+        (binding.target === host.roomId || (Boolean(host.shortId) && binding.target === host.shortId)) &&
+        (!host.shortId || !source.shortId || host.shortId === source.shortId);
+    } catch {
+      return false; // Cannot prove the actual document and its parent are the same room.
+    }
+  };
+  if (mode === 'identity') {
+    if (location.href !== expectedUrl) return { reason: 'navigation_changed' };
+    return { ...roomIdentity(window), activityShell: window === window.top && isActivityShell(window) };
+  }
+  if (mode === 'challenge-check') {
+    if (location.href !== expectedUrl) return {};
+    return checkChallenges();
+  }
+  const localOnly = mode === 'local-preview';
+  const mediaOnly = mode === 'media-only';
+  const verified = !localOnly && matchingContext(proof, expectedUrl);
+  if (mode === 'check') return verified;
+  if (localOnly) {
+    // This fallback samples only the top requested document, never a child
+    // frame or a document that replaced the observed URL mid-poll.
+    if (window !== window.top || location.href !== expectedUrl) return {};
+    if (roomIdentity(window).reason !== 'metadata_missing') return {};
+  } else if (!verified) return { verified: false };
+  const { verify, login } = checkChallenges();
+  if (verify || login) return localOnly ? { verify, login, previewJpeg: '' } : { verified: true, verify, login, lines: [] };
   const video = [...document.querySelectorAll('video')].filter(onScreen).sort((a,b) => b.clientWidth*b.clientHeight - a.clientWidth*a.clientHeight)[0];
+  const playing = !!video && !video.paused && !video.ended && video.readyState >= 2;
+  function frameJpeg(maxWidth, maxHeight, maxLength) {
+    // An isolated canvas copies only the player's video pixels, not overlays
+    // or the browser page. A tainted canvas never falls back to screenshots.
+    try {
+      const width = video.videoWidth, height = video.videoHeight;
+      if (width > 0 && height > 0) {
+        const factor = Math.min(1, maxWidth / width, maxHeight / height);
+        const shot = localOnly ? document.createElement('canvas')
+          : (window.__liveAiFrameCanvas ||= document.createElement('canvas'));
+        shot.width = Math.max(1, Math.floor(width * factor));
+        shot.height = Math.max(1, Math.floor(height * factor));
+        shot.getContext('2d').drawImage(video, 0, 0, shot.width, shot.height);
+        for (const quality of [.75, .55, .35, .2]) {
+          const encoded = shot.toDataURL('image/jpeg', quality);
+          const bytes = encoded.startsWith('data:image/jpeg;base64,') ? encoded.slice(23) : '';
+          if (bytes && bytes.length <= maxLength) return bytes;
+        }
+      }
+    } catch { /* Keep the local picture unavailable if the player blocks capture. */ }
+    return '';
+  }
+  if (localOnly) {
+    // Do not create/use audio taps, inspect account metadata, or collect chat.
+    return { previewJpeg: playing ? frameJpeg(640, 360, 160 * 1024) : '' };
+  }
+  const r = video ? video.getBoundingClientRect() : null;
+  const hasVideo = Boolean(r && r.width > 10 && r.height > 10);
+  if (mediaOnly && (!hasVideo || !playing)) return { verified: true, hasVideo, playing: false };
 
   let wav;
   let thumb;
   let jpeg;
-  const playing = !!video && !video.paused && !video.ended && video.readyState >= 2;
 
   if (video) {
     if (!writerMode && captureAudio) {
@@ -198,23 +280,7 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
     }
 
     if (!writerMode && playing) {
-      // Only pixels of the selected, proved video element belong to this
-      // sample. Never fall back to a raster of the whole browser page.
-      try {
-        const width = video.videoWidth, height = video.videoHeight;
-        if (width > 0 && height > 0) {
-          const factor = Math.min(1, 1280 / width, 720 / height);
-          const shot = (window.__liveAiFrameCanvas ||= document.createElement('canvas'));
-          shot.width = Math.max(1, Math.floor(width * factor));
-          shot.height = Math.max(1, Math.floor(height * factor));
-          shot.getContext('2d').drawImage(video, 0, 0, shot.width, shot.height);
-          for (const quality of [.75, .55, .35, .2]) {
-            const encoded = shot.toDataURL('image/jpeg', quality);
-            const bytes = encoded.startsWith('data:image/jpeg;base64,') ? encoded.slice(23) : '';
-            if (bytes && bytes.length <= 300 * 1024) { jpeg = bytes; break; }
-          }
-        }
-      } catch { /* Canvas blocked by the player: keep verified chat/audio only. */ }
+      jpeg = frameJpeg(1280, 720, 300 * 1024);
       try {
         const canvas = (window.__liveAiThumbCanvas ||= Object.assign(document.createElement('canvas'), { width: 16, height: 16 }));
         const ctx2d = canvas.getContext('2d');
@@ -235,12 +301,27 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
     }
   }
 
-  const r = video ? video.getBoundingClientRect() : null;
-  const bodyText = document.body?.innerText || '';
-  const offline =
-    (!video || video.paused || video.readyState === 0) &&
-    (/未开播|已结束|直播已关闭|休息中/.test(bodyText) ||
-      visible('.web-player-ending-panel, .live-room-offline'));
+  if (mediaOnly) return { verified: true, hasVideo, playing, currentTime: video.currentTime, jpeg, wav, thumb };
+  const visitorHint = visible('.visitor-hint, .unlogin-popover');
+  const liveStoreStatus = String(window.__STORE__?.baseInfoRoom?.liveStatus || '').toUpperCase();
+  const neptuneState = window.__NEPTUNE_IS_MY_WAIFU__;
+  const neptuneLiveStatuses = [
+    neptuneState?.roomInitRes?.data?.live_status,
+    neptuneState?.roomInfoRes?.data?.room_info?.live_status,
+  ].filter(v => v === 0 || v === 1 || v === 2);
+  const playerEndingVisible = visible(
+    '.web-player-ending-panel, .live-room-offline, #head-info-vm .closedown-profile, .header-info-ctnr .closedown-profile'
+  );
+  const playerOfflineText = [...document.querySelectorAll('#live-player-ctnr, #live-player, .web-player-ending-panel, .live-room-offline')]
+    .filter(onScreen)
+    .some(el => /未开播|直播已结束|直播已关闭|休息中|主播已下播/.test(el.innerText || ''));
+  const stateSaysOffline = liveStoreStatus === 'PREPARING' || liveStoreStatus === 'ROUND' ||
+    (!liveStoreStatus && neptuneLiveStatuses.length > 0 && neptuneLiveStatuses.every(s => s === 0));
+  const stateSaysLive = liveStoreStatus === 'LIVE';
+  const offline = !playing && (
+    playerEndingVisible ||
+    (!stateSaysLive && (stateSaysOffline || playerOfflineText))
+  );
 
   const chatTa = [...document.querySelectorAll('#chat-control-panel-vm textarea, .chat-control-panel textarea, .chat-input-ctnr textarea, .chat-input-container textarea, .chat-input-panel textarea')].find(onScreen);
   const chatMaxLength = chatTa && Number.isFinite(chatTa.maxLength) && chatTa.maxLength > 0 ? chatTa.maxLength : 0;
@@ -253,13 +334,19 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
   // Compare public DOM IDs in the page; no IDs or account URLs leave the frame.
   const profileIds = new Set();
   if (loggedIn) {
-    for (const a of document.querySelectorAll('header a.header-entry-avatar[href], .bili-header a.header-entry-avatar[href], #bili-header-container a.header-entry-avatar[href]')) {
-      if (!onScreen(a)) continue;
-      try {
-        const u = new URL(a.href);
-        const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1];
-        if (u.origin === 'https://space.bilibili.com' && id) profileIds.add(id);
-      } catch { /* Unable to verify: preserve the chat line. */ }
+    const docs = [document];
+    try {
+      if (window !== window.top && window.top?.document) docs.push(window.top.document);
+    } catch { /* cross-origin top */ }
+    for (const doc of docs) {
+      for (const a of doc.querySelectorAll('header a.header-entry-avatar[href], .bili-header a.header-entry-avatar[href], #bili-header-container a.header-entry-avatar[href]')) {
+        if (doc === document && !onScreen(a)) continue;
+        try {
+          const u = new URL(a.href);
+          const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1];
+          if (u.origin === 'https://space.bilibili.com' && id) profileIds.add(id);
+        } catch { /* Unable to verify: preserve the chat line. */ }
+      }
     }
   }
   const ownId = profileIds.size === 1 ? [...profileIds][0] : '';
@@ -298,7 +385,7 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
   return {
     verified: true, verify, login, loggedIn, chatMaxLength,
     offline, hasControls, lines, wav, thumb, jpeg,
-    hasVideo: !!video && !!r && r.width > 10 && r.height > 10,
+    hasVideo,
     playing: !!video && !video.paused && !video.ended && video.readyState >= 2,
     currentTime: video ? video.currentTime : 0,
   };
@@ -307,23 +394,56 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
 const proveFrame = (frame, proof, expectedUrl) =>
   inspectFrame(frame, { mode: 'check', proof, expectedUrl }).catch(() => false);
 
-const resolveLiveState = async (page, captureAudio, writerMode, allowedIds, audioEpoch, proof) => {
-  const mainFrame = page.mainFrame();
+const resolveLiveState = async (
+  page, captureAudio, writerMode, allowedIds, audioEpoch, proof, frameGeneration, activityChild = null,
+) => {
   const options = { mode: 'sample', captureAudio, writerMode, audioEpoch, proof };
+  if (proof.activityShell && activityChild) {
+    const childUrl = activityChild.url();
+    const childGeneration = frameGeneration(activityChild);
+    const state = await inspectFrame(activityChild, { ...options, expectedUrl: childUrl });
+    return { frame: activityChild, sourceUrl: childUrl, frameGeneration: childGeneration, state };
+  }
+  const mainFrame = page.mainFrame();
+  const mainGeneration = frameGeneration(mainFrame);
   const mainState = await inspectFrame(mainFrame, { ...options, expectedUrl: proof.topUrl });
-  const primary = { frame: mainFrame, sourceUrl: proof.topUrl, state: mainState };
-  if (!mainState.verified || mainState.verify || mainState.login || mainState.hasVideo ||
-      mainState.hasControls || mainState.lines.length || mainState.offline) return primary;
+  const primary = { frame: mainFrame, sourceUrl: proof.topUrl, frameGeneration: mainGeneration, state: mainState };
+  if (!mainState.verified || mainState.verify || mainState.login) return primary;
+
+  // The room shell can contain verified chat even when the player sits in
+  // the room's existing verified iframe. Supplement pixels/audio only: the
+  // main room remains the source of chat and the action target never moves.
+  const mainPlaying = Boolean(mainState.hasVideo && mainState.playing);
+  const supplement = !writerMode && mainState.lines.length > 0 && !mainPlaying;
+  if (!supplement && (mainPlaying || (writerMode && mainState.hasControls))) return primary;
 
   const re = blancRe(allowedIds);
-  const child = page.frames().find((f) => f !== mainFrame && !f.isDetached() && re.test(f.url()));
+  const candidatePlayer = url => re.test(url) && (!supplement ||
+    /^https:\/\/live\.bilibili\.com\/blanc\/[1-9]\d{0,18}\/?(?:[?#]|$)/.test(url));
+  const child = page.frames().find((f) => f !== mainFrame && !f.isDetached() && candidatePlayer(f.url()));
   if (!child) return primary;
   const childUrl = child.url();
-  if (page.url() !== proof.topUrl || !re.test(childUrl)) return { ...primary, state: { verified: false } };
-  // URL is only the allowlist to inspect metadata. The child must prove its
-  // canonical room and parent again inside the same evaluation as its sample.
-  const state = await inspectFrame(child, { ...options, expectedUrl: childUrl });
-  return { frame: child, sourceUrl: childUrl, state };
+  const childGeneration = frameGeneration(child);
+  if (page.url() !== proof.topUrl || !candidatePlayer(childUrl)) return { ...primary, state: { verified: false } };
+  // The URL is merely an allowlist for inspection. The document and its
+  // parent both prove the same canonical room inside the sampling call.
+  const state = await inspectFrame(child, {
+    ...options, mode: supplement ? 'media-only' : options.mode, expectedUrl: childUrl,
+  });
+  const childBinding = { frame: child, sourceUrl: childUrl, frameGeneration: childGeneration };
+  if (!supplement) {
+    if (!state.verified || child.isDetached() || child.url() !== childUrl || frameGeneration(child) !== childGeneration) {
+      return primary;
+    }
+    if (mainState.offline && !(state.hasVideo && state.playing) && state.offline) return primary;
+    return { ...childBinding, state };
+  }
+  if (!state.verified || !state.hasVideo || !state.playing || state.verify || state.login ||
+      child.isDetached() || child.url() !== childUrl || frameGeneration(child) !== childGeneration) return primary;
+  return { ...primary, supplementalVideo: childBinding, state: {
+    ...mainState, offline: false, hasVideo: true, playing: true, currentTime: state.currentTime,
+    jpeg: state.jpeg, wav: state.wav, thumb: state.thumb,
+  } };
 };
 
 try {
@@ -358,12 +478,14 @@ try {
     await page.goto(`https://live.bilibili.com/${target}`, { waitUntil: 'domcontentloaded' });
 
     let lastTime = -1;
+    let lastPlaybackFrame = null;
     let stallCount = 0;
     let lastReloadAt = 0;
     let resolvedRoomId = '';
+    let resolvedShortId = '';
     let busy = false;
     let previous = new Set();
-    let boundRoom = '';
+    let boundRoom = ''; // Numeric route identity; the full URL remains pinned to each individual sample.
     let canWrite = false;
     let revision = -1;
     let offers = [];
@@ -374,13 +496,21 @@ try {
     let audioEpoch = 0;
     let observationEpoch = 0;
     let activeFrame = page.mainFrame();
+    let activeMediaFrame = null;
     let activeProof = null;
+    let hasLocalPreview = false;
     let pageGeneration = 0;
-    const sameRoom = () => {
-      if (!inRoom(page.url())) return false;
-      const pid = new URL(page.url()).pathname.replaceAll('/', '');
-      return pid === target || (Boolean(resolvedRoomId) && pid === resolvedRoomId);
+    const frameGenerations = new WeakMap();
+    const frameGeneration = frame => frameGenerations.get(frame) || 0;
+    const frameCurrent = binding => !binding.frame.isDetached() &&
+      binding.frame.url() === binding.sourceUrl && frameGeneration(binding.frame) === binding.frameGeneration;
+    const matchesProvedRoom = (pid) => {
+      if (!pid) return false;
+      return pid === target ||
+        (Boolean(resolvedRoomId) && pid === resolvedRoomId) ||
+        (Boolean(resolvedShortId) && pid === resolvedShortId);
     };
+    const sameRoom = () => matchesProvedRoom(roomPathId(page.url()));
     createInterface({input:process.stdin}).on('line', async raw => {
       let cmd;
       try { cmd = JSON.parse(raw); } catch { return; }
@@ -397,7 +527,10 @@ try {
       if (cmd.kind === 'permissions') {
         revision = cmd.revision;
         scanRequested = cmd.scan === true;
-        if (scanRequested) offers = [];
+        if (scanRequested) {
+          offers = [];
+          if (!busy && !sending && canWrite && typeof tick === 'function') void tick();
+        }
         return;
       }
       const binding = activeProof;
@@ -421,16 +554,20 @@ try {
       } finally { sending=false; }
     });
     page.on('framenavigated', frame => {
-      if (frame === page.mainFrame() || frame === activeFrame) {
+      frameGenerations.set(frame, frameGeneration(frame) + 1);
+      if (frame === page.mainFrame() || frame === activeFrame || frame === activeMediaFrame) {
         pageGeneration++;
         activeFrame = page.mainFrame();
-        if (activeProof || boundRoom) unverified();
+        activeMediaFrame = null;
+        if (activeProof || boundRoom || hasLocalPreview) unverified('navigation_changed');
       }
     });
     page.on('framedetached', frame => {
-      if (frame === activeFrame) {
+      frameGenerations.set(frame, frameGeneration(frame) + 1);
+      if (frame === activeFrame || frame === activeMediaFrame) {
         pageGeneration++;
-        unverified();
+        activeMediaFrame = null;
+        unverified('navigation_changed');
       }
     });
 
@@ -452,11 +589,13 @@ try {
       scanRequested = false;
       offers = [];
     }
-    function unverified() {
+    function unverified(reason = 'document_unverified', preview = '') {
       revokeProof();
       previous.clear();
+      hasLocalPreview = Boolean(preview);
       if (isWriter) emitWriter('verify', { exactRoom: false });
-      else emit({ status: 'room_unverified', exactRoom: false });
+      else if (preview) emit({ observationEpoch, localPreview: { room: target, jpeg: preview } });
+      else emit({ status: 'room_unverified', exactRoom: false, roomRejection: reason });
     }
     const tick = async () => {
       if (closed || busy || sending) return;
@@ -471,40 +610,126 @@ try {
           else emit({ status: 'login' });
           return;
         }
-        if (!inRoom(url) || (boundRoom && new URL(url).pathname !== boundRoom)) {
-          unverified();
+        const pathId = roomPathId(url);
+        if (!pathId) {
+          unverified('route_unrecognized');
+          return;
+        }
+        if (boundRoom && pathId !== boundRoom && pathId !== resolvedRoomId && pathId !== resolvedShortId) {
+          unverified('room_mismatch');
           return;
         }
 
-        const pathId = new URL(url).pathname.replaceAll('/', '');
         const meta = await inspectFrame(page.mainFrame(), { mode: 'identity', expectedUrl: url });
-        if (page.url() !== url || navigation !== pageGeneration) return;
-        if (!meta || !isRoomId(meta.roomId) ||
-            (pathId !== meta.roomId && pathId !== meta.shortId) ||
-            (target !== meta.roomId && target !== meta.shortId) ||
-            (resolvedRoomId && meta.roomId !== resolvedRoomId)) {
-          unverified();
+        if (page.url() !== url || navigation !== pageGeneration) {
+          unverified('navigation_changed');
           return;
         }
-        const proof = { topUrl: url, roomId: meta.roomId, target };
+
+        let effectiveMeta = meta;
+        let activityChild = null;
+        if ((meta?.reason === 'metadata_missing' || !isRoomId(meta?.roomId)) && meta?.activityShell) {
+          const topChallenge = await inspectFrame(page.mainFrame(), { mode: 'challenge-check', expectedUrl: url }).catch(() => ({}));
+          if (page.url() !== url || navigation !== pageGeneration) {
+            unverified('navigation_changed');
+            return;
+          }
+          if (topChallenge?.verify || topChallenge?.login) {
+            revokeProof();
+            const st = topChallenge.verify ? 'verify' : 'login';
+            if (isWriter) emitWriter(st, { loggedIn: false });
+            else emit({ status: st, loggedIn: false });
+            return;
+          }
+          const blancChild = page.frames().find(
+            (f) => f !== page.mainFrame() && !f.isDetached() && Boolean(blancPathId(f.url())),
+          );
+          if (blancChild) {
+            // Ensure an off-screen embedded /blanc/ player iframe is scrolled into view in headless Edge.
+            await blancChild.frameElement().then(el => el.scrollIntoViewIfNeeded().catch(() => {})).catch(() => {});
+            const childUrl = blancChild.url();
+            const childPath = blancPathId(childUrl);
+            const childMeta = await inspectFrame(blancChild, { mode: 'identity', expectedUrl: childUrl }).catch(() => null);
+            if (page.url() !== url || navigation !== pageGeneration || blancChild.isDetached() || blancChild.url() !== childUrl) {
+              unverified('navigation_changed');
+              return;
+            }
+            if (childMeta && !childMeta.reason && isRoomId(childMeta.roomId)) {
+              const childMatches = childPath === childMeta.roomId || (Boolean(childMeta.shortId) && childPath === childMeta.shortId);
+              if (!childMatches) {
+                unverified('room_mismatch');
+                return;
+              }
+              effectiveMeta = childMeta;
+              activityChild = blancChild;
+            } else if (childMeta?.reason === 'metadata_missing') {
+              const childChallenge = await inspectFrame(blancChild, { mode: 'challenge-check', expectedUrl: childUrl }).catch(() => ({}));
+              if (childChallenge?.verify || childChallenge?.login) {
+                revokeProof();
+                const st = childChallenge.verify ? 'verify' : 'login';
+                if (isWriter) emitWriter(st, { loggedIn: false });
+                else emit({ status: st, loggedIn: false });
+                return;
+              }
+            } else if (childMeta?.reason) {
+              unverified(childMeta.reason);
+              return;
+            }
+          }
+        }
+
+        if (effectiveMeta?.reason || !isRoomId(effectiveMeta?.roomId)) {
+          const reason = effectiveMeta?.reason || 'metadata_missing';
+          // A URL is not identity proof. Use only the requested or previously
+          // proved numeric route for a separate, owner-only picture when
+          // metadata is absent, never when evidence disagrees with that room.
+          if (!isWriter && reason === 'metadata_missing' && sameRoom()) {
+            const frame = page.mainFrame();
+            const epoch = observationEpoch;
+            const local = await inspectFrame(frame, { mode: 'local-preview', expectedUrl: url });
+            if (closed || page.url() !== url || navigation !== pageGeneration ||
+                frame.isDetached() || epoch !== observationEpoch) return;
+            if (local?.verify || local?.login) {
+              revokeProof();
+              emit({ status: local.verify ? 'verify' : 'login', loggedIn: false });
+              return;
+            }
+            unverified(reason, local.previewJpeg);
+          } else unverified(reason);
+          return;
+        }
+        const matchesMeta = (id) => id === effectiveMeta.roomId || (Boolean(effectiveMeta.shortId) && id === effectiveMeta.shortId);
+        if (!matchesMeta(pathId) || !matchesMeta(target) ||
+            (resolvedRoomId && effectiveMeta.roomId !== resolvedRoomId)) {
+          unverified('room_mismatch');
+          return;
+        }
+        const proof = { topUrl: url, roomId: effectiveMeta.roomId, target, activityShell: Boolean(activityChild) };
         // Identity preflight reads no live content. Pin the generation just
         // before collecting video, audio or text, including the iframe path.
         const sampleObservation = observationEpoch;
         const sampleEpoch = audioEpoch;
-        const { frame, sourceUrl, state } = await resolveLiveState(
-          page, audioEnabled, isWriter, [target, meta.roomId], sampleEpoch, proof,
+        const resolved = await resolveLiveState(
+          page, audioEnabled, isWriter, [target, effectiveMeta.roomId, effectiveMeta.shortId],
+          sampleEpoch, proof, frameGeneration, activityChild,
         );
+        const { frame, sourceUrl, state, supplementalVideo } = resolved;
         const stillCurrent = () => !closed && page.url() === url && navigation === pageGeneration &&
-          sampleObservation === observationEpoch && !frame.isDetached();
+          sampleObservation === observationEpoch && frameCurrent(resolved) &&
+          (!supplementalVideo || frameCurrent(supplementalVideo));
         if (!stillCurrent()) return;
-        const verified = state.verified && await proveFrame(frame, proof, sourceUrl);
+        const verified = state.verified && await proveFrame(frame, proof, sourceUrl) &&
+          (!supplementalVideo || await proveFrame(supplementalVideo.frame, proof, supplementalVideo.sourceUrl));
         if (!stillCurrent()) return;
         if (!verified) {
           unverified();
           return;
         }
-        resolvedRoomId = meta.roomId;
+        resolvedRoomId = effectiveMeta.roomId;
+        if (effectiveMeta.shortId) resolvedShortId = effectiveMeta.shortId;
+        hasLocalPreview = false;
         activeFrame = frame;
+        activeMediaFrame = supplementalVideo?.frame ?? null;
         activeProof = { frame, proof, sourceUrl };
 
         if (state.verify || state.login) {
@@ -523,7 +748,7 @@ try {
           }
           const readyNow = sameRoom() && (state.hasVideo || state.hasControls || state.lines.length);
           if (readyNow) {
-            boundRoom = new URL(url).pathname;
+            boundRoom = pathId;
             previous = new Set(state.lines.map(chatKey));
             emitWriter('ready', { lines, loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength,
               observationEpoch: sampleObservation });
@@ -534,7 +759,10 @@ try {
         }
 
         if (state.hasVideo && state.playing) {
-          stallCount = lastTime >= 0 && Math.abs(state.currentTime - lastTime) < 0.05 ? stallCount + 1 : 0;
+          const playbackFrame = supplementalVideo?.frame ?? frame;
+          stallCount = lastPlaybackFrame === playbackFrame && lastTime >= 0 &&
+            Math.abs(state.currentTime - lastTime) < 0.05 ? stallCount + 1 : 0;
+          lastPlaybackFrame = playbackFrame;
           lastTime = state.currentTime;
           if (stallCount >= 6 && Date.now() - lastReloadAt >= 60_000) {
             lastReloadAt = Date.now();
@@ -547,10 +775,13 @@ try {
           const status = stallCount >= 2 ? 'stalled' : 'playing';
           const out = { status, lines, exactRoom: sameRoom(), loggedIn: state.loggedIn,
             chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation };
-          boundRoom = new URL(url).pathname;
-          if (status === 'playing' && state.jpeg) {
-            out.jpeg = state.jpeg;
-            if (state.thumb) out.thumb = state.thumb;
+          boundRoom = pathId;
+          if (status === 'playing') {
+            if (state.jpeg) {
+              out.jpeg = state.jpeg;
+              if (state.thumb) out.thumb = state.thumb;
+            } else out.videoFrameUnavailable = true;
+            if (supplementalVideo) out.readOnlyVideo = true;
           }
           if (status === 'playing' && audioEnabled && sampleEpoch === audioEpoch && state.wav) {
             out.wav = state.wav;
@@ -558,7 +789,7 @@ try {
           }
           if (stillCurrent() && sameRoom()) {
             if (status === 'playing') previous = new Set(state.lines.map(chatKey));
-            canWrite = status === 'playing' && sameRoom() && state.loggedIn === true;
+            canWrite = status === 'playing' && !supplementalVideo && sameRoom() && state.loggedIn === true;
             emit(out);
             if (scanRequested && canWrite && !sending) {
               scanning = true;
@@ -578,10 +809,11 @@ try {
           }
         } else {
           lastTime = -1;
+          lastPlaybackFrame = null;
           stallCount = 0;
           if (url !== page.url()) return;
           if (!state.offline && state.lines.length && sameRoom()) {
-            boundRoom = new URL(url).pathname;
+            boundRoom = pathId;
             previous = new Set(state.lines.map(chatKey));
             emit({ status: 'chat_only', lines, exactRoom: true, loggedIn: state.loggedIn,
               chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation });

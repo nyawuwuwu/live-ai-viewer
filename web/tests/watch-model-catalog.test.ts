@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { OperatorApi } from '../src/api.ts';
-import { catalogApiInput, nextCodexEffort, readModelCatalog, type CatalogResult } from '../src/watchModelCatalog.ts';
+import {
+  OFFLINE_MODELS,
+  catalogApiInput,
+  catalogStorageKey,
+  loadCachedCatalog,
+  nextCodexEffort,
+  readModelCatalog,
+  saveCachedCatalog,
+  type CatalogResult,
+  type StorageLike,
+} from '../src/watchModelCatalog.ts';
 
 const token = 'syntheticoperator1234567890abcdef';
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
@@ -88,4 +98,42 @@ test('switching Codex never carries a stale effort to a model that did not repor
   for (const id of ['B', 'C', 'D', 'new-offline-id', '']) {
     assert.equal(nextCodexEffort('A', id, 'deep', rows), '');
   }
+});
+
+test('offline model presets default to empty and fetched catalogs persist per scope', () => {
+  assert.deepEqual(OFFLINE_MODELS, { codex: [], agy: [] });
+  const backing = new Map<string, string>();
+  const storage: StorageLike = {
+    getItem: key => backing.get(key) ?? null,
+    setItem: (key, value) => { backing.set(key, value); },
+    removeItem: key => { backing.delete(key); },
+  };
+  assert.equal(loadCachedCatalog('agy', undefined, storage), null);
+  const agyResult: CatalogResult = {
+    status: 'ok',
+    models: [{ id: 'gemini-helium-low' }, { id: 'gemini-4-neon-high' }],
+    truncated: false,
+  };
+  saveCachedCatalog('agy', undefined, agyResult, storage);
+  assert.deepEqual(loadCachedCatalog('agy', undefined, storage), agyResult);
+  // Transient errors must not wipe the previously saved list.
+  saveCachedCatalog('agy', undefined, { status: 'unavailable', models: [], truncated: false }, storage);
+  assert.deepEqual(loadCachedCatalog('agy', undefined, storage), agyResult);
+  // Explicit empty response clears stale saved entries.
+  saveCachedCatalog('agy', undefined, { status: 'empty', models: [], truncated: false }, storage);
+  assert.equal(loadCachedCatalog('agy', undefined, storage), null);
+
+  // API caches are scoped by provider + normalized base_url and never persist API keys.
+  const apiInput = catalogApiInput('openai_chat', 'https://api.example.com/v1', 'secret-key-xyz', false);
+  const apiResult: CatalogResult = { status: 'ok', models: [{ id: 'my-model' }], truncated: false };
+  saveCachedCatalog('api', apiInput, apiResult, storage);
+  const key = catalogStorageKey('api', apiInput);
+  assert.ok(!key.includes('secret-key-xyz'));
+  assert.ok(!(backing.get(key) ?? '').includes('secret-key-xyz'));
+  assert.deepEqual(loadCachedCatalog('api', { provider: 'openai_chat', base_url: 'https://api.example.com/v1' }, storage), apiResult);
+  assert.equal(loadCachedCatalog('api', { provider: 'gemini_native', base_url: 'https://api.example.com/v1' }, storage), null);
+
+  // Corrupted or invalid cached payloads fail closed.
+  backing.set(catalogStorageKey('codex'), '{"status":"ok","models":[{"id":"bad space"}],"truncated":false}');
+  assert.equal(loadCachedCatalog('codex', undefined, storage), null);
 });

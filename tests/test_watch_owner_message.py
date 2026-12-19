@@ -29,8 +29,8 @@ async def until(check, seconds=4):
 
 
 def make_app(tmp_path, monkeypatch):
-    (tmp_path / '.runtime').mkdir(mode=0o700)
-    (tmp_path / '.runtime' / 'data').mkdir(mode=0o700)
+    (tmp_path / '.runtime').mkdir(exist_ok=True)
+    (tmp_path / '.runtime' / 'data').mkdir(exist_ok=True)
     desk = Desktop(tmp_path, 8765)
     app = create_desktop_app(desk, operator_token=_OWNER, host="127.0.0.1", port=8765)
     transport = httpx.ASGITransport(app=app)
@@ -609,3 +609,36 @@ def test_recent_literal_guard_is_bounded_and_erased_with_the_run():
     assert not inbox.receipt(now + 1)["notice"]
     inbox.begin()
     assert inbox.run != initial_run and not inbox.echo_matches("退出前的私信", now + 2)
+
+
+def test_consecutive_owner_messages_preserve_prior_receipt_and_block_while_sending():
+    inbox = OwnerInbox()
+    inbox.begin()
+    now = 200.0
+    assert inbox.accept(1, "owner-msg-first-0001", "第一条私信", now) == "accepted"
+    taken = inbox.take(now + 1, api=True)
+    assert taken is not None and inbox.receipt(now + 1)["state"] == "sending"
+
+    # While #1 is still in-flight to Direct API, #2 must be rejected so #1's receipt is never overwritten.
+    assert inbox.accept(2, "owner-msg-second-002", "第二条私信", now + 2) == "owner_message_pending"
+    assert inbox.receipt(now + 2)["sequence"] == 1
+    assert inbox.receipt(now + 2)["state"] == "sending"
+
+    # #1 settles as unknown (model_unconfirmed); #2 can now be accepted without erasing #1's receipt.
+    inbox.api_receipt("owner-msg-first-0001", False)
+    assert inbox.receipt(now + 3)["state"] == "unknown"
+    assert inbox.accept(2, "owner-msg-second-002", "第二条私信", now + 4) == "accepted"
+    snap = inbox.receipt(now + 4)
+    assert snap["sequence"] == 2 and snap["state"] == "queued"
+    assert len(snap["recent"]) == 2
+    assert snap["recent"][0]["sequence"] == 1 and snap["recent"][0]["state"] == "unknown"
+    assert snap["recent"][0]["reason"] == "model_unconfirmed"
+    assert snap["recent"][1]["sequence"] == 2 and snap["recent"][1]["state"] == "queued"
+    assert "第一条私信" not in json.dumps(snap, ensure_ascii=False)
+    assert "第二条私信" not in json.dumps(snap, ensure_ascii=False)
+
+    # Echo block on #1 while #2 is queued attaches to #1, not the undelivered #2.
+    inbox.mark_blocked_echo()
+    snap_after = inbox.receipt(now + 5)
+    assert snap_after["recent"][0]["notice"] == "private_quote_blocked"
+    assert snap_after["recent"][1]["notice"] == ""

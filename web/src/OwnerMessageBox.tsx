@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, type OperatorApi } from './api'
 
-export interface OwnerMessageReceipt {
-  run: string
+export interface OwnerMessageHistoryItem {
   sequence: number
   id: string
   state: 'idle' | 'queued' | 'sending' | 'forwarded' | 'unknown' | 'not_sent'
   reason: string
   notice?: string
+}
+
+export interface OwnerMessageReceipt extends OwnerMessageHistoryItem {
+  run: string
   available?: boolean
   gift_blocker?: string
+  recent?: OwnerMessageHistoryItem[]
 }
 
 type Attempt = { id: string, sequence: number, text: string }
@@ -27,7 +31,7 @@ const giftHints: Record<string, string> = {
   no_allowed_gift: '未找到符合白名单的已识别礼物。',
 }
 
-function statusText(item?: OwnerMessageReceipt) {
+function statusText(item?: Pick<OwnerMessageHistoryItem, 'state' | 'reason'>) {
   switch (item?.state) {
     case 'queued': return '已排队，等 AI 观众下一轮读取。'
     case 'sending': return '正在交给当前模型…'
@@ -42,6 +46,21 @@ function statusText(item?: OwnerMessageReceipt) {
     } as Record<string, string>)[item.reason] || '带话未发出。'
     default: return ''
   }
+}
+
+function mergedHistory(receipt?: OwnerMessageReceipt, local?: OwnerMessageReceipt): OwnerMessageHistoryItem[] {
+  const bySeq = new Map<number, OwnerMessageHistoryItem>()
+  const add = (row?: OwnerMessageHistoryItem) => {
+    if (!row || !row.sequence || row.state === 'idle') return
+    bySeq.set(row.sequence, row)
+  }
+  for (const row of receipt?.recent ?? []) add(row)
+  if (receipt && receipt.sequence > 0 && !bySeq.has(receipt.sequence)) add(receipt)
+  if (local && local.sequence > 0) {
+    const existing = bySeq.get(local.sequence)
+    if (!existing) add(local)
+  }
+  return [...bySeq.values()].sort((a, b) => b.sequence - a.sequence)
 }
 
 function requestId() {
@@ -59,9 +78,10 @@ export default function OwnerMessageBox({api, receipt, watchId, room, disabled, 
   const [busy, setBusy] = useState(false)
   const submitting = useRef(false)
   const state = local && local.sequence > (receipt?.sequence ?? 0) ? local : receipt
+  const history = mergedHistory(receipt, local)
   const uncertain = Boolean(attempt && alert && (receipt?.sequence ?? 0) < attempt.sequence)
   const canSend = Boolean(!disabled && !busy && receipt?.available && receipt.run
-    && state?.state !== 'queued' && draft.trim())
+    && state?.state !== 'queued' && state?.state !== 'sending' && draft.trim())
 
   useEffect(() => {
     if (!attempt || !receipt || receipt.sequence < attempt.sequence) return
@@ -93,7 +113,7 @@ export default function OwnerMessageBox({api, receipt, watchId, room, disabled, 
         setAlert('带话为空、太长或包含不受支持的字符、密码或密钥。请检查后再发送。')
         setAttempt(undefined)
       } else if (error instanceof ApiError && error.status === 409) {
-        setAlert(error.code === 'owner_message_pending' ? '前一条还在排队，本条未发出。'
+        setAlert(error.code === 'owner_message_pending' ? '上一条还在排队或发送中，本条未发出。'
           : '本轮状态已变化，这条带话没有发送。')
         setAttempt(undefined)
       } else {
@@ -124,8 +144,16 @@ export default function OwnerMessageBox({api, receipt, watchId, room, disabled, 
     </small>
     {receipt?.gift_blocker && giftHints[receipt.gift_blocker] &&
       <small>{giftHints[receipt.gift_blocker]}</small>}
-    {statusText(state) && <p role="status">{statusText(state)}</p>}
-    {receipt?.notice === 'private_quote_blocked' &&
+    {history.length === 1 && statusText(history[0]) && <p role="status">{statusText(history[0])}</p>}
+    {history.length > 1 && <div className="watch-owner-history" role="status">
+      {history.slice(0, 5).map(item => (
+        <div key={item.sequence + ':' + item.id}>
+          <span>第 {item.sequence} 条：{statusText(item)}</span>
+          {item.notice === 'private_quote_blocked' && <span>（已拦截复述）</span>}
+        </div>
+      ))}
+    </div>}
+    {history.length <= 1 && receipt?.notice === 'private_quote_blocked' &&
       <p role="status">已拦截对带话的复述，没有显示或发出该回复。</p>}
     {alert && <p role="alert">{alert}</p>}
   </form>

@@ -490,22 +490,6 @@ class DesktopConsole:
                 "applied": False,
             }
 
-    def preview_persona(self) -> dict[str, Any]:
-        with self._lock:
-            name = self._persona.name
-            rev = self._persona.revision
-        return {
-            "mode": "fake_preview",
-            "persona_revision": rev,
-            "proposal": {
-                "proposal_type": "send_message",
-                "text": f"收到！{name} 在前排蹲着看呢～",
-                "reason": "本地示例预览（未调用外部模型）",
-            },
-            "external_model_calls": 0,
-            "applied": False,
-        }
-
 
 def create_desktop_app(
     desktop: Desktop,
@@ -583,11 +567,6 @@ def create_desktop_app(
             return _error(400, "invalid_persona")
         desktop.watch.sync_persona({k: saved[k] for k in ("name", "instructions") if k in saved})
         return _bounded_json(saved)
-
-    @app.post("/v1/persona/preview")
-    async def preview_persona(request: Request) -> Response:
-        await _json_body(request, empty=True)
-        return _bounded_json(console.preview_persona())
 
     if mount_ui:
         mount_web_ui(app, directory=ui_dir)

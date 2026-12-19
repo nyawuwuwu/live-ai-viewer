@@ -150,10 +150,8 @@ const LLM_TEST_STATUS_LABELS: Record<string, string> = {
 
 export default function WatchMediaSettings({
   api,
-  onWatch,
 }: {
   api: OperatorApi;
-  onWatch: () => void;
 }) {
   const [saved, setSaved] = useState<MediaSettingsPublic | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -262,7 +260,7 @@ export default function WatchMediaSettings({
         // Do not reapply an unlisted legacy setting when saving unrelated changes.
         ...(!keepOldEffort && { codex_model: draft.codex_model.trim(), codex_effort: draft.codex_effort }),
         agy_model: draft.agy_model.trim(),
-        agy_effort: draft.agy_effort,
+        agy_effort: '',
         llm_api_provider: draft.llm_api_provider,
         llm_api_base_url: draft.llm_api_base_url.trim(),
         llm_api_model: draft.llm_api_model.trim(),
@@ -391,20 +389,15 @@ export default function WatchMediaSettings({
   }
 
   return (
-    <section aria-labelledby="watch-media-heading" className="grid gap-4">
-      <header className="page-heading">
-        <div className="section-header">
-          <div>
-            <p className="eyebrow">DESKTOP WATCH PERCEPTION</p>
-            <h1 id="watch-media-heading">陪看模型、采样与听声设置</h1>
-          </div>
-          <button type="button" className="button secondary compact" onClick={onWatch}>
-            返回直播陪看
-          </button>
+    <section aria-labelledby="watch-media-heading" className="watch-tools">
+      <header className="section-header">
+        <div>
+          <p className="eyebrow">MODEL &amp; PERCEPTION</p>
+          <h1 id="watch-media-heading">模型与感知设置</h1>
+          <p className="muted">
+            配置 Codex / 反重力 CLI 与自定义直连 API，以及画面帧差采样、主播语音转写和 AI 发言间隔。
+          </p>
         </div>
-        <p className="muted">
-          配置直连大模型 API、Codex / 反重力 CLI 模型与思考深度，以及画面帧差频率、无头静音音频转写和 AI 发言冷却。
-        </p>
       </header>
 
       {loading && <p className="notice">正在读取设置…</p>}
@@ -420,19 +413,100 @@ export default function WatchMediaSettings({
       )}
 
       {draft && saved && (
-        <form onSubmit={(e) => void save(e)} noValidate className="grid gap-4">
-          <section className="card grid gap-3" aria-labelledby="llm-api-heading">
+        <form onSubmit={(e) => void save(e)} noValidate className="watch-tools-form">
+          <section className="card" aria-labelledby="interaction-cli-heading">
             <div className="section-header">
-              <h2 id="llm-api-heading">主对话大模型 API（直连陪看）</h2>
-              <span className="tag">
-                {saved.llm_api_model ? `${saved.llm_api_model}${saved.llm_api_has_key ? '' : '（无密钥）'}` : '未配置'}
+              <div>
+                <h2 id="interaction-cli-heading">CLI 模型与窗口（Codex / 反重力）</h2>
+                <p className="muted">分别读取本机 CLI 支持的模型列表并自动保存供下次选择（不会启动对话）；默认不内置过时预设，也可直接手填 ID 后保存。</p>
+              </div>
+              <span className="tag">主力模式</span>
+            </div>
+            <div className="settings-subgrid">
+              <div className="settings-subcard">
+                <h3>Codex CLI</h3>
+                <CatalogPicker
+                  id="cli-codex-preset" source="codex" catalog={codexCatalog}
+                  modelId={draft.codex_model} onChoose={chooseCodexModel} disabled={saving}
+                />
+                <div className="field">
+                  <label htmlFor="cli-codex-model">模型 ID（留空用 Codex 默认）</label>
+                  <input
+                    id="cli-codex-model"
+                    value={draft.codex_model}
+                    maxLength={128}
+                    placeholder="如 gpt-5.4"
+                    onChange={(e) => chooseCodexModel(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="cli-codex-effort">思考深度（reasoning effort）</label>
+                  <select
+                    id="cli-codex-effort"
+                    value={needsEffortChoice ? '#choose' : draft.codex_effort}
+                    aria-describedby="cli-codex-effort-note"
+                    onChange={(e) => updateDraft({ codex_effort: e.target.value })}
+                  >
+                    {needsEffortChoice && <option value="#choose" disabled hidden>请重新选择</option>}
+                    <option value="">{codexEntry?.default_effort ? `模型默认（${codexEntry.default_effort}）` : '模型默认'}</option>
+                    {codexEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+                    {unlistedEffort && !needsEffortChoice &&
+                      <option value={draft.codex_effort}>{draft.codex_effort}（原设置，未验证）</option>}
+                  </select>
+                  <small id="cli-codex-effort-note">
+                    {needsEffortChoice
+                      ? `当前模型未列出原深度「${draft.codex_effort}」。${keepOldEffort ? '仍可保存其他设置。' : '保存前请重新选择。'}`
+                      : reportedEfforts !== undefined ? '深度来自已获取的模型列表。'
+                        : '获取 Codex 模型列表后会自动对齐支持的深度；未拉取时可暂选常用深度。'}
+                  </small>
+                </div>
+              </div>
+
+              <div className="settings-subcard">
+                <h3>反重力 CLI</h3>
+                <CatalogPicker
+                  id="cli-agy-preset" source="agy" catalog={agyCatalog}
+                  modelId={draft.agy_model} onChoose={id => updateDraft({ agy_model: id })} disabled={saving}
+                />
+                <div className="field">
+                  <label htmlFor="cli-agy-model">模型 ID（可手填）</label>
+                  <input
+                    id="cli-agy-model"
+                    value={draft.agy_model}
+                    maxLength={128}
+                    placeholder="如 gemini-4-hydrogen-high"
+                    onChange={(e) => updateDraft({ agy_model: e.target.value })}
+                  />
+                  <small className="muted">
+                    反重力模型 ID 本身已按思考强度（low / medium / high / xhigh）划分，直接选择对应档位即可。
+                  </small>
+                </div>
+              </div>
+            </div>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={draft.hide_cli}
+                onChange={(e) => updateDraft({ hide_cli: e.target.checked })}
+              />
+              <span>后台隐藏 CLI 命令行窗口（取消勾选可在 Windows 弹出实时输出窗口便于排查）</span>
+            </label>
+          </section>
+
+          <section className="card" aria-labelledby="llm-api-heading">
+            <div className="section-header">
+              <div>
+                <h2 id="llm-api-heading">自定义对话 API（直连陪看与试聊）</h2>
+                <p className="muted">
+                  不依赖本机 CLI，工作台直接调用下方 API 看播、发弹幕、送礼与「人设试聊」（按已核验房间记忆上下文）。
+                </p>
+              </div>
+              <span className={'tag ' + (saved.llm_api_model ? 'positive' : '')}>
+                {saved.llm_api_model ? `${saved.llm_api_model}${saved.llm_api_has_key ? '' : ' · 无密钥'}` : '未配置'}
               </span>
             </div>
-            <p className="muted">
-              无需启动 Codex 或反重力 CLI，工作台直接调用下方 API 看播、发弹幕和送礼物（按直播间自动记忆上下文，保存后可在直播陪看页点「允许并启动 API」）。
-            </p>
-            <small className="muted">离线配置示例（不会读取模型列表）：</small>
             <div className="actions">
+              <small>快速填入常用示例：</small>
               <button
                 type="button"
                 className="button compact secondary"
@@ -506,7 +580,7 @@ export default function WatchMediaSettings({
             </div>
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="llm-api-provider">对话 API 协议</label>
+                <label htmlFor="llm-api-provider">接口协议</label>
                 <select
                   id="llm-api-provider"
                   value={draft.llm_api_provider}
@@ -518,17 +592,7 @@ export default function WatchMediaSettings({
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="llm-api-model">对话模型 ID（可手填）</label>
-                <input
-                  id="llm-api-model"
-                  value={draft.llm_api_model}
-                  maxLength={128}
-                  placeholder="如 deepseek-chat / gemini-2.5-flash / gpt-4o-mini"
-                  onChange={(e) => updateDraft({ llm_api_model: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="llm-api-base-url">接口 Base URL（留空用官方默认）</label>
+                <label htmlFor="llm-api-base-url">Base URL（留空用官方默认）</label>
                 <input
                   id="llm-api-base-url"
                   value={draft.llm_api_base_url}
@@ -553,8 +617,8 @@ export default function WatchMediaSettings({
                   value={draft.llm_api_key}
                   placeholder={
                     saved.llm_api_has_key
-                      ? '仅同一协议和地址可留空复用已存密钥'
-                      : '输入密钥（仅存本机私有配置；本机回环地址可留空）'
+                      ? '同一协议和地址可留空复用已存密钥'
+                      : '仅存本机私有配置；本机回环地址可留空'
                   }
                   onChange={(e) => updateDraft({ llm_api_key: e.target.value })}
                 />
@@ -571,28 +635,35 @@ export default function WatchMediaSettings({
                   onChange={(e) => updateDraft({ llm_api_temperature: e.target.value })}
                 />
               </div>
+              <div className="field">
+                <label htmlFor="llm-api-model">对话模型 ID（可手填）</label>
+                <input
+                  id="llm-api-model"
+                  value={draft.llm_api_model}
+                  maxLength={128}
+                  placeholder="如 deepseek-chat / gemini-2.5-flash / gpt-4o-mini"
+                  onChange={(e) => updateDraft({ llm_api_model: e.target.value })}
+                />
+              </div>
+              <CatalogPicker
+                id="llm-api-catalog" source="api" catalog={apiCatalog}
+                modelId={draft.llm_api_model} onChoose={id => updateDraft({ llm_api_model: id })} disabled={saving}
+              />
             </div>
-            <CatalogPicker
-              id="llm-api-catalog" source="api" catalog={apiCatalog}
-              modelId={draft.llm_api_model} onChoose={id => updateDraft({ llm_api_model: id })} disabled={saving}
-            />
             {saved.llm_api_has_key && !draft.llm_api_key.trim() && (
-              <label className="flex items-center gap-2">
+              <label className="check-row">
                 <input type="checkbox" checked={skipSavedCatalogKey}
                   onChange={e => setSkipSavedCatalogKey(e.target.checked)} />
-                本次获取列表不使用已存密钥（不更改设置）
+                <span>获取模型列表时不使用已存密钥（不影响已保存配置）</span>
               </label>
             )}
-            <small className="muted">
-              按草稿中的协议、地址和密钥获取列表，不调用模型。选择只改草稿，保存后可单独测试对话。
-            </small>
-            <label className="flex items-center gap-2">
+            <label className="check-row">
               <input
                 type="checkbox"
                 checked={draft.llm_api_vision}
                 onChange={(e) => updateDraft({ llm_api_vision: e.target.checked })}
               />
-              该模型支持看图（开启后将随更新附带直播截图；纯文本模型如 deepseek-chat 请保持关闭）
+              <span>该模型支持看图（开启后随更新附带直播截图；纯文本模型如 deepseek-chat 请保持关闭）</span>
             </label>
             <div className="actions">
               <button
@@ -613,7 +684,7 @@ export default function WatchMediaSettings({
                   清除已存对话密钥
                 </button>
               )}
-              {dirty && <small className="muted">修改后请先点击下方保存，再测试对话 API。</small>}
+              {dirty && <small>请先点击底部保存，再测试对话 API。</small>}
             </div>
             {llmTestNotice && (
               <p className={llmTestOk ? 'notice' : 'notice error'} role="status">
@@ -621,19 +692,22 @@ export default function WatchMediaSettings({
               </p>
             )}
           </section>
+
           <section className="card" aria-labelledby="vision-cadence-heading">
             <div className="section-header">
-              <h2 id="vision-cadence-heading">画面帧差采样（给 AI）</h2>
+              <div>
+                <h2 id="vision-cadence-heading">画面帧差采样与发言节奏</h2>
+                <p className="muted">
+                  本机预览保持每 3 秒刷新；传给 AI 的画面按帧差自动调频，纯弹幕或语音更新不会重复发送旧图。
+                </p>
+              </div>
               <span className="tag">
-                {saved.image_fast_sec}s / {saved.image_slow_sec}s
+                画面 {saved.image_fast_sec}s/{saved.image_slow_sec}s · 发言 {saved.reply_cooldown_sec}s
               </span>
             </div>
-            <p className="muted">
-              工作台本地预览仍每 3 秒刷新；发给 AI 的图片会按帧差自动调频，且纯弹幕或语音唤醒不会重复重发旧图。
-            </p>
             <div className="form-grid">
               <div className="field">
-                <label htmlFor="media-fast-sec">变化大时采样间隔（秒，3–60）</label>
+                <label htmlFor="media-fast-sec">画面变化大时采样间隔（秒，3–60）</label>
                 <input
                   id="media-fast-sec"
                   type="number"
@@ -645,7 +719,7 @@ export default function WatchMediaSettings({
                 />
               </div>
               <div className="field">
-                <label htmlFor="media-slow-sec">变化小时采样间隔（秒，5–300）</label>
+                <label htmlFor="media-slow-sec">画面变化小时采样间隔（秒，5–300）</label>
                 <input
                   id="media-slow-sec"
                   type="number"
@@ -668,24 +742,38 @@ export default function WatchMediaSettings({
                   onChange={(e) => updateDraft({ frame_diff_threshold: e.target.value })}
                 />
               </div>
+              <div className="field">
+                <label htmlFor="media-reply-cooldown">AI 发言最短间隔（秒，5–300）</label>
+                <input
+                  id="media-reply-cooldown"
+                  type="number"
+                  min={5}
+                  max={300}
+                  step={1}
+                  value={draft.reply_cooldown_sec}
+                  onChange={(e) => updateDraft({ reply_cooldown_sec: e.target.value })}
+                />
+              </div>
             </div>
           </section>
 
           <section className="card" aria-labelledby="audio-listening-heading">
             <div className="section-header">
-              <h2 id="audio-listening-heading">主播语音与听声设置</h2>
-              <span className="tag">
+              <div>
+                <h2 id="audio-listening-heading">主播语音与听声转写</h2>
+                <p className="muted">
+                  「后台看直播」在无头浏览器中静音采集音频，本机扬声器不会出声；开启 API 转写后会把人声切片发往所配服务（本机或云端）。
+                </p>
+              </div>
+              <span className={'tag ' + (draft.audio_mode === 'api' && saved.audio_ready ? 'positive' : '')}>
                 {draft.audio_mode === 'api'
                   ? 'API 转写'
                   : draft.audio_mode === 'local'
-                    ? '本地听声接口（预留）'
+                    ? '本地听声（预留）'
                     : '已关闭音频'}
               </span>
             </div>
-            <p className="muted">
-              「后台看直播」在无头 Edge 中静音采集音频，本机扬声器不会出声。使用 API 转写时，采集的音频会发送到你配置的转写服务（本机或云端）。
-            </p>
-            <div className="form-grid">
+            <div className="form-grid-3">
               <div className="field">
                 <label htmlFor="media-audio-mode">音频处理方式</label>
                 <select
@@ -694,12 +782,12 @@ export default function WatchMediaSettings({
                   onChange={(e) => updateDraft({ audio_mode: e.target.value as AudioMode })}
                 >
                   <option value="api">API 转写（推荐）</option>
-                  <option value="local">本地听声接口（预留 · 需挂载本地 ASR 后端）</option>
+                  <option value="local">本地听声接口（预留）</option>
                   <option value="off">关闭音频采集</option>
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="media-audio-interval">语音频率 / 切片间隔（秒，3–60）</label>
+                <label htmlFor="media-audio-interval">切片间隔（秒，3–60）</label>
                 <input
                   id="media-audio-interval"
                   type="number"
@@ -709,7 +797,6 @@ export default function WatchMediaSettings({
                   value={draft.audio_interval_sec}
                   onChange={(e) => updateDraft({ audio_interval_sec: e.target.value })}
                 />
-                <small>每轮按顺序转写，每段最多 10 秒；长间隔可能产生多次 API 请求。转写太慢时最多保留最近 120 秒待处理音频。</small>
               </div>
               <div className="field">
                 <label htmlFor="media-silence-rms">静音过滤阈值 RMS（0.001–0.20）</label>
@@ -724,12 +811,16 @@ export default function WatchMediaSettings({
                 />
               </div>
             </div>
+            {draft.audio_mode !== 'off' && (
+              <small>每段最多转写 10 秒，转写过慢时最多保留最近 120 秒待处理音频并丢弃更早片段。</small>
+            )}
 
             {draft.audio_mode === 'local' && (
-              <div className="grid gap-3">
+              <div className="settings-subcard">
+                <h3>本地 ASR 引擎（接口预留）</h3>
                 <div className="form-grid">
                   <div className="field">
-                    <label htmlFor="media-local-engine">本地 ASR 引擎（接口预留）</label>
+                    <label htmlFor="media-local-engine">目标引擎</label>
                     <select
                       id="media-local-engine"
                       value={draft.local_asr_engine}
@@ -737,7 +828,7 @@ export default function WatchMediaSettings({
                         updateDraft({ local_asr_engine: e.target.value as LocalAsrEngine })
                       }
                     >
-                      <option value="sensevoice">SenseVoiceSmall（中文直播/唱歌/BGM 标签推荐）</option>
+                      <option value="sensevoice">SenseVoiceSmall（中文直播/唱歌/BGM 推荐）</option>
                       <option value="faster_whisper">faster-whisper (large-v3-turbo)</option>
                       <option value="custom">自定义本地实现 (Custom)</option>
                     </select>
@@ -758,13 +849,14 @@ export default function WatchMediaSettings({
                   </div>
                 </div>
                 <p className="notice">
-                  当前仅预留本地听声后端接口（未内置下载模型权重，测试或运行时会返回“未加载权重”）。若本机已跑独立 Whisper/SenseVoice HTTP 服务，请先在上方选择「API 转写（推荐）」并填 Base URL 为 <code>http://127.0.0.1:8000/v1</code>（免密钥）。
+                  当前仅预留本地听声后端接口（未内置权重）。若本机已运行独立 Whisper/SenseVoice HTTP 服务，请选择上方「API 转写（推荐）」并填写 Base URL 为 <code>http://127.0.0.1:8000/v1</code>（免密钥）。
                 </p>
               </div>
             )}
 
             {draft.audio_mode === 'api' && (
-              <div className="grid gap-3">
+              <div className="settings-subcard">
+                <h3>转写服务配置</h3>
                 <div className="form-grid">
                   <div className="field">
                     <label htmlFor="media-api-provider">听声 API 协议</label>
@@ -782,10 +874,10 @@ export default function WatchMediaSettings({
                         OpenAI 兼容音频对话 (/chat/completions · input_audio)
                       </option>
                       <option value="gemini_native">
-                        Gemini 原生音频 (generateContent · inline_data · 最准分说话/唱歌/BGM)
+                        Gemini 原生音频 (generateContent · 分辨说话/唱歌/BGM 最准)
                       </option>
                       <option value="deepseek_asr">
-                        DeepSeek 官方语音识别 (/v1/tools/asr · 批式)
+                        DeepSeek 语音识别 (/v1/tools/asr)
                       </option>
                     </select>
                   </div>
@@ -808,7 +900,7 @@ export default function WatchMediaSettings({
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="media-api-base-url">接口 Base URL（留空用官方默认）</label>
+                    <label htmlFor="media-api-base-url">Base URL（留空用官方默认）</label>
                     <input
                       id="media-api-base-url"
                       value={draft.audio_api_base_url}
@@ -834,13 +926,13 @@ export default function WatchMediaSettings({
                       placeholder={
                         saved.audio_api_has_key
                           ? `已保存（${saved.audio_api_key_hint}），同一服务留空保留`
-                          : '输入密钥（仅存本机私有配置，不回传）'
+                          : '仅存本机私有配置；本机回环地址可留空'
                       }
                       onChange={(e) => updateDraft({ audio_api_key: e.target.value })}
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="media-api-lang">语言代码（转写接口用，可选）</label>
+                    <label htmlFor="media-api-lang">语言代码（可选）</label>
                     <input
                       id="media-api-lang"
                       value={draft.audio_api_language}
@@ -850,7 +942,7 @@ export default function WatchMediaSettings({
                     />
                   </div>
                   <div className="field">
-                    <label htmlFor="media-api-prompt">补充词汇/提示（可选）</label>
+                    <label htmlFor="media-api-prompt">热词 / 提示（可选）</label>
                     <input
                       id="media-api-prompt"
                       value={draft.audio_api_prompt}
@@ -876,10 +968,10 @@ export default function WatchMediaSettings({
                       disabled={saving || testing}
                       onClick={() => void clearApiKey()}
                     >
-                      清除已存密钥
+                      清除已存听声密钥
                     </button>
                   )}
-                  {dirty && <small className="muted">修改后请先点击下方保存，再测试接口。</small>}
+                  {dirty && <small>请先点击底部保存，再测试听声 API。</small>}
                 </div>
                 {testNotice && (
                   <p className={testOk ? 'notice' : 'notice error'} role="status">
@@ -890,131 +982,38 @@ export default function WatchMediaSettings({
             )}
           </section>
 
-          <section className="card grid gap-3" aria-labelledby="interaction-cli-heading">
+          <div className={'card sticky-save-bar' + (dirty ? ' dirty' : '')}>
             <div className="section-header">
-              <h2 id="interaction-cli-heading">CLI 模型、发言频率与窗口</h2>
+              <div className="actions">
+                <button type="submit" className="button" disabled={saving || !dirty}>
+                  {saving ? '保存中…' : '保存陪看设置'}
+                </button>
+                {dirty && (
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={saving}
+                    onClick={() => {
+                      setDraft(makeDraft(saved));
+                      setError('');
+                      setMessage('');
+                      setTestNotice('');
+                      setLlmTestNotice('');
+                    }}
+                  >
+                    放弃未保存修改
+                  </button>
+                )}
+              </div>
+              {message ? (
+                <span className="tag positive" role="status">{message}</span>
+              ) : dirty ? (
+                <span className="tag">有未保存修改</span>
+              ) : (
+                <small>设置已同步，后台陪看将持续运行直至手动停止。</small>
+              )}
             </div>
-            <p className="muted">分别读取本机 CLI 返回的模型，不会启动对话。离线预设和手填 ID 不代表本机支持；选择后须保存。</p>
-            <div className="form-grid">
-              <CatalogPicker
-                id="cli-codex-preset" source="codex" catalog={codexCatalog}
-                modelId={draft.codex_model} onChoose={chooseCodexModel} disabled={saving}
-              />
-              <div className="field">
-                <label htmlFor="cli-codex-model">Codex 模型 ID（可直接修改，留空用默认）</label>
-                <input
-                  id="cli-codex-model"
-                  value={draft.codex_model}
-                  maxLength={128}
-                  placeholder="留空用 Codex 默认，如 gpt-5.4"
-                  onChange={(e) => chooseCodexModel(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cli-codex-effort">Codex 思考深度（reasoning effort）</label>
-                <select
-                  id="cli-codex-effort"
-                  value={needsEffortChoice ? '#choose' : draft.codex_effort}
-                  aria-describedby="cli-codex-effort-note"
-                  onChange={(e) => updateDraft({ codex_effort: e.target.value })}
-                >
-                  {needsEffortChoice && <option value="#choose" disabled hidden>请重新选择</option>}
-                  <option value="">{codexEntry?.default_effort ? `模型默认（${codexEntry.default_effort}）` : '模型默认'}</option>
-                  {codexEfforts.map(effort => <option key={effort} value={effort}>{effort}</option>)}
-                  {unlistedEffort && !needsEffortChoice &&
-                    <option value={draft.codex_effort}>{draft.codex_effort}（原设置，未验证）</option>}
-                </select>
-                <small id="cli-codex-effort-note">
-                  {needsEffortChoice
-                    ? `当前模型未列出原深度「${draft.codex_effort}」。${keepOldEffort ? '仍可保存其他设置。' : '保存前请重新选择。'}`
-                    : reportedEfforts !== undefined ? '深度来自本次获取的模型列表。'
-                      : '尚无该模型报告的深度，以下拉框中的离线选项为参考。'}
-                  切换模型时，仅保留新模型明确支持的原深度，否则恢复默认。
-                </small>
-              </div>
-              <CatalogPicker
-                id="cli-agy-preset" source="agy" catalog={agyCatalog}
-                modelId={draft.agy_model} onChoose={id => updateDraft({ agy_model: id })} disabled={saving}
-              />
-              <div className="field">
-                <label htmlFor="cli-agy-model">反重力模型 ID（可直接修改）</label>
-                <input
-                  id="cli-agy-model"
-                  value={draft.agy_model}
-                  maxLength={128}
-                  placeholder="如 gemini-4-hydrogen-high"
-                  onChange={(e) => updateDraft({ agy_model: e.target.value })}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="cli-agy-effort">反重力思考深度（effort）</label>
-                <select
-                  id="cli-agy-effort"
-                  value={draft.agy_effort}
-                  onChange={(e) => updateDraft({ agy_effort: e.target.value })}
-                >
-                  <option value="">默认</option>
-                  <option value="none">none</option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
-                  <option value="max">max</option>
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor="media-reply-cooldown">AI 发言最短间隔（秒，5–300）</label>
-                <input
-                  id="media-reply-cooldown"
-                  type="number"
-                  min={5}
-                  max={300}
-                  step={1}
-                  value={draft.reply_cooldown_sec}
-                  onChange={(e) => updateDraft({ reply_cooldown_sec: e.target.value })}
-                />
-              </div>
-            </div>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={draft.hide_cli}
-                onChange={(e) => updateDraft({ hide_cli: e.target.checked })}
-              />
-              后台隐藏 Codex / 反重力 CLI 窗口（取消勾选可在 Windows 弹出实时输出窗口便于观察）
-            </label>
-            <p className="muted">
-              后台陪看与看播进程将持续运行直到手动点停止、切换暂停或关掉服务端窗口（已取消 75 秒休眠自动停播设定）。
-            </p>
-          </section>
-
-          <section className="card">
-            {message && (
-              <p className="notice" role="status">
-                {message}
-              </p>
-            )}
-            <div className="actions">
-              <button type="submit" className="button" disabled={saving || !dirty}>
-                {saving ? '保存中…' : '保存陪看设置'}
-              </button>
-              <button
-                type="button"
-                className="button secondary"
-                disabled={saving}
-                onClick={() => {
-                  setDraft(makeDraft(saved));
-                  setError('');
-                  setMessage('');
-                  setTestNotice('');
-                  setLlmTestNotice('');
-                }}
-              >
-                {dirty ? '放弃未保存修改' : '重置草稿'}
-              </button>
-            </div>
-          </section>
+          </div>
         </form>
       )}
     </section>

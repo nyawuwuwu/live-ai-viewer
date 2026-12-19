@@ -11,7 +11,7 @@ export type QuickStage = 'opening' | 'waiting' | 'launching' | 'cancelling'
 export const quickStages: Record<QuickStage, string> = {
   opening: '正在启动后台观看…',
   waiting: '等待指定房间的画面或弹幕…',
-  launching: '已确认房间，正在启动观众…',
+  launching: '正在启动观众…',
   cancelling: '正在取消并停止本次观看…',
 }
 
@@ -24,8 +24,21 @@ interface WatchSourceState {
   source: string
   room: string
   status: string
+  room_rejection_reason?: string
   ready: boolean
   exact_room: boolean
+}
+
+function timeoutDetail(status: string, rejection: string): string {
+  if (status === 'room_unverified') {
+    if (rejection === 'room_mismatch' || rejection === 'route_unrecognized') return '（页面已跳转到其他位置）'
+    if (rejection === 'metadata_conflict') return '（页面房间信息冲突）'
+    return '（未能核实当前房间信息）'
+  }
+  if (status === 'waiting') return '（已进入页面，但未收到播放器首帧或弹幕）'
+  if (status === 'opening') return '（后台浏览器仍在加载页面）'
+  if (status === 'stalled') return '（播放器画面中断未恢复）'
+  return ''
 }
 
 const blockedStatus: Record<string, string> = {
@@ -91,6 +104,8 @@ export function beginQuickWatch(
 
   const done = (async () => {
     let launching = false
+    let lastStatus = ''
+    let lastRejection = ''
     try {
       if (!room) throw new QuickStartError('请检查 B 站房间号或直播间链接。')
       // Keep the POST response even if cancelled, so we can stop only its returned session.
@@ -103,6 +118,8 @@ export function beginQuickWatch(
       while (!wait.signal.aborted) {
         const snapshot = await api.get<WatchSourceState>('/v1/watch/state', wait.signal)
         if (wait.signal.aborted) break
+        lastStatus = snapshot.status || ''
+        lastRejection = snapshot.room_rejection_reason || ''
         if (snapshot.id !== id) throw new QuickStartError('本次观看已结束或被替换，没有启动观众。')
         if (snapshot.room !== room || snapshot.source !== 'page') {
           throw new QuickStartError('观看来源已变化，没有启动观众。')
@@ -119,7 +136,9 @@ export function beginQuickWatch(
         await pauseFor(pollMs, wait.signal)
       }
       if (cancelled) return
-      if (timedOut) throw new QuickStartError('等待指定房间就绪超时，没有启动观众。可检查预览或停止观看重试。')
+      if (timedOut) {
+        throw new QuickStartError(`等待指定房间就绪超时${timeoutDetail(lastStatus, lastRejection)}，没有启动观众。可检查预览或停止观看重试。`)
+      }
       globalThis.clearTimeout(timer)
       onStage('launching')
       if (cancelled) return
@@ -131,7 +150,9 @@ export function beginQuickWatch(
         if (!id) throw new QuickStartError('已取消自动启动，但未能确认采集是否启动，请检查当前直播状态。')
         return
       }
-      if (timedOut) throw new QuickStartError('等待指定房间就绪超时，没有启动观众。可检查预览或停止观看重试。')
+      if (timedOut) {
+        throw new QuickStartError(`等待指定房间就绪超时${timeoutDetail(lastStatus, lastRejection)}，没有启动观众。可检查预览或停止观看重试。`)
+      }
       if (launching && (!(issue instanceof ApiError) || issue.status === 0)) {
         await stopMatchingWatch()
         throw new QuickStartError('无法确认观众是否启动，已停止本次观看。请重试。')

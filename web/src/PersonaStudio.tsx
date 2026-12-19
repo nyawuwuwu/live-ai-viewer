@@ -10,13 +10,6 @@ type Snapshot = {
   persistence: 'private_local_draft' | 'process_only';
   applied: false;
 };
-type Preview = {
-  mode: 'fake_preview';
-  persona_revision: number;
-  proposal: { proposal_type: 'send_message' | 'silence'; text?: string; reason: string };
-  external_model_calls: 0;
-  applied: false;
-};
 type CustomPreset = {
   id: string;
   label: string;
@@ -83,17 +76,14 @@ function PersonaEditor({
   const [customPresets, setCustomPresets] = useState<CustomPreset[]>([]);
   const [saving, setSaving] = useState(false);
   const [savingPreset, setSavingPreset] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
-  const [preview, setPreview] = useState<Preview | null>(null);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [previewError, setPreviewError] = useState('');
   const dirty = name !== saved.name || instructions !== saved.instructions;
   const bytes = utf8Length(instructions);
   const invalidName = name.trim().length === 0 || Array.from(name.trim()).length > 128;
   const tooLong = bytes > 4096;
   const blankInstructions = instructions.trim().length === 0;
-  const busy = saving || savingPreset || previewing;
+  const busy = saving || savingPreset;
   const hasEditingPreset = Boolean(editingPresetId && customPresets.some((p) => p.id === editingPresetId));
 
   const loadPresets = useCallback(async () => {
@@ -132,13 +122,11 @@ function PersonaEditor({
       setSaved(canonical);
       setName(canonical.name);
       setInstructions(canonical.instructions);
-      setPreview(null);
-      setPreviewError('');
       setMessage(
         customNotice
           || (canonical.persistence === 'private_local_draft'
-            ? '人设已保存到本机，并会即时同步到正在陪看的会话。'
-            : '人设已保存到当前进程（重启后清除），并会即时同步到正在陪看的会话。'),
+            ? '人设已保存到本机，并已即时同步到正在陪看的会话。'
+            : '人设已保存到当前进程（重启后清除），并已即时同步到正在陪看的会话。'),
       );
     } catch (issue) {
       setError(friendlyError(issue, true));
@@ -223,36 +211,19 @@ function PersonaEditor({
     }
   }
 
-  async function getPreview() {
-    if (busy || dirty) return;
-    setPreviewing(true);
-    setPreviewError('');
-    setPreview(null);
-    try {
-      const result = await api.post<Preview>('/v1/persona/preview');
-      if (result.persona_revision !== saved.revision) {
-        setPreviewError('已经有另一份保存版本。请重新读取后再预览。');
-      } else {
-        setPreview(result);
-      }
-    } catch (issue) {
-      setPreviewError(friendlyError(issue));
-    } finally {
-      setPreviewing(false);
-    }
-  }
-
   return (
-    <>
-      <section className="card" aria-labelledby="persona-draft-heading">
-        <div className="section-header">
-          <h2 id="persona-draft-heading">当前人设与预设库</h2>
-          <span className="tag">{saved.persistence === 'private_local_draft' ? '本机草稿' : '进程内草稿'}</span>
+    <section className="card" aria-labelledby="persona-draft-heading">
+      <div className="section-header">
+        <div>
+          <h2 id="persona-draft-heading">人设编辑与预设库</h2>
+          <p className="muted">写下希望采用的语气、用词和回复长度；不要填入账号、密码、密钥或观众个人信息。</p>
         </div>
-        <p className="muted">写希望采用的语气、用词和回复长度。不要填入账号、密码、密钥或直播观众的个人信息。</p>
+        <span className="tag">{saved.persistence === 'private_local_draft' ? '本机持久化' : '仅本次进程'}</span>
+      </div>
 
+      <div className="persona-subsection">
         <div className="actions">
-          <span className="muted">内置风格预设：</span>
+          <span className="muted">内置模板：</span>
           {PERSONA_PRESETS.map((preset) => (
             <button
               key={preset.label}
@@ -274,9 +245,9 @@ function PersonaEditor({
         </div>
 
         {desktop && (
-          <div className="grid gap-2" style={{ marginTop: '0.75rem', marginBottom: '0.75rem' }}>
+          <div className="persona-presets">
             <div className="section-header">
-              <strong>我的自定义人设</strong>
+              <h3>我的自定义人设</h3>
               <span className="tag">已存 {customPresets.length} 套</span>
             </div>
             {customPresets.length === 0 ? (
@@ -284,23 +255,19 @@ function PersonaEditor({
                 暂未保存自定义人设。在下方写好后点「存为自定义人设」，即可按不同主播或直播类型随时切换。
               </p>
             ) : (
-              <div className="grid gap-2">
+              <div className="persona-preset-list">
                 {customPresets.map((preset) => (
-                  <div
-                    key={preset.id}
-                    className="notice"
-                    style={{ marginBottom: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}
-                  >
+                  <div key={preset.id} className="notice persona-preset-row">
                     <div>
                       <strong>{preset.label}</strong>
                       {preset.label !== preset.name && (
                         <small className="muted">（昵称：{preset.name}）</small>
                       )}
                       {editingPresetId === preset.id && (
-                        <span className="tag" style={{ marginLeft: '0.4rem' }}>正在编辑</span>
+                        <span className="tag" style={{ marginLeft: '0.45rem' }}>编辑中</span>
                       )}
                     </div>
-                    <div className="actions" style={{ margin: 0 }}>
+                    <div className="actions">
                       <button
                         type="button"
                         className="button secondary compact"
@@ -326,7 +293,7 @@ function PersonaEditor({
                           void applyPersona(
                             preset.name,
                             preset.instructions,
-                            `已切换为自定义人设「${preset.label}」并热同步到陪看会话。`,
+                            `已切换为「${preset.label}」并热同步到陪看会话。`,
                           );
                         }}
                       >
@@ -347,10 +314,12 @@ function PersonaEditor({
             )}
           </div>
         )}
+      </div>
 
-        <form onSubmit={submit} noValidate>
-          <fieldset disabled={busy} className="grid gap-4">
-            <Field label="人设名称">
+      <form onSubmit={submit} noValidate>
+        <fieldset disabled={busy} className="tools-fields">
+          <div className={desktop ? 'form-grid' : undefined}>
+            <Field label="人设昵称">
               <input
                 required
                 type="text"
@@ -361,7 +330,7 @@ function PersonaEditor({
               />
             </Field>
             {desktop && (
-              <Field label="自定义人设标签（可选，用于区分多套人设，留空则同人设名称）">
+              <Field label="预设标签（可选）" help="用于在预设库区分多套人设，留空则同昵称。">
                 <input
                   type="text"
                   maxLength={64}
@@ -372,97 +341,97 @@ function PersonaEditor({
                 />
               </Field>
             )}
-            <Field
-              label="风格与指令"
-              help={
-                tooLong
-                  ? `已超出限制：${bytes.toLocaleString('zh-CN')} / 4,096 字节`
-                  : `${bytes.toLocaleString('zh-CN')} / 4,096 字节（中文通常占多个字节）`
-              }
-            >
-              <textarea
-                required
-                rows={8}
-                maxLength={4096}
-                autoComplete="off"
-                aria-invalid={tooLong || (dirty && blankInstructions)}
-                value={instructions}
-                onChange={(event) => { setInstructions(event.target.value); setMessage(''); setError(''); }}
-              />
-            </Field>
-            <SaveStatus message={message} error={error} dirty={dirty} />
-            <div className="actions">
-              <button type="submit" className="button" disabled={!dirty || busy}>
-                {saving ? '正在保存…' : desktop ? '保存并生效' : '保存人设草稿'}
-              </button>
-              {desktop && hasEditingPreset ? (
-                <>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => void saveCustomPreset(editingPresetId)}
-                  >
-                    {savingPreset ? '保存中…' : '更新当前自定义人设'}
-                  </button>
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => void saveCustomPreset()}
-                  >
-                    另存为新自定义人设
-                  </button>
-                </>
-              ) : (
-                desktop && (
-                  <button
-                    type="button"
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => void saveCustomPreset()}
-                  >
-                    {savingPreset ? '保存中…' : '存为自定义人设'}
-                  </button>
-                )
-              )}
-              <button type="button" className="button secondary" onClick={reload}>
-                {dirty ? '放弃草稿并重新读取' : '重新读取'}
-              </button>
-            </div>
-          </fieldset>
-        </form>
-      </section>
-      <section className="card" aria-labelledby="persona-preview-heading">
-        <h2 id="persona-preview-heading">模拟预览</h2>
-        <p className="muted">使用已保存的草稿版本和固定的合成示例。只验证建议流程，不代表真实模型的人设效果，不会发送消息。</p>
-        {dirty && <p className="notice">草稿已修改，请先保存再预览。</p>}
-        <button type="button" className="button secondary" disabled={busy || dirty} onClick={getPreview}>
-          {previewing ? '正在预览…' : '预览模拟示例'}
-        </button>
-        {previewError && <p role="alert" className="notice error">{previewError}</p>}
-        {preview && !dirty && (
-          <div role="status" className="notice" aria-live="polite">
-            <p><strong>{preview.proposal.proposal_type === 'silence' ? '建议：不回复' : '建议：回复'}</strong></p>
-            {preview.proposal.text && <p className="break-words">{preview.proposal.text}</p>}
-            <p className="muted">{preview.proposal.reason}</p>
-            <p className="muted">外部模型调用：0；未应用；未发送。</p>
           </div>
-        )}
-      </section>
-    </>
+          <Field
+            label="风格与指令"
+            help={
+              tooLong
+                ? `已超出限制：${bytes.toLocaleString('zh-CN')} / 4,096 字节`
+                : `${bytes.toLocaleString('zh-CN')} / 4,096 字节（中文通常占 3 字节）`
+            }
+          >
+            <textarea
+              required
+              rows={9}
+              maxLength={4096}
+              autoComplete="off"
+              aria-invalid={tooLong || (dirty && blankInstructions)}
+              value={instructions}
+              onChange={(event) => { setInstructions(event.target.value); setMessage(''); setError(''); }}
+            />
+          </Field>
+          <SaveStatus message={message} error={error} dirty={dirty} />
+          <div className="actions">
+            <button type="submit" className="button" disabled={!dirty || busy}>
+              {saving ? '正在保存…' : desktop ? '保存并生效' : '保存人设草稿'}
+            </button>
+            {desktop && hasEditingPreset ? (
+              <>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() => void saveCustomPreset(editingPresetId)}
+                >
+                  {savingPreset ? '保存中…' : '更新当前预设'}
+                </button>
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() => void saveCustomPreset()}
+                >
+                  另存为新预设
+                </button>
+              </>
+            ) : (
+              desktop && (
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={busy}
+                  onClick={() => void saveCustomPreset()}
+                >
+                  {savingPreset ? '保存中…' : '存为自定义人设'}
+                </button>
+              )
+            )}
+            {dirty && (
+              <button type="button" className="button secondary" onClick={reload}>
+                放弃未保存修改
+              </button>
+            )}
+          </div>
+        </fieldset>
+      </form>
+    </section>
   );
 }
 
-export default function PersonaStudio({ api, desktop }: { api: OperatorApi; desktop?: boolean }) {
+export default function PersonaStudio({
+  api,
+  desktop,
+  onSandbox,
+}: {
+  api: OperatorApi;
+  desktop?: boolean;
+  onSandbox?: () => void;
+}) {
   const load = useCallback((signal: AbortSignal) => api.get<Snapshot>('/v1/persona', signal), [api]);
   const { state, reload } = usePanelData(load);
   return (
-    <section className="grid gap-4" aria-labelledby="persona-heading">
-      <header className="page-heading">
-        <p className="eyebrow">对话风格</p>
-        <h1 id="persona-heading">人设工作室</h1>
-        <p className="muted">写下风格，保存到本地，或保存多套自定义人设随时切换。</p>
+    <section className="watch-tools" aria-labelledby="persona-heading">
+      <header className="section-header">
+        <div>
+          <p className="eyebrow">PERSONA STUDIO</p>
+          <h1 id="persona-heading">人设工作室</h1>
+          <p className="muted">保存后立即热同步到正在陪看的会话，无需重启；也可保存多套自定义人设按场切换。</p>
+        </div>
+        {onSandbox && (
+          <button type="button" className="button secondary compact" onClick={onSandbox}>
+            前往人设试聊
+          </button>
+        )}
       </header>
       <LoadingOrError state={state} reload={reload} />
       {state.kind === 'ready' && (

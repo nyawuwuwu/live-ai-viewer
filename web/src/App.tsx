@@ -223,21 +223,17 @@ export default function App() {
               paused={paused}
               budgetOnly={tab === 'safety'}
               visible={tab === 'watch' || tab === 'safety'}
-              onWatch={() => navigate('watch')}
               onSettings={() => navigate('perception')}
               onIntegrations={() => navigate('integrations')}
               onRefresh={() => void refreshStatus()}
             />
           </div>
           {tab === 'persona' && (
-            <>
-              <p className="notice">保存人设后会即时同步到正在陪看的会话，无需重启。</p>
-              <PersonaStudio api={api} desktop />
-            </>
+            <PersonaStudio api={api} desktop onSandbox={() => navigate('dashboard')} />
           )}
           {tab === 'dashboard' && <WatchSandboxStats api={api} onNavigate={navigate} />}
-          {tab === 'perception' && <WatchMediaSettings api={api} onWatch={() => navigate('watch')} />}
-          {tab === 'integrations' && <WatchMcpIntegrations api={api} onWatch={() => navigate('watch')} />}
+          {tab === 'perception' && <WatchMediaSettings api={api} />}
+          {tab === 'integrations' && <WatchMcpIntegrations api={api} />}
         </main>
         <footer className="workspace-foot">LIVE AI VIEWER <span>AI 观众 · 互动权限由你设置</span></footer>
       </div>
