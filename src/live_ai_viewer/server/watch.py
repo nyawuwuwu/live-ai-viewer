@@ -792,6 +792,9 @@ class Watch:
         if not self.outputs.scanned:
             return "scanning"
         if not outputs["menu"]:
+            unfiltered = self.outputs.effective_menu()
+            if unfiltered and not any(row["unit"] <= limit for row in unfiltered):
+                return "budget"
             return "no_allowed_gift"
         if not any(row["unit"] <= limit for row in outputs["menu"]):
             return "budget"
@@ -1289,7 +1292,8 @@ class Watch:
         self._last_watch_delivery = now
         # Reading a frame does not need the ledger or gift history unless tipping is on.
         caps = self.budget() if d.gift else None
-        menu = d.effective_menu() if d.gift else []
+        once_cap = caps["once"] if (caps and not caps.get("budget_unavailable")) else None
+        menu = d.effective_menu(once_cap) if (d.gift and once_cap is not None) else []
         result["auto_chat"] = d.chat
         result["auto_gift"] = d.gift
         result["available_gifts"] = menu

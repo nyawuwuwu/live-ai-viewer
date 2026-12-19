@@ -63,11 +63,20 @@ class Delivery:
         self.revision += 1
         return list(self.whitelist)
 
-    def effective_menu(self) -> list[dict[str, object]]:
-        if not self.whitelist:
+    def within_once_cap(self, once_cap: int | None = None) -> list[dict[str, object]]:
+        if once_cap is None or type(once_cap) is not int:
             return list(self.menu)
+        return [
+            item for item in self.menu
+            if type(item.get("unit")) is int and 0 < item["unit"] <= once_cap
+        ]
+
+    def effective_menu(self, once_cap: int | None = None) -> list[dict[str, object]]:
+        priced = self.within_once_cap(once_cap)
+        if not self.whitelist:
+            return priced
         allowed = set(self.whitelist)
-        return [item for item in self.menu if item.get("name") in allowed]
+        return [item for item in priced if item.get("name") in allowed]
 
     def record_gift(self, name: str, unit: int, quantity: int, delivery: str) -> None:
         self.gift_history.append({
@@ -128,14 +137,8 @@ class Delivery:
         self.revision += 1
 
     def reserve(self, name, unit, quantity):
-        matched = next(
-            (i for i in self.effective_menu() if i.get("name") == name and i.get("unit") == unit),
-            None,
-        )
         if (not self.gift or type(quantity) is not int or not 1 <= quantity <= 2**31-1
-                or type(unit) is not int or unit <= 0
-                or matched is None
-                or (matched.get("single_only") and quantity != 1)):
+                or type(unit) is not int or unit <= 0):
             raise ValueError
         now = datetime.now(CST)
         if now.hour == 23 and now.minute == 59 and now.second >= 45:
@@ -144,8 +147,15 @@ class Delivery:
             db.execute("BEGIN IMMEDIATE")
             today = now.date().isoformat()
             caps = self.caps(db, today)
+            matched = next(
+                (i for i in self.effective_menu(caps["once"])
+                 if i.get("name") == name and i.get("unit") == unit),
+                None,
+            )
             total = quantity * unit
-            if total > min(caps["once"], caps["daily"] - caps["used"]):
+            if (matched is None
+                    or (matched.get("single_only") and quantity != 1)
+                    or total > min(caps["once"], caps["daily"] - caps["used"])):
                 raise ValueError
             ticket = secrets.token_hex(16)
             db.execute("INSERT INTO reservations VALUES (?,?,?,?,?,?)",
@@ -167,12 +177,13 @@ class Delivery:
     def options(self, caps=None):
         if caps is None:
             caps = self.settings()
+        once_cap = None if caps.get("budget_unavailable") else caps.get("once")
         return {
             "chat": self.chat,
             "gift": self.gift,
             "revision": self.revision,
-            "menu": self.effective_menu() if self.gift else [],
-            "all_menu": list(self.menu) if self.gift else [],
+            "menu": self.effective_menu(once_cap) if self.gift else [],
+            "all_menu": self.within_once_cap(once_cap) if self.gift else [],
             "whitelist": list(self.whitelist),
             "gift_history": list(self.gift_history),
             "scanned": self.scanned,

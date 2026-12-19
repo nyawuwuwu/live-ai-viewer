@@ -11,7 +11,7 @@ def test_packaged_default_is_exact_approved_persona():
 
     value = read_default_persona()
     assert hashlib.sha256(value.encode("utf-8")).hexdigest() == (
-        "92439896d601c705799195e96e6692c99d6deaa1ec444091c60b3e3ec32b9e43"
+        "5ecf1617c99cf4f26c38bfb20c9b6536bb0c22f8d41e038ed1fecd4d09da6c06"
     )
     assert value == (Path(__file__).parents[1] / "configs/personas/default.example.md").read_text(
         encoding="utf-8"

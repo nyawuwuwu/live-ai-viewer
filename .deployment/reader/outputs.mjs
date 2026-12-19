@@ -53,15 +53,25 @@ async function readPreTiles(target, targetUrl, proof = null) {
             (host.short && source.short && host.short !== source.short)) return []
       } catch { return [] }
     }
-    const unsafeRe = /充值|支付|购买|盲盒|随机|抽奖|续费|红包|开通|余额不足|包裹|银瓜子/
     const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
+    const parseBattery = (raw) => {
+      const m = String(raw || '').trim().match(/^([1-9]\d{0,7}(?:\.\d{1,4})?)\s*(万)?\s*电池$/)
+      if (!m) return null
+      const scaled = Number(m[1]) * (m[2] ? 10000 : 1)
+      const rounded = Math.round(scaled)
+      if (!Number.isFinite(scaled) || Math.abs(scaled - rounded) > 1e-6 ||
+          !Number.isSafeInteger(rounded) || rounded <= 0 || rounded >= 100000000) return null
+      return rounded
+    }
     const extractUnit = (root) => {
       const panelPrices = [...root.querySelectorAll('.panel-price,.gift-price')].filter(visible)
       if (panelPrices.length) {
-        const prices = panelPrices.map(el => (el.innerText || '').trim().match(/^([1-9]\d{0,7})\s*电池$/)?.[1])
-        return prices[0] && prices.every(price => price === prices[0]) ? Number(prices[0]) : null
+        const prices = panelPrices.map(el => parseBattery(el.innerText))
+        return prices[0] && prices.every(price => price === prices[0]) ? prices[0] : null
       }
-      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7})\s*电池/g)].map(m => Number(m[1]))
+      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7}(?:\.\d{1,4})?\s*万?\s*电池)/g)]
+        .map(m => parseBattery(m[1]))
+        .filter(n => n !== null)
       if (!matches.length) return null
       const uniqueUnits = [...new Set(matches)]
       return uniqueUnits.length === 1 ? uniqueUnits[0] : null
@@ -72,8 +82,7 @@ async function readPreTiles(target, targetUrl, proof = null) {
       const title = [...tile.querySelectorAll('.gift-label,.gift-name,.gift-title,[data-gift-name]')].filter(visible)[0]
       const name = (title?.innerText || title?.dataset?.giftName || '').trim()
       const unit = extractUnit(tile)
-      const unsafe = /\b(package|bag)\b/i.test(cls) || unsafeRe.test(tile.innerText || '')
-      return { giftId, name, unit, unsafe }
+      return { giftId, name, unit }
     })
   }, {rawGiftTiles, targetUrl, proof})
 }
@@ -121,15 +130,25 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1, proof 
       } catch { return null }
     }
     if (proofOnly) return true
-    const unsafeRe = /充值|支付|购买|盲盒|随机|抽奖|续费|红包|开通|余额不足|包裹|银瓜子/
     const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
+    const parseBattery = (raw) => {
+      const m = String(raw || '').trim().match(/^([1-9]\d{0,7}(?:\.\d{1,4})?)\s*(万)?\s*电池$/)
+      if (!m) return null
+      const scaled = Number(m[1]) * (m[2] ? 10000 : 1)
+      const rounded = Math.round(scaled)
+      if (!Number.isFinite(scaled) || Math.abs(scaled - rounded) > 1e-6 ||
+          !Number.isSafeInteger(rounded) || rounded <= 0 || rounded >= 100000000) return null
+      return rounded
+    }
     const extractUnit = (root) => {
       const panelPrices = [...root.querySelectorAll('.panel-price,.gift-price')].filter(visible)
       if (panelPrices.length) {
-        const prices = panelPrices.map(el => (el.innerText || '').trim().match(/^([1-9]\d{0,7})\s*电池$/)?.[1])
-        return prices[0] && prices.every(price => price === prices[0]) ? Number(prices[0]) : null
+        const prices = panelPrices.map(el => parseBattery(el.innerText))
+        return prices[0] && prices.every(price => price === prices[0]) ? prices[0] : null
       }
-      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7})\s*电池/g)].map(m => Number(m[1]))
+      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7}(?:\.\d{1,4})?\s*万?\s*电池)/g)]
+        .map(m => parseBattery(m[1]))
+        .filter(n => n !== null)
       if (!matches.length) return null
       const uniqueUnits = [...new Set(matches)]
       return uniqueUnits.length === 1 ? uniqueUnits[0] : null
@@ -166,18 +185,15 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1, proof 
     const unique = choices.filter(el => !choices.some(other => other !== el && el.contains(other)))
     if (unique.length === 1) {
       const card = unique[0]
-      const all = card.innerText || ''
-      if (!unsafeRe.test(all)) {
-        const find = sel => [...card.querySelectorAll(sel)].filter(visible)
-        const title = find('.gift-name,.gift-title,.gift-label,[data-gift-name],.gift-info .name,.gift-info-name,.gift-detail-name')[0]
-        const name = (title?.innerText || title?.dataset.giftName || '').trim()
-        const unit = extractUnit(card)
-        const qty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
-        const buttons = find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
-          .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
-        const res = verifyAndClick(name, unit, qty, buttons)
-        if (res) return { ...res, mode: 'card' }
-      }
+      const find = sel => [...card.querySelectorAll(sel)].filter(visible)
+      const title = find('.gift-name,.gift-title,.gift-label,[data-gift-name],.gift-info .name,.gift-info-name,.gift-detail-name')[0]
+      const name = (title?.innerText || title?.dataset.giftName || '').trim()
+      const unit = extractUnit(card)
+      const qty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
+      const buttons = find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
+        .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
+      const res = verifyAndClick(name, unit, qty, buttons)
+      if (res) return { ...res, mode: 'card' }
     }
 
     // Path B: modern Bilibili inline .gift-item tile hover panel (+ optional .gift-sender-panel)
@@ -186,62 +202,57 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1, proof 
       const tile = visibleTiles[tileIndex]
       if (tile) {
         const cls = String(tile.className || '')
-        const all = tile.innerText || ''
-        if (!/\b(package|bag)\b/i.test(cls) && !unsafeRe.test(all) && !preTile?.unsafe) {
-          const liveGiftId = cls.match(/\bgift-id-(\d+)\b/)?.[1] || ''
-          const idMatches = !preTile?.giftId || liveGiftId === preTile.giftId
-          if (idMatches) {
-            const find = sel => [...tile.querySelectorAll(sel)].filter(visible)
-            const title = find('.gift-label,.gift-name,.gift-title,[data-gift-name]')[0]
-            const liveName = (title?.innerText || title?.dataset.giftName || '').trim()
-            const isHoveredTile = /\bmouse-in\b/.test(cls)
-            const nameConflict = Boolean(liveName && preTile?.name && liveName !== preTile.name)
-            const name = nameConflict ? '' : (liveName || (isHoveredTile ? (preTile?.name || '') : ''))
-            const unit = extractUnit(tile)
-            const unitConflict = Boolean(preTile?.unit && unit !== preTile.unit)
-            if (name && !unsafeRe.test(name) && unit && !unitConflict) {
-              const sendTextRe = /^(?:赠送|投喂|送出)(?:1个)?$/
-              const clickAreas = find('.bottom-btn-section .user-click-send-area')
-                .filter(b => sendTextRe.test((b.innerText || '').trim()))
-              const rawBtns = clickAreas.length === 1
-                ? clickAreas
-                : find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.bottom-btn-section div,.bottom-btn-section span,.bottom-btn-section a')
-                    .filter(b => sendTextRe.test((b.innerText || '').trim()))
-              const tileButtons = rawBtns.filter(b => !rawBtns.some(other => other !== b && b.contains(other)))
-              const tileQty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
+        const liveGiftId = cls.match(/\bgift-id-(\d+)\b/)?.[1] || ''
+        const idMatches = !preTile?.giftId || liveGiftId === preTile.giftId
+        if (idMatches) {
+          const find = sel => [...tile.querySelectorAll(sel)].filter(visible)
+          const title = find('.gift-label,.gift-name,.gift-title,[data-gift-name]')[0]
+          const liveName = (title?.innerText || title?.dataset.giftName || '').trim()
+          const isHoveredTile = /\bmouse-in\b/.test(cls)
+          const nameConflict = Boolean(liveName && preTile?.name && liveName !== preTile.name)
+          const name = nameConflict ? '' : (liveName || (isHoveredTile ? (preTile?.name || '') : ''))
+          const unit = extractUnit(tile)
+          const unitConflict = Boolean(preTile?.unit && unit !== preTile.unit)
+          if (name && unit && !unitConflict) {
+            const sendTextRe = /^(?:赠送|投喂|送出)(?:1个)?$/
+            const clickAreas = find('.bottom-btn-section .user-click-send-area')
+              .filter(b => sendTextRe.test((b.innerText || '').trim()))
+            const rawBtns = clickAreas.length === 1
+              ? clickAreas
+              : find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.bottom-btn-section div,.bottom-btn-section span,.bottom-btn-section a')
+                  .filter(b => sendTextRe.test((b.innerText || '').trim()))
+            const tileButtons = rawBtns.filter(b => !rawBtns.some(other => other !== b && b.contains(other)))
+            const tileQty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
 
-              const activeMouseIn = visibleTiles.filter(t => /\bmouse-in\b/.test(String(t.className || '')))
-              const panelOwnedByTile = (activeMouseIn.length === 1 && activeMouseIn[0] === tile) ||
-                (Boolean(expected && expected.quantity > 1) && activeMouseIn.length === 0 && Boolean(liveName))
-              const senderPanels = [...document.querySelectorAll(senderPanelSel)].filter(visible)
-              let panelInput = null
-              let panelBtn = null
-              if (panelOwnedByTile && senderPanels.length === 1) {
-                const panel = senderPanels[0]
-                if (!unsafeRe.test(panel.innerText || '')) {
-                  const inputs = [...panel.querySelectorAll('input.custom-feed-input')].filter(visible)
-                  const btns = [...panel.querySelectorAll('.custom-feed-button')].filter(visible)
-                    .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
-                  if (inputs.length === 1 && btns.length === 1) {
-                    panelInput = inputs[0]
-                    panelBtn = btns[0]
-                  }
-                }
+            const activeMouseIn = visibleTiles.filter(t => /\bmouse-in\b/.test(String(t.className || '')))
+            const panelOwnedByTile = (activeMouseIn.length === 1 && activeMouseIn[0] === tile) ||
+              (Boolean(expected && expected.quantity > 1) && activeMouseIn.length === 0 && Boolean(liveName))
+            const senderPanels = [...document.querySelectorAll(senderPanelSel)].filter(visible)
+            let panelInput = null
+            let panelBtn = null
+            if (panelOwnedByTile && senderPanels.length === 1) {
+              const panel = senderPanels[0]
+              const inputs = [...panel.querySelectorAll('input.custom-feed-input')].filter(visible)
+              const btns = [...panel.querySelectorAll('.custom-feed-button')].filter(visible)
+                .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
+              if (inputs.length === 1 && btns.length === 1) {
+                panelInput = inputs[0]
+                panelBtn = btns[0]
               }
+            }
 
-              if (panelInput && panelBtn && tileQty.length === 0) {
-                if (!expected) return { name, unit, supportsQty: true, mode: 'tile-panel' }
-                if (expected.quantity === 1 && tileButtons.length === 1) {
-                  const res = verifyAndClick(name, unit, [], tileButtons)
-                  if (res) return { ...res, supportsQty: true, mode: 'tile-panel' }
-                } else {
-                  const res = verifyAndClick(name, unit, [panelInput], [panelBtn])
-                  if (res) return { ...res, mode: 'tile-panel' }
-                }
+            if (panelInput && panelBtn && tileQty.length === 0) {
+              if (!expected) return { name, unit, supportsQty: true, mode: 'tile-panel' }
+              if (expected.quantity === 1 && tileButtons.length === 1) {
+                const res = verifyAndClick(name, unit, [], tileButtons)
+                if (res) return { ...res, supportsQty: true, mode: 'tile-panel' }
               } else {
-                const res = verifyAndClick(name, unit, tileQty, tileButtons)
-                if (res) return { ...res, mode: 'tile' }
+                const res = verifyAndClick(name, unit, [panelInput], [panelBtn])
+                if (res) return { ...res, mode: 'tile-panel' }
               }
+            } else {
+              const res = verifyAndClick(name, unit, tileQty, tileButtons)
+              if (res) return { ...res, mode: 'tile' }
             }
           }
         }
@@ -264,7 +275,6 @@ export async function scan(target, active, mousePage = target, proof = null) {
   const count = Math.min(await items.count(), 24)
   for (let index = 0; index < count && active(); index++) {
     const pre = preTiles[index] || null
-    if (pre?.unsafe) continue
     try {
       await items.nth(index).hover({timeout:1500})
       await wait(380)
@@ -380,7 +390,7 @@ export async function deliver(target, action, current, offers, mousePage = targe
     const preTiles = await readPreTiles(target, url, proof).catch(() => [])
     const pre = preTiles[item.index] || null
     if (item.mode !== 'card') {
-      if (!pre || pre.unsafe || (pre.name && pre.name !== action.name) ||
+      if (!pre || (pre.name && pre.name !== action.name) ||
           (pre.unit && pre.unit !== action.unit) || (item.giftId && pre.giftId !== item.giftId)) {
         return 'blocked'
       }

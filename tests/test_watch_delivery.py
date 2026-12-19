@@ -245,10 +245,20 @@ def test_sliding_dedup_max_len_whitelist_and_gift_history(delivery, monkeypatch)
     delivery.menu = [
         {"name": "人气票", "unit": 1, "single_only": True},
         {"name": "辣条", "unit": 10},
+        {"name": "才艺盲盒", "unit": 250},
+        {"name": "bilibili世界", "unit": 30000},
     ]
+    # Menu and all_menu filter strictly by single-gift once_cap (20), not by gift type.
+    assert [i["name"] for i in delivery.options()["all_menu"]] == ["人气票", "辣条"]
+    assert [i["name"] for i in delivery.options()["menu"]] == ["人气票", "辣条"]
+    with pytest.raises(ValueError):
+        delivery.reserve("才艺盲盒", 250, 1)  # exceeds once_cap (20)
+    delivery.set_caps(300, 300)
+    delivery.gift = True
+    assert [i["name"] for i in delivery.options()["all_menu"]] == ["人气票", "辣条", "才艺盲盒"]
     assert delivery.set_whitelist(["人气票"]) == ["人气票"]
     assert [i["name"] for i in delivery.options()["menu"]] == ["人气票"]
-    assert len(delivery.options()["all_menu"]) == 2
+    assert len(delivery.options()["all_menu"]) == 3
     with pytest.raises(ValueError):
         delivery.reserve("辣条", 10, 1)  # excluded by whitelist
     with pytest.raises(ValueError):

@@ -334,8 +334,8 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
         </div>
         <p className="muted" id="watch-gift-scope">
           {whitelistCount > 0
-            ? "仅选白名单内已核价礼物。"
-            : "白名单为空表示不限制礼物种类，只选已核价礼物。"}
+            ? "仅按单次上限与白名单过滤礼物（不再按类型过滤）。"
+            : "仅按单次上限过滤礼物（不再按类型过滤），白名单为空表示不限种类。"}
         </p>
         {giftError ? (
           <div className="notice error" role="alert">
@@ -383,7 +383,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             </div>
           ) : (o.all_menu?.length ?? o.menu.length) === 0 ? (
             <div className="notice error" role="status">
-              未能核实网页价格，暂不送礼。可点击右上「重扫礼物」重试。
+              当前单次上限内未扫到可送礼物，可调高单次上限或点击右上「重扫礼物」重试。
             </div>
           ) : (
             <>

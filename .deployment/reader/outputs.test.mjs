@@ -513,7 +513,10 @@ try {
     });
     await modernPage.goto(MODERN_URL, { waitUntil: 'load' });
     const modernOffers = await scan(modernPage, () => true);
-    assert.deepEqual(modernOffers, [{ name: '人气票', unit: 1, supportsQty: false, mode: 'tile', index: 1 }]);
+    assert.deepEqual(modernOffers, [
+      { name: '才艺盲盒', unit: 250, supportsQty: false, mode: 'tile', index: 0 },
+      { name: '人气票', unit: 1, supportsQty: false, mode: 'tile', index: 1 },
+    ]);
 
     // >20 char chat blocked by textarea maxLength; <=20 char succeeds via icon-only .send-btn-wrapper
     const tooLong = await deliver(modernPage, { kind: 'chat', text: '一二三四五六七八九十一二三四五六七八九十一', deadline: Date.now() + 5000 }, () => true, modernOffers);
@@ -579,6 +582,11 @@ try {
           <div class="hover-price panel-price">1电池</div>
           <div class="bottom-btn-section"><div class="user-click-send-area"><div class="user-click-send-text">投喂1个</div></div></div>
         </div>
+        <div class="gift-item gift-id-35502 normal buy" data-name="bilibili世界" data-unit="30000" data-panel="0">
+          <div class="info"><p class="gift-label">bilibili世界</p><div class="panel-price">3万电池</div></div>
+          <div class="hover-price panel-price">3万电池</div>
+          <div class="bottom-btn-section"><div class="user-click-send-area"><div class="user-click-send-text">投喂1个</div></div></div>
+        </div>
       </div>
     </div>
     <script>
@@ -628,8 +636,10 @@ try {
     await b2026Page.goto(B2026_URL, { waitUntil: 'load' });
     const b2026Offers = await scan(b2026Page, () => true);
     assert.deepEqual(b2026Offers, [
+      { name: '才艺盲盒', unit: 250, supportsQty: true, mode: 'tile-panel', index: 0, giftId: '36333' },
       { name: '人气票', unit: 1, supportsQty: true, mode: 'tile-panel', index: 1, giftId: '33988' },
       { name: '粉丝团灯牌', unit: 1, supportsQty: false, mode: 'tile', index: 2, giftId: '31164' },
+      { name: 'bilibili世界', unit: 30000, supportsQty: false, mode: 'tile', index: 3, giftId: '35502' },
     ]);
 
     // Quantity 1 on tile-panel clicks inline "投喂1个" directly
