@@ -44,14 +44,16 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 | Source | How It Works | Real Interaction (Chat / Gifts) |
 | --- | --- | --- |
 | **Background Watch (Recommended)** | Runs an isolated headless Microsoft Edge instance: captures only the `<video>` region every ~3s, parses rich Bilibili danmaku (streamer/mod/guard badges, `[SC]`, `[礼物]`, `[上舰]`, short room IDs), and captures 16kHz mono PCM audio through a zero-gain WebAudio node so **your speakers stay completely silent**. Auto-recovers stalled streams. | ✅ Supported (after signing in via the isolated "Login Bilibili" window) |
-| **Tab Share** | Captures a chosen Bilibili browser tab's video and optional audio; pauses real writes after **18s** without frames and ends the session after **30s** without frames. | ✅ Supported when a matching Bilibili room ID is supplied (mounts a background writer); local replies only when blank |
+| **Tab Share** | Captures the selected tab’s video and optional audio. Enter a room ID to also read chat from a separately verified room page. Sharing ends after **30s** without frames. | Read-only. The shared tab cannot be matched to the supplied room, so replies stay in the workbench and no gifts are sent. |
+
+Background Watch pauses if the actual page or embedded reader cannot prove its room. When a verified player does not let the workbench read the video pixels safely, it leaves the preview blank rather than capturing the window.
 
 - Supports Bilibili's icon-style send button, room chat length limits, single-unit-only gifts, guest/CAPTCHA detection, sliding-window danmaku deduplication, self-echo filtering, gift rescanning, gift history, and a live preflight status bar.
 
 ### 2. Three Companion Brains & Per-Room Session Continuity
 - **Codex CLI & Antigravity CLI (`agy`)**: Connect through a dedicated `live_companion` stdio MCP bridge ([.deployment/watch-mcp.py](.deployment/watch-mcp.py)) using your existing CLI logins. Pick models and reasoning effort inside **Model & Perception** (including automatic `agy models` discovery), auto-sync workspace MCP configs under `陪看助手/`, and optionally pop open a timestamped UTF-8 live CLI observation window.
 - **Direct LLM API (`kind="api"`)**: Built-in async loop supporting **OpenAI-compatible** (DeepSeek, SiliconFlow, OpenAI, local Ollama, etc.), **Gemini native**, and **Anthropic Claude**, with presets, a connection test button, and a **vision toggle** for text-only models.
-- **Continuous Reuse & No Turn Cap**: Persists per-room session context (`room:<id>` or `share`) across `.runtime/data/watch-sessions.json` and `watch-api-sessions.json`. Minimizing or switching tabs never kills the watch session; reset context anytime via "New Session".
+- **Continuous Reuse & No Turn Cap**: Direct API history can be reused across runs only for a verified background room and the same API destination and account. Tab-share starts fresh every time. The managed CLI can resume within one active launch, not across separate launches. Stopping the AI can leave the local preview open. The next launch automatically waits for a fresh frame or other live input, without another click or tab selection. Legacy unscoped history is not imported; "New Session" clears that room’s Direct API history.
 
 ### 3. Adaptive Frame Throttling, Audio Transcription & Persona Library
 - **Frame-Diff Adaptive Vision**: Preview refreshes every ~3s, while frames sent to the AI dynamically scale by 16×16 RGB frame difference (default **5s** on large visual change / **30s** when static). Chat-only or speech-only updates never re-send unchanged frames.
@@ -74,7 +76,7 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 flowchart TD
     subgraph Sources["Bilibili Live Inputs"]
         S1["Headless Edge<br/>(reader.mjs: video/frame-diff/danmaku/muted PCM)"]
-        S2["Browser Tab Share<br/>(share.ts: video/audio + optional Edge writer)"]
+        S2["Browser Tab Share<br/>(share.ts: video/audio + optional verified room chat; read-only)"]
     end
 
     subgraph Backend["Local Desktop Backend (127.0.0.1:8765 · src/live_ai_viewer/server/)"]
@@ -151,9 +153,9 @@ npm.cmd --prefix .deployment/reader ci --ignore-scripts --no-audit --no-fund
 ### 2. Launch & Watch Workflow
 1. Double-click [启动工作台.cmd](启动工作台.cmd). It syncs workspace MCP configs, starts the loopback-only server at `http://127.0.0.1:8765`, and opens the UI via a one-time login ticket (press Enter in the console to reopen the browser, `Ctrl+C` to stop).
 2. If you want real chat/gifting or the room requires login, click **Login Bilibili** (`登录 B 站`) and sign in inside the isolated Edge window.
-3. Enter a Bilibili room ID or URL in **Background Watch** (`后台看直播`) and click **Start** (`开始观看`), or switch to **Tab Share** (`共享标签页`).
-4. Configure your CLI model / Direct API and optional audio transcription under **Model & Perception** (`模型与感知`), and select a persona under **Persona Studio** (`人设工作室`).
-5. Once the preview is live, pick **Codex CLI**, **Antigravity CLI**, or **Custom API** and click **Allow & Start** (`允许并启动`).
+3. Configure your CLI model or Direct API and optional transcription under **Model & Perception** (`模型与感知`); choose a persona if you want one.
+4. In **Background Watch** (`后台看直播`), enter the Bilibili room ID or URL, select **Codex CLI**, **Antigravity CLI**, or **Custom API**, and click **Start AI Viewer** (`一键启动观众`). It waits for the specified room; you can stop while it connects.
+5. To look first, choose **Preview Only** (`仅预览`) or **Tab Share** (`共享标签页`), then click **Allow & Start** (`允许并启动`) when ready. Tab Share never posts chat or sends gifts.
 6. Keep **Auto Chat** and **Auto Gift** off while verifying reply quality locally; only enable real outputs after setting conservative battery caps and a gift whitelist.
 
 ---

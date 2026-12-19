@@ -2,7 +2,6 @@ import { chromium } from 'playwright-core';
 import { createInterface } from 'node:readline';
 import { scan, deliver } from './outputs.mjs';
 
-const MAX_B64 = 300 * 1024;
 const TICK_MS = 3000;
 const profileDir = process.argv[2];
 const target = process.argv[3];
@@ -53,16 +52,42 @@ if (!profileDir || !target || (target !== 'login' && !/^\d+$/.test(target))) {
 }
 
 const isLogin = target === 'login';
-// Applied only for the screenshot. Do not include account controls, messages or QR overlays.
-const VIDEO_ONLY = 'html,body,body * { visibility:hidden!important } video { visibility:visible!important }';
-const CHILD_HOST_VIDEO_ONLY = 'html,body,body * { visibility:hidden!important } iframe[src*="/blanc/"] { visibility:visible!important }';
 const inRoom = (url) => /^https:\/\/live\.bilibili\.com\/\d+\/?(?:[?#]|$)/.test(url);
 const blancRe = (ids) => {
   const escaped = ids.filter(Boolean).join('|');
   return new RegExp(`^https:\\/\\/live\\.bilibili\\.com\\/blanc\\/(?:${escaped})(?:[/?#]|$)`);
 };
 
-const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate(({ captureAudio, writerMode }) => {
+const chatKey = row => typeof row === 'string' ? 'line:' + row : 'own:' + row.line;
+const isRoomId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
+// Capture and authority are evaluated in the actual document, not inferred
+// from a matching URL or an earlier asynchronous metadata lookup.
+const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl }) => {
+  const numericId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
+  const roomIdentity = context => {
+    const state = context.__NEPTUNE_IS_MY_WAIFU__;
+    const candidates = [state?.roomInitRes?.data, state?.roomInfoRes?.data?.room_info];
+    const ids = [...new Set(candidates.map(row => String(row?.room_id || '')).filter(numericId))];
+    const shorts = [...new Set(candidates.map(row => String(row?.short_id || '')).filter(numericId))];
+    if (ids.length !== 1 || shorts.length > 1) return null;
+    return { roomId: ids[0], shortId: shorts[0] || '' };
+  };
+  const matchingContext = (binding, href) => {
+    try {
+      if (!binding || location.href !== href || window.top.location.href !== binding.topUrl) return false;
+      const host = roomIdentity(window.top);
+      const source = roomIdentity(window);
+      return !!host && !!source && host.roomId === binding.roomId && source.roomId === binding.roomId &&
+        (binding.target === host.roomId || binding.target === host.shortId) &&
+        (!host.shortId || !source.shortId || host.shortId === source.shortId);
+    } catch {
+      return false; // Cannot prove the actual document and its parent are the same room.
+    }
+  };
+  if (mode === 'identity') return location.href === expectedUrl ? roomIdentity(window) : null;
+  const verified = matchingContext(proof, expectedUrl);
+  if (mode === 'check') return verified;
+  if (!verified) return { verified: false };
   const onScreen = el => {
     const rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1 && rect.right > 0 && rect.bottom > 0 &&
@@ -72,11 +97,13 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
   const visible = (selector) => [...document.querySelectorAll(selector)].some(onScreen);
   const verify = visible('.geetest_panel, .geetest_popup_box, .geetest_captcha, .geetest_boxShow, .geetest_popup_ghost, [class*="bili-verify"], iframe[src*="captcha"], iframe[src*="geetest"]');
   const login = visible('.login-panel-popover, .passport-login-container, [class*="login-modal"], iframe[src*="passport.bilibili.com"]');
+  if (verify || login) return { verified: true, verify, login, lines: [] };
   const visitorHint = visible('.visitor-hint, .unlogin-popover');
   const video = [...document.querySelectorAll('video')].filter(onScreen).sort((a,b) => b.clientWidth*b.clientHeight - a.clientWidth*a.clientHeight)[0];
 
   let wav;
   let thumb;
+  let jpeg;
   const playing = !!video && !video.paused && !video.ended && video.readyState >= 2;
 
   if (video) {
@@ -98,8 +125,13 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
           const gain = ctx.createGain();
           gain.gain.value = 0;
           const ring = new Float32Array(CAP);
-          tap = { ctx, source, proc, gain, ring, writePos: 0, unread: 0, rate: RATE, cap: CAP };
+          tap = { ctx, source, proc, gain, ring, writePos: 0, unread: 0, rate: RATE, cap: CAP,
+                  enabled: true, epoch: audioEpoch, url: expectedUrl, proof };
           proc.onaudioprocess = (ev) => {
+            if (!tap.enabled || !matchingContext(tap.proof, tap.url)) {
+              tap.unread = 0;
+              return;
+            }
             const input = ev.inputBuffer.getChannelData(0);
             const sr = ctx.sampleRate;
             const len = sr === RATE ? input.length : Math.floor((input.length * RATE) / sr);
@@ -118,6 +150,13 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
           gain.connect(ctx.destination);
           taps.set(video, tap);
         }
+        if (tap.epoch !== audioEpoch || tap.url !== expectedUrl) {
+          tap.unread = 0;
+          tap.epoch = audioEpoch;
+          tap.url = expectedUrl;
+        }
+        tap.proof = proof;
+        tap.enabled = true;
         if (tap.ctx.state === 'suspended') tap.ctx.resume().catch(() => {});
         if (video.paused && !video.ended) {
           video.play().catch(() => {
@@ -155,10 +194,27 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
       video.volume = 0;
       if (video.paused && !video.ended) video.play().catch(() => {});
       const tap = window.__liveAiAudioTaps?.get(video);
-      if (tap) tap.unread = 0;
+      if (tap) { tap.unread = 0; tap.enabled = false; }
     }
 
     if (!writerMode && playing) {
+      // Only pixels of the selected, proved video element belong to this
+      // sample. Never fall back to a raster of the whole browser page.
+      try {
+        const width = video.videoWidth, height = video.videoHeight;
+        if (width > 0 && height > 0) {
+          const factor = Math.min(1, 1280 / width, 720 / height);
+          const shot = (window.__liveAiFrameCanvas ||= document.createElement('canvas'));
+          shot.width = Math.max(1, Math.floor(width * factor));
+          shot.height = Math.max(1, Math.floor(height * factor));
+          shot.getContext('2d').drawImage(video, 0, 0, shot.width, shot.height);
+          for (const quality of [.75, .55, .35, .2]) {
+            const encoded = shot.toDataURL('image/jpeg', quality);
+            const bytes = encoded.startsWith('data:image/jpeg;base64,') ? encoded.slice(23) : '';
+            if (bytes && bytes.length <= 300 * 1024) { jpeg = bytes; break; }
+          }
+        }
+      } catch { /* Canvas blocked by the player: keep verified chat/audio only. */ }
       try {
         const canvas = (window.__liveAiThumbCanvas ||= Object.assign(document.createElement('canvas'), { width: 16, height: 16 }));
         const ctx2d = canvas.getContext('2d');
@@ -192,22 +248,32 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
     ? visible('#chat-control-panel-vm textarea, .chat-control-panel textarea, .chat-input-ctnr textarea, .chat-input-container textarea, .chat-input-panel textarea, #gift-control-vm .gift-item, .gift-control-panel .gift-item, .gift-panel .gift-item, .gift-list .gift-item')
     : false;
   const loggedIn = !login && !visitorHint && !!chatTa;
-  const rawRoom = window.__NEPTUNE_IS_MY_WAIFU__?.roomInitRes?.data || window.__NEPTUNE_IS_MY_WAIFU__?.roomInfoRes?.data?.room_info || null;
-  const roomMeta = rawRoom ? {
-    roomId: rawRoom.room_id ? String(rawRoom.room_id) : '',
-    shortId: rawRoom.short_id ? String(rawRoom.short_id) : '',
-  } : null;
 
+  // Account-profile control only, never infer identity from a nickname or chat text.
+  // Compare public DOM IDs in the page; no IDs or account URLs leave the frame.
+  const profileIds = new Set();
+  if (loggedIn) {
+    for (const a of document.querySelectorAll('header a.header-entry-avatar[href], .bili-header a.header-entry-avatar[href], #bili-header-container a.header-entry-avatar[href]')) {
+      if (!onScreen(a)) continue;
+      try {
+        const u = new URL(a.href);
+        const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1];
+        if (u.origin === 'https://space.bilibili.com' && id) profileIds.add(id);
+      } catch { /* Unable to verify: preserve the chat line. */ }
+    }
+  }
+  const ownId = profileIds.size === 1 ? [...profileIds][0] : '';
   const lines = [];
   const seen = new Set();
   for (const el of document.querySelectorAll('#chat-items > *')) {
     const box = el.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) continue;
     const cls = String(el.className || '');
-    let line = '';
+    let line = '', ownText = '';
     if (cls.includes('danmaku-item') || el.dataset?.danmaku) {
       const msg = (el.dataset?.danmaku || el.querySelector('.danmaku-content,.danmaku-item-right')?.textContent || '').trim();
       if (!msg) continue;
+      if (ownId && el.dataset?.uid === ownId && msg.length <= 160) ownText = msg;
       const uname = (el.dataset?.uname || el.querySelector('.user-name')?.textContent || '').replace(/[:：\s]+$/g, '').trim();
       let role = '';
       if (el.querySelector('.anchor-icon,.up-icon,[class*="anchor"]')) role = '[主播]';
@@ -222,102 +288,42 @@ const inspectFrame = async (frame, captureAudio, writerMode) => frame.evaluate((
       if (giftTxt) line = `${/guard/i.test(cls) ? '[上舰]' : '[礼物]'} ${giftTxt}`;
     }
     const bounded = line.slice(0, 280);
-    if (bounded && !seen.has(bounded)) {
-      seen.add(bounded);
-      lines.push(bounded);
+    const key = (ownText ? 'own:' : 'line:') + bounded;
+    if (bounded && !seen.has(key)) {
+      seen.add(key);
+      lines.push(ownText ? { line: bounded, ownText } : bounded);
     }
   }
 
   return {
-    verify, login, visitorHint, loggedIn, chatMaxLength, roomMeta,
-    offline,
-    hasControls,
-    lines,
-    wav,
-    thumb,
+    verified: true, verify, login, loggedIn, chatMaxLength,
+    offline, hasControls, lines, wav, thumb, jpeg,
     hasVideo: !!video && !!r && r.width > 10 && r.height > 10,
     playing: !!video && !video.paused && !video.ended && video.readyState >= 2,
     currentTime: video ? video.currentTime : 0,
-    rect: r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null,
   };
-}, { captureAudio, writerMode });
+}, options);
 
-const resolveLiveState = async (page, captureAudio, writerMode, allowedIds) => {
+const proveFrame = (frame, proof, expectedUrl) =>
+  inspectFrame(frame, { mode: 'check', proof, expectedUrl }).catch(() => false);
+
+const resolveLiveState = async (page, captureAudio, writerMode, allowedIds, audioEpoch, proof) => {
   const mainFrame = page.mainFrame();
-  const mainState = await inspectFrame(mainFrame, captureAudio, writerMode);
-  if (mainState.verify || mainState.login || mainState.hasVideo || mainState.hasControls || mainState.lines.length || mainState.offline) {
-    return { frame: mainFrame, isChild: false, state: mainState, mainMeta: mainState.roomMeta };
-  }
+  const options = { mode: 'sample', captureAudio, writerMode, audioEpoch, proof };
+  const mainState = await inspectFrame(mainFrame, { ...options, expectedUrl: proof.topUrl });
+  const primary = { frame: mainFrame, sourceUrl: proof.topUrl, state: mainState };
+  if (!mainState.verified || mainState.verify || mainState.login || mainState.hasVideo ||
+      mainState.hasControls || mainState.lines.length || mainState.offline) return primary;
+
   const re = blancRe(allowedIds);
   const child = page.frames().find((f) => f !== mainFrame && !f.isDetached() && re.test(f.url()));
-  if (!child) {
-    return { frame: mainFrame, isChild: false, state: mainState, mainMeta: mainState.roomMeta };
-  }
-  try {
-    const childState = await inspectFrame(child, captureAudio, writerMode);
-    return {
-      frame: child,
-      isChild: true,
-      mainMeta: mainState.roomMeta || childState.roomMeta,
-      state: {
-        ...childState,
-        verify: mainState.verify || childState.verify,
-        login: mainState.login || childState.login,
-      },
-    };
-  } catch {
-    return { frame: mainFrame, isChild: false, state: mainState, mainMeta: mainState.roomMeta };
-  }
-};
-
-const captureVideoJpeg = async (page, frame, rect, isChild) => {
-  const vp = page.viewportSize() || { width: 1280, height: 720 };
-  let offsetX = 0;
-  let offsetY = 0;
-  if (isChild) {
-    const el = await frame.frameElement();
-    const box = el ? await el.boundingBox() : null;
-    if (!box) return undefined;
-    offsetX = box.x;
-    offsetY = box.y;
-  }
-  const x = Math.max(0, Math.floor(offsetX + rect.x));
-  const y = Math.max(0, Math.floor(offsetY + rect.y));
-  const width = Math.min(vp.width - x, Math.floor(rect.width));
-  const height = Math.min(vp.height - y, Math.floor(rect.height));
-  if (width < 10 || height < 10) return undefined;
-  if (isChild) {
-    await frame.evaluate((css) => {
-      let style = document.querySelector('style[data-live-ai-video-only]');
-      if (!style) {
-        style = document.createElement('style');
-        style.setAttribute('data-live-ai-video-only', '1');
-        (document.head || document.documentElement).appendChild(style);
-      }
-      style.textContent = css;
-    }, VIDEO_ONLY);
-  }
-  try {
-    for (const quality of [75, 55, 35, 20]) {
-      if (!inRoom(page.url())) return undefined;
-      const buf = await page.screenshot({
-        clip: { x, y, width, height },
-        type: 'jpeg',
-        quality,
-        style: isChild ? CHILD_HOST_VIDEO_ONLY : VIDEO_ONLY,
-        timeout: 3500,
-      });
-      const b64 = buf.toString('base64');
-      if (b64.length <= MAX_B64) return b64;
-    }
-    return undefined;
-  } finally {
-    if (isChild) {
-      await frame.evaluate(() => {
-        document.querySelector('style[data-live-ai-video-only]')?.remove();
-      }).catch(() => {});
-    }
-  }
+  if (!child) return primary;
+  const childUrl = child.url();
+  if (page.url() !== proof.topUrl || !re.test(childUrl)) return { ...primary, state: { verified: false } };
+  // URL is only the allowlist to inspect metadata. The child must prove its
+  // canonical room and parent again inside the same evaluation as its sample.
+  const state = await inspectFrame(child, { ...options, expectedUrl: childUrl });
+  return { frame: child, sourceUrl: childUrl, state };
 };
 
 try {
@@ -364,8 +370,12 @@ try {
     let sending = false;
     let scanning = false;
     let scanRequested = false;
-    let audioEnabled = !isWriter;
+    let audioEnabled = false; // A media command must opt this reader into capturing.
+    let audioEpoch = 0;
+    let observationEpoch = 0;
     let activeFrame = page.mainFrame();
+    let activeProof = null;
+    let pageGeneration = 0;
     const sameRoom = () => {
       if (!inRoom(page.url())) return false;
       const pid = new URL(page.url()).pathname.replaceAll('/', '');
@@ -375,6 +385,12 @@ try {
       let cmd;
       try { cmd = JSON.parse(raw); } catch { return; }
       if (cmd.kind === 'media') {
+        if (!Number.isSafeInteger(cmd.audioEpoch) || cmd.audioEpoch < 0) return;
+        audioEpoch = cmd.audioEpoch;
+        if (Number.isSafeInteger(cmd.observationEpoch) && cmd.observationEpoch > observationEpoch) {
+          observationEpoch = cmd.observationEpoch;
+          canWrite = false;
+        }
         audioEnabled = !isWriter && cmd.audio === true;
         return;
       }
@@ -384,103 +400,135 @@ try {
         if (scanRequested) offers = [];
         return;
       }
-      const active = () => !closed && canWrite && sameRoom() && cmd.revision === revision && !activeFrame.isDetached();
+      const binding = activeProof;
+      const active = () => !isWriter && !closed && canWrite && binding && activeProof === binding &&
+        cmd.revision === revision && sameRoom() && !binding.frame.isDetached();
       if (!active() || sending || scanning) {
         emit({receipt:cmd.id, outcome:'blocked'});
         return;
       }
       sending = true;
       try {
-        const outcome = await deliver(activeFrame, cmd, active, offers, page);
-        emit({receipt:cmd.id, outcome});
+        const checkRoom = () => proveFrame(binding.frame, binding.proof, binding.sourceUrl);
+        if (!await checkRoom()) {
+          unverified();
+          emit({receipt:cmd.id, outcome:'blocked'});
+        } else {
+          const outcome = await deliver(binding.frame, cmd, active, offers, page, binding.proof);
+          if (active() && !await checkRoom()) unverified();
+          emit({receipt:cmd.id, outcome});
+        }
       } finally { sending=false; }
     });
     page.on('framenavigated', frame => {
-      if (frame === page.mainFrame()) {
-        canWrite = false;
-        revision = -1;
-        offers = [];
+      if (frame === page.mainFrame() || frame === activeFrame) {
+        pageGeneration++;
         activeFrame = page.mainFrame();
+        if (activeProof || boundRoom) unverified();
+      }
+    });
+    page.on('framedetached', frame => {
+      if (frame === activeFrame) {
+        pageGeneration++;
+        unverified();
       }
     });
 
     const emitWriter = (writerStatus, extra = {}) => {
       emit({
         writer: true,
-        writerReady: writerStatus === 'ready' && sameRoom(),
-        exactRoom: sameRoom(),
+        targetRoom: target,
+        writerReady: writerStatus === 'ready' && !!activeProof,
+        exactRoom: !!activeProof && sameRoom(),
         writerStatus,
         ...extra,
       });
     };
 
+    function revokeProof() {
+      canWrite = false;
+      activeProof = null;
+      revision = -1;
+      scanRequested = false;
+      offers = [];
+    }
+    function unverified() {
+      revokeProof();
+      previous.clear();
+      if (isWriter) emitWriter('verify', { exactRoom: false });
+      else emit({ status: 'room_unverified', exactRoom: false });
+    }
     const tick = async () => {
       if (closed || busy || sending) return;
       busy = true;
       try {
         const url = page.url();
+        const navigation = pageGeneration;
         canWrite = false;
         if (url.startsWith('https://passport.bilibili.com/')) {
+          revokeProof();
           if (isWriter) emitWriter('login');
           else emit({ status: 'login' });
           return;
         }
         if (!inRoom(url) || (boundRoom && new URL(url).pathname !== boundRoom)) {
-          if (isWriter) emitWriter('verify');
-          else emit({ status: 'verify' });
+          unverified();
           return;
         }
 
-        const { frame, isChild, state, mainMeta } = await resolveLiveState(
-          page,
-          audioEnabled,
-          isWriter,
-          [target, resolvedRoomId],
-        );
-        if (
-          !resolvedRoomId &&
-          mainMeta?.roomId &&
-          (mainMeta.roomId === target || mainMeta.shortId === target)
-        ) {
-          resolvedRoomId = mainMeta.roomId;
+        const pathId = new URL(url).pathname.replaceAll('/', '');
+        const meta = await inspectFrame(page.mainFrame(), { mode: 'identity', expectedUrl: url });
+        if (page.url() !== url || navigation !== pageGeneration) return;
+        if (!meta || !isRoomId(meta.roomId) ||
+            (pathId !== meta.roomId && pathId !== meta.shortId) ||
+            (target !== meta.roomId && target !== meta.shortId) ||
+            (resolvedRoomId && meta.roomId !== resolvedRoomId)) {
+          unverified();
+          return;
         }
+        const proof = { topUrl: url, roomId: meta.roomId, target };
+        // Identity preflight reads no live content. Pin the generation just
+        // before collecting video, audio or text, including the iframe path.
+        const sampleObservation = observationEpoch;
+        const sampleEpoch = audioEpoch;
+        const { frame, sourceUrl, state } = await resolveLiveState(
+          page, audioEnabled, isWriter, [target, meta.roomId], sampleEpoch, proof,
+        );
+        const stillCurrent = () => !closed && page.url() === url && navigation === pageGeneration &&
+          sampleObservation === observationEpoch && !frame.isDetached();
+        if (!stillCurrent()) return;
+        const verified = state.verified && await proveFrame(frame, proof, sourceUrl);
+        if (!stillCurrent()) return;
+        if (!verified) {
+          unverified();
+          return;
+        }
+        resolvedRoomId = meta.roomId;
         activeFrame = frame;
+        activeProof = { frame, proof, sourceUrl };
 
         if (state.verify || state.login) {
+          revokeProof();
           const st = state.verify ? 'verify' : 'login';
           if (isWriter) emitWriter(st, { loggedIn: false });
           else emit({ status: st, loggedIn: false });
           return;
         }
-        const lines = state.lines.slice(-20).filter(x => !previous.has(x));
+        const lines = state.lines.slice(-20).filter(x => !previous.has(chatKey(x)));
         if (isWriter) {
           if (state.offline) {
             previous.clear();
             emitWriter('offline', { loggedIn: state.loggedIn });
             return;
           }
-          const readyNow = sameRoom() && (state.hasVideo || state.hasControls);
+          const readyNow = sameRoom() && (state.hasVideo || state.hasControls || state.lines.length);
           if (readyNow) {
             boundRoom = new URL(url).pathname;
-            previous = new Set(state.lines);
-            canWrite = state.loggedIn === true;
-            emitWriter('ready', { lines, loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength });
-            if (scanRequested && canWrite && !sending) {
-              scanning = true;
-              scanRequested = false;
-              const before = revision;
-              try {
-                offers = await scan(frame, () => before === revision && sameRoom() && !closed && !frame.isDetached(), page);
-                if (before === revision) {
-                  emit({
-                    menu: offers.map(({ name, unit, supportsQty }) => ({ name, unit, singleOnly: supportsQty === false })),
-                    revision,
-                  });
-                }
-              } finally { scanning = false; }
-            }
+            previous = new Set(state.lines.map(chatKey));
+            emitWriter('ready', { lines, loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength,
+              observationEpoch: sampleObservation });
           } else {
-            emitWriter('opening', { lines, loggedIn: state.loggedIn });
+            emitWriter('opening', { loggedIn: state.loggedIn });
           }
           return;
         }
@@ -497,20 +545,19 @@ try {
             return;
           }
           const status = stallCount >= 2 ? 'stalled' : 'playing';
-          const out = { status, lines, exactRoom: sameRoom(), loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength };
+          const out = { status, lines, exactRoom: sameRoom(), loggedIn: state.loggedIn,
+            chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation };
           boundRoom = new URL(url).pathname;
-          if (status === 'playing' && state.rect) {
-            const jpeg = await captureVideoJpeg(page, frame, state.rect, isChild);
-            if (jpeg) {
-              out.jpeg = jpeg;
-              if (state.thumb) out.thumb = state.thumb;
-            }
+          if (status === 'playing' && state.jpeg) {
+            out.jpeg = state.jpeg;
+            if (state.thumb) out.thumb = state.thumb;
           }
-          if (status === 'playing' && audioEnabled && state.wav) {
+          if (status === 'playing' && audioEnabled && sampleEpoch === audioEpoch && state.wav) {
             out.wav = state.wav;
+            out.audioEpoch = sampleEpoch;
           }
-          if (page.url() === url) {
-            if (status === 'playing') previous = new Set(state.lines);
+          if (stillCurrent() && sameRoom()) {
+            if (status === 'playing') previous = new Set(state.lines.map(chatKey));
             canWrite = status === 'playing' && sameRoom() && state.loggedIn === true;
             emit(out);
             if (scanRequested && canWrite && !sending) {
@@ -518,8 +565,9 @@ try {
               scanRequested = false;
               const before = revision;
               try {
-                offers = await scan(frame, () => before === revision && sameRoom() && !closed && !frame.isDetached(), page);
-                if (before === revision) {
+                offers = await scan(frame, () => before === revision && sameRoom() && !closed && !frame.isDetached(), page, proof);
+                if (!await proveFrame(frame, proof, sourceUrl)) unverified();
+                if (before === revision && activeProof) {
                   emit({
                     menu: offers.map(({ name, unit, supportsQty }) => ({ name, unit, singleOnly: supportsQty === false })),
                     revision,
@@ -534,8 +582,9 @@ try {
           if (url !== page.url()) return;
           if (!state.offline && state.lines.length && sameRoom()) {
             boundRoom = new URL(url).pathname;
-            previous = new Set(state.lines);
-            emit({ status: 'chat_only', lines, exactRoom: true, loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength });
+            previous = new Set(state.lines.map(chatKey));
+            emit({ status: 'chat_only', lines, exactRoom: true, loggedIn: state.loggedIn,
+              chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation });
           } else {
             previous.clear();
             emit({ status: state.offline ? 'offline' : 'waiting', loggedIn: state.loggedIn });
@@ -543,6 +592,7 @@ try {
         }
       } catch {
         if (!closed) {
+          revokeProof();
           if (isWriter) emitWriter('error');
           else emit({ status: 'stalled' });
         }

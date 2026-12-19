@@ -15,7 +15,12 @@ function toJpeg(canvas: HTMLCanvasElement, q: number): Promise<Uint8Array | null
 export async function captureTab(
   audio: boolean,
   ended: () => void,
-): Promise<{ start: (send: (jpeg: string, wav?: string, thumb?: string) => Promise<void>) => void; stop: () => void; hasAudio: boolean }> {
+): Promise<{
+  setEpoch: (epoch: string) => void;
+  start: (send: (epoch: string, jpeg: string, wav?: string, thumb?: string) => Promise<void>) => void;
+  stop: () => void;
+  hasAudio: boolean;
+}> {
   const stream = await navigator.mediaDevices.getDisplayMedia({
     video: { displaySurface: "browser" } as MediaTrackConstraints,
     audio,
@@ -43,6 +48,7 @@ export async function captureTab(
   const hasAudio = audioTrack !== undefined;
   let closed = false;
   let busy = false;
+  let epoch = "";
   let timer: number | null = null;
   let audioCtx: AudioContext | null = null;
   let srcNode: MediaStreamAudioSourceNode | null = null;
@@ -56,36 +62,32 @@ export async function captureTab(
   video.playsInline = true;
   video.srcObject = stream;
 
-  const cleanup = (notify: boolean): void => {
-    if (closed) return;
-    closed = true;
-    if (timer !== null) {
-      window.clearInterval(timer);
-      timer = null;
-    }
-    if (procNode) procNode.onaudioprocess = null;
+  const disconnectProcessor = (): void => {
+    if (!procNode) return;
+    procNode.onaudioprocess = null;
     srcNode?.disconnect();
-    procNode?.disconnect();
-    muteNode?.disconnect();
-    void audioCtx?.close().catch(() => {});
-    video.srcObject = null;
-    for (const t of stream.getTracks()) t.stop();
-    if (notify) ended();
+    procNode.disconnect();
+    procNode = null;
   };
 
-  try {
-    videoTrack.addEventListener("ended", () => cleanup(true), { once: true });
-    if (audioTrack) {
-      try { audioCtx = new AudioContext({ sampleRate: RATE }); } catch { audioCtx = new AudioContext(); }
-      const ctx = audioCtx;
-      srcNode = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
-      procNode = ctx.createScriptProcessor(4096, 1, 1);
-      procNode.channelCount = 1;
-      procNode.channelCountMode = "explicit";
-      muteNode = ctx.createGain();
-      muteNode.gain.value = 0;
-      procNode.onaudioprocess = (ev: AudioProcessingEvent): void => {
-        if (closed) return;
+  function setEpoch(next: string): void {
+    if (closed || epoch === next) return;
+    epoch = next;
+    // Never retag pending PCM with a new destination's epoch. Recreate the
+    // processor as well so a callback queued by the old node cannot repopulate
+    // the flushed ring. The user's selected tab/MediaStream is not changed.
+    disconnectProcessor();
+    ring.fill(0);
+    writePos = unread = 0;
+    const ctx = audioCtx;
+    if (!next || !ctx || !srcNode || !muteNode) return;
+    try {
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      procNode = proc;
+      proc.channelCount = 1;
+      proc.channelCountMode = "explicit";
+      proc.onaudioprocess = (ev: AudioProcessingEvent): void => {
+        if (closed || proc !== procNode || next !== epoch) return;
         const input = ev.inputBuffer.getChannelData(0);
         const rate = ctx.sampleRate;
         const len = rate === RATE ? input.length : Math.floor((input.length * RATE) / rate);
@@ -99,8 +101,38 @@ export async function captureTab(
           if (unread < CAP) unread++;
         }
       };
-      srcNode.connect(procNode);
-      procNode.connect(muteNode);
+      srcNode.connect(proc);
+      proc.connect(muteNode);
+    } catch {
+      // If a fresh audio tap cannot be installed, keep only the visual preview.
+      disconnectProcessor();
+    }
+  }
+
+  const cleanup = (notify: boolean): void => {
+    if (closed) return;
+    closed = true;
+    if (timer !== null) {
+      window.clearInterval(timer);
+      timer = null;
+    }
+    disconnectProcessor();
+    srcNode?.disconnect();
+    muteNode?.disconnect();
+    void audioCtx?.close().catch(() => {});
+    video.srcObject = null;
+    for (const t of stream.getTracks()) t.stop();
+    if (notify) ended();
+  };
+
+  try {
+    videoTrack.addEventListener("ended", () => cleanup(true), { once: true });
+    if (audioTrack) {
+      try { audioCtx = new AudioContext({ sampleRate: RATE }); } catch { audioCtx = new AudioContext(); }
+      const ctx = audioCtx;
+      srcNode = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+      muteNode = ctx.createGain();
+      muteNode.gain.value = 0;
       muteNode.connect(ctx.destination);
     }
   } catch (err) {
@@ -161,18 +193,23 @@ export async function captureTab(
 
   return {
     hasAudio,
+    setEpoch,
     start(send) {
       if (closed || timer !== null) return;
       void video.play().catch(() => {});
       void audioCtx?.resume().catch(() => {});
       timer = window.setInterval(() => {
-        if (closed || busy) return;
+        if (closed || busy || !epoch) return;
+        // Bind the server-issued scope before reading audio or drawing pixels.
+        const sampledEpoch = epoch;
         busy = true;
         void (async () => {
           try {
             const wav = hasAudio ? readWav() : undefined;
             const frame = await readJpeg();
-            if (!closed && frame !== null) await send(frame.jpeg, wav, frame.thumb);
+            if (!closed && sampledEpoch === epoch && frame !== null) {
+              await send(sampledEpoch, frame.jpeg, wav, frame.thumb);
+            }
           } catch {
             cleanup(true);
           } finally {

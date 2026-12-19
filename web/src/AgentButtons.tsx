@@ -1,7 +1,6 @@
-import { useState } from "react";
+import { companionModes, type CompanionMode } from "./watchQuickStart";
 
-type LaunchKind = "codex" | "agy" | "api" | "stop";
-type CompanionMode = "codex" | "agy" | "api";
+type LaunchKind = CompanionMode | "stop";
 
 interface RunnerState {
   kind: string;
@@ -21,6 +20,9 @@ export interface AgentButtonsProps {
   allowed: boolean;
   ready: boolean;
   busy: boolean;
+  selectionOnly?: boolean;
+  selectedKind: CompanionMode;
+  chooseKind: (kind: CompanionMode) => void;
   reason: string;
   sessions?: SessionFlags;
   apiReady?: boolean;
@@ -32,6 +34,7 @@ export interface AgentButtonsProps {
 const PHASE_LABELS: Record<string, string> = {
   idle: "空闲",
   starting: "正在启动",
+  waiting: "等待恢复",
   running: "运行中",
   stopping: "正在停止",
   done: "已完成",
@@ -44,13 +47,7 @@ const KIND_LABELS: Record<string, string> = {
   api: "自定义 API",
 };
 
-const MODE_OPTIONS: [CompanionMode, string][] = [
-  ["codex", "Codex CLI"],
-  ["agy", "反重力 CLI"],
-  ["api", "自定义 API"],
-];
-
-const ACTIVE_PHASES = new Set(["starting", "running", "stopping"]);
+const ACTIVE_PHASES = new Set(["starting", "waiting", "running", "stopping"]);
 
 export default function AgentButtons(props: AgentButtonsProps) {
   const {
@@ -58,6 +55,9 @@ export default function AgentButtons(props: AgentButtonsProps) {
     allowed,
     ready,
     busy,
+    selectionOnly,
+    selectedKind,
+    chooseKind,
     reason,
     sessions,
     apiReady,
@@ -67,32 +67,11 @@ export default function AgentButtons(props: AgentButtonsProps) {
   } = props;
   const { kind, phase, detail, resumed } = runner;
 
-  const [selectedKind, setSelectedKind] = useState<CompanionMode>(() => {
-    try {
-      const saved = localStorage.getItem("watch-launch-kind");
-      if (saved === "codex" || saved === "agy" || saved === "api") {
-        return saved;
-      }
-    } catch {
-      /* optional */
-    }
-    return "codex";
-  });
-
-  function chooseKind(next: CompanionMode) {
-    setSelectedKind(next);
-    try {
-      localStorage.setItem("watch-launch-kind", next);
-    } catch {
-      /* optional */
-    }
-  }
-
   const isActive = ACTIVE_PHASES.has(phase);
   const disabled = !ready || busy;
   const kindLabel = KIND_LABELS[kind] ?? "";
   const phaseLabel = PHASE_LABELS[phase] ?? phase;
-  const sessionLabel = isActive
+  const sessionLabel = phase === "running"
     ? (resumed ? " · 复用会话" : resumed === false ? " · 新会话" : "")
     : "";
   const statusText = (kindLabel ? `${kindLabel} · ${phaseLabel}` : phaseLabel) + sessionLabel;
@@ -103,7 +82,7 @@ export default function AgentButtons(props: AgentButtonsProps) {
   if (sessions?.api) reusableClients.push("自定义 API");
 
   const hasApiReady = Boolean(apiReady);
-  const selectedLabel = MODE_OPTIONS.find(([id]) => id === selectedKind)?.[1] ?? "Codex CLI";
+  const selectedLabel = companionModes.find(([id]) => id === selectedKind)?.[1] ?? "Codex CLI";
   const launchBlocked = disabled || (selectedKind === "api" && !hasApiReady);
 
   return (
@@ -115,7 +94,7 @@ export default function AgentButtons(props: AgentButtonsProps) {
           aria-label="选择启动方式"
           style={{ marginBottom: "0.75rem" }}
         >
-          {MODE_OPTIONS.map(([mode, label]) => (
+          {companionModes.map(([mode, label]) => (
             <button
               key={mode}
               type="button"
@@ -129,7 +108,7 @@ export default function AgentButtons(props: AgentButtonsProps) {
         </div>
       )}
 
-      {isActive ? (
+      {selectionOnly ? null : isActive ? (
         <div className="actions">
           <button
             type="button"
@@ -195,12 +174,12 @@ export default function AgentButtons(props: AgentButtonsProps) {
         </div>
       )}
 
-      {!isActive && reason && (
+      {!selectionOnly && !isActive && reason && (
         <div className="notice" role="status">{reason}</div>
       )}
 
       <p className="muted">
-        默认复用当前直播间会话，持续陪看直到手动停止或下播（后台保持运行不休眠）。CLI 模型与自定义 API 参数请在「模型与感知」调整。
+        直连 API 只续接同一已核验房间和同一服务的会话；共享标签页和每次单独启动 CLI 都从新会话开始。模型与 API 参数可在「模型与感知」调整。
       </p>
     </div>
   );

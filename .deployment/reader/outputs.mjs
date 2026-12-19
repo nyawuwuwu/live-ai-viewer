@@ -12,9 +12,26 @@ async function hasErrorToast(target) {
   return texts.some(t => toastErrorRe.test(t || ''))
 }
 
-async function quote(target, expected, commit, targetUrl, tileIndex = -1) {
-  return target.evaluate(({cards, rawGiftTiles, expected, commit, targetUrl, tileIndex}) => {
+async function quote(target, expected, commit, targetUrl, tileIndex = -1, proof = null, proofOnly = false) {
+  return target.evaluate(({cards, rawGiftTiles, expected, commit, targetUrl, tileIndex, proof, proofOnly}) => {
     if (location.href !== targetUrl || !/^https:\/\/live\.bilibili\.com\/(?:blanc\/)?\d+\/?(?:[?#]|$)/.test(targetUrl)) return null
+    // Count a click only after checking the actual control's document and
+    // parent in the same browser callback as the price/commit operation.
+    if (proof) {
+      try {
+        const claim = (w) => {
+          const m = w.__NEPTUNE_IS_MY_WAIFU__
+          const rows = [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]
+          const ids = key => [...new Set(rows.map(row => String(row?.[key] || '')).filter(x => /^[1-9]\d{0,18}$/.test(x)))]
+          const room = ids('room_id'), short = ids('short_id')
+          return room.length === 1 && short.length <= 1 ? [room[0], short[0] || ''] : []
+        }
+        const [topRoom, topShort] = claim(window.top), [room, short] = claim(window)
+        if (window.top.location.href !== proof.topUrl || topRoom !== proof.roomId || room !== proof.roomId ||
+            (proof.target !== topRoom && proof.target !== topShort) || (topShort && short && topShort !== short)) return null
+      } catch { return null }
+    }
+    if (proofOnly) return true
     const unsafeRe = /充值|支付|购买|盲盒|随机|抽奖|续费|红包|开通|余额不足|包裹|银瓜子/
     const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
     const extractUnit = (root) => {
@@ -97,19 +114,20 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1) {
     }
 
     return null
-  }, {cards, rawGiftTiles, expected, commit, targetUrl, tileIndex})
+  }, {cards, rawGiftTiles, expected, commit, targetUrl, tileIndex, proof, proofOnly})
 }
 
-export async function scan(target, active, mousePage = target) {
+export async function scan(target, active, mousePage = target, proof = null) {
   const result = []
+  const url = target.url()
+  if (proof && !await quote(target, null, false, url, -1, proof, true)) return result
   const items = target.locator(giftTiles)
   const count = Math.min(await items.count(), 24)
-  const url = target.url()
   for (let index = 0; index < count && active(); index++) {
     try {
       await items.nth(index).hover({timeout:650})
       await wait(300)
-      const detail = await quote(target, null, false, url, index)
+      const detail = await quote(target, null, false, url, index, proof)
       if (detail && !result.some(r => r.name === detail.name)) result.push({...detail,index})
     } catch { /* transient or unsupported tiles cannot be offered */ }
   }
@@ -117,13 +135,15 @@ export async function scan(target, active, mousePage = target) {
   return result
 }
 
-export async function deliver(target, action, current, offers, mousePage = target) {
+export async function deliver(target, action, current, offers, mousePage = target, proof = null) {
   const url = target.url()
   let attempted = false
   const allowed = () => current() && Number.isSafeInteger(action.deadline) &&
     Date.now() < action.deadline && url === target.url()
+  const bound = async () => !proof || !!await quote(target, null, false, url, -1, proof, true)
   if (!allowed()) return 'blocked'
   try {
+    if (!await bound() || !allowed()) return 'blocked'
     if (action.kind === 'chat') {
       const editor = target.locator(chatAreas).locator('textarea:visible')
       if (await editor.count() !== 1 || (await editor.inputValue()) !== '') return 'blocked'
@@ -131,6 +151,7 @@ export async function deliver(target, action, current, offers, mousePage = targe
       if (!editable) return 'blocked'
       const limit = await editor.evaluate(el => el.maxLength)
       if (limit > 0 && action.text.length > limit) return 'blocked'
+      if (!await bound() || !allowed()) return 'blocked'
       await editor.fill(action.text, {timeout:1200})
       try {
         if (await editor.inputValue() !== action.text || !allowed()) return 'blocked'
@@ -148,6 +169,20 @@ export async function deliver(target, action, current, offers, mousePage = targe
         if (!allowed()) return 'blocked'
         attempted = true
         const clicked = await send.evaluate((button, expected)=>{
+          if (expected.proof) {
+            try {
+              const claim = (w) => {
+                const m = w.__NEPTUNE_IS_MY_WAIFU__
+                const rows = [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]
+                const ids = key => [...new Set(rows.map(row => String(row?.[key] || '')).filter(x => /^[1-9]\d{0,18}$/.test(x)))]
+                const room = ids('room_id'), short = ids('short_id')
+                return room.length === 1 && short.length <= 1 ? [room[0], short[0] || ''] : []
+              }
+              const [topRoom, topShort] = claim(window.top), [room, short] = claim(window)
+              if (window.top.location.href !== expected.proof.topUrl || topRoom !== expected.proof.roomId || room !== expected.proof.roomId ||
+                  (expected.proof.target !== topRoom && expected.proof.target !== topShort) || (topShort && short && topShort !== short)) return false
+            } catch { return false }
+          }
           const editors = [...document.querySelectorAll('textarea')].filter(el =>
             el.closest(expected.areas) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
           if (editors.length !== 1 || editors[0].disabled || editors[0].readOnly ||
@@ -157,7 +192,7 @@ export async function deliver(target, action, current, offers, mousePage = targe
              (!button.classList.contains('send-btn-wrapper') && button.innerText.trim() !== '发送')) return false
           button.click()
           return true
-        }, {url, deadline:action.deadline, text:action.text, areas:chatAreas}, {timeout:800})
+        }, {url, deadline:action.deadline, text:action.text, areas:chatAreas, proof}, {timeout:800})
         if (!clicked) return 'blocked'
         await wait(450)
         const toastErr = await hasErrorToast(target)
@@ -165,7 +200,9 @@ export async function deliver(target, action, current, offers, mousePage = targe
         if (toastErr) return cleared ? 'unknown' : 'blocked'
         return cleared ? 'submitted' : 'unknown'
       } finally {
-        if (await editor.inputValue({timeout:500}) === action.text) await editor.fill('',{timeout:500})
+        if (await bound() && await editor.inputValue({timeout:500}) === action.text) {
+          await editor.fill('',{timeout:500})
+        }
       }
     }
     if (action.kind !== 'gift' || !Number.isSafeInteger(action.quantity) || action.quantity < 1) return 'blocked'
@@ -174,18 +211,18 @@ export async function deliver(target, action, current, offers, mousePage = targe
     if (item.supportsQty === false && action.quantity !== 1) return 'blocked'
     await target.locator(giftTiles).nth(item.index).hover({timeout:900})
     await wait(380)
-    const price = await quote(target, null, false, url, item.index)
+    const price = await quote(target, null, false, url, item.index, proof)
     if (price?.name !== action.name || price.unit !== action.unit || !allowed()) return 'blocked'
     if (price.supportsQty) {
       const scope = price.mode === 'card' ? target.locator(cards) : target.locator(giftTiles).nth(item.index)
       const input = scope.locator('input:visible:not([type=checkbox]):not([type=radio])')
-      if (await input.count() !== 1) return 'blocked'
+      if (await input.count() !== 1 || !await bound() || !allowed()) return 'blocked'
       await input.fill(String(action.quantity),{timeout:900})
       await wait(320)
     }
-    if (!await quote(target, action, false, url, item.index) || !allowed()) return 'blocked'
+    if (!await quote(target, action, false, url, item.index, proof) || !allowed()) return 'blocked'
     attempted = true
-    if (!await quote(target, action, true, url, item.index)) return 'blocked'
+    if (!await quote(target, action, true, url, item.index, proof)) return 'blocked'
     await wait(700)
     const dialog = await target.locator('[role=dialog]:visible,.bl-dialog:visible,.pay-panel:visible,.recharge-panel:visible,.geetest_captcha:visible,.login-panel-popover:visible').count()
     const toastErr = await hasErrorToast(target)

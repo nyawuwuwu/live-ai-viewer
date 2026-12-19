@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import re
 import secrets
 import threading
@@ -19,27 +21,46 @@ from .watch_media import (
     MediaSettings,
     _extract_chat_content,
     _extract_gemini_content,
+    _is_loopback_url,
     api_base,
     checked_output,
     llm_api_configured,
     post_model,
 )
-from .watch_sessions import scope_for, session_timestamp
+from .watch_sessions import session_timestamp
 
 MAX_HISTORY_MESSAGES = 20
 _MAX_MSG_CHARS = 400
 _MAX_SCOPES = 64
-_SCOPE_RE = re.compile(r"^(?:room:[1-9][0-9]{0,18}|share)$")
+_ROOM_SCOPE_RE = re.compile(r"room:[1-9][0-9]{0,18}")
+_HISTORY_KEY_RE = re.compile(r"room:[1-9][0-9]{0,18}:api-v2:[0-9a-f]{64}")
+_SALT_RE = re.compile(r"[0-9a-f]{64}")
 _VALID_ACTIONS = frozenset({"silence", "reply", "gift", "reply_and_gift"})
 
 
 class ApiMemoryStore:
-    """Stores per-scope rolling text conversation history for Direct API companions."""
+    """Store only verified room history for the exact API destination and account."""
 
     def __init__(self, root: Path) -> None:
-        self.path = Path(root) / ".runtime/data/watch-api-sessions.json"
+        # Existing data never had a trustworthy destination. Do not migrate it.
+        self.path = Path(root) / ".runtime/data/watch-api-history-v2.json"
         self._lock = threading.Lock()
+        self._salt = secrets.token_bytes(32)
         self._memory: dict[str, dict[str, object]] = {}
+
+    def _scope_key(self, scope: str, settings: MediaSettings) -> str:
+        # A private, keyed label lets account changes isolate history without
+        # persisting an API token or a possibly sensitive URL/model as a key.
+        try:
+            destination = _resolve_api_endpoint(settings)
+        except httpx.InvalidURL:
+            return ""
+        binding = json.dumps(
+            (*destination, settings.llm_api_key.strip()),
+            ensure_ascii=True, separators=(",", ":"),
+        )
+        digest = hmac.digest(self._salt, binding.encode("ascii"), "sha256").hex()
+        return f"{scope}:api-v2:{digest}"
 
     def _can_access_disk(self, *, create: bool = False) -> bool:
         parent = self.path.parent
@@ -64,11 +85,14 @@ class ApiMemoryStore:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
             return
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or raw.get("version") != 2:
+            return
+        salt, entries = raw.get("salt"), raw.get("entries")
+        if not isinstance(salt, str) or not _SALT_RE.fullmatch(salt) or not isinstance(entries, dict):
             return
         loaded: dict[str, dict[str, object]] = {}
-        for scope, entry in raw.items():
-            if not isinstance(scope, str) or not _SCOPE_RE.fullmatch(scope) or not isinstance(entry, dict):
+        for key, entry in entries.items():
+            if not isinstance(key, str) or not _HISTORY_KEY_RE.fullmatch(key) or not isinstance(entry, dict):
                 continue
             raw_msgs = entry.get("messages")
             if not isinstance(raw_msgs, list):
@@ -84,10 +108,11 @@ class ApiMemoryStore:
                         content.encode("utf-8")
                         msgs.append({"role": role, "content": content.strip()[:_MAX_MSG_CHARS]})
             ts = session_timestamp(entry.get("updated_at"))
-            loaded[scope] = {"messages": msgs, "updated_at": ts}
+            loaded[key] = {"messages": msgs, "updated_at": ts}
+        self._salt = bytes.fromhex(salt)
         self._memory = loaded
 
-    def _save_locked(self) -> None:
+    def _save_locked(self) -> bool:
         if len(self._memory) > _MAX_SCOPES:
             ordered = sorted(
                 self._memory.items(),
@@ -96,23 +121,28 @@ class ApiMemoryStore:
             )
             self._memory = dict(ordered[:_MAX_SCOPES])
         if not self._can_access_disk(create=True):
-            return
+            return not self.path.exists()
         temp = self.path.parent / f"watch-api-{secrets.token_hex(8)}.new"
         try:
-            with temp.open("x", encoding="utf-8") as handle:
-                json.dump(self._memory, handle, ensure_ascii=True, separators=(",", ":"))
+            with open(temp, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+                json.dump(
+                    {"version": 2, "salt": self._salt.hex(), "entries": self._memory},
+                    handle, ensure_ascii=True, separators=(",", ":"),
+                )
+            assert_private_state_path(temp, directory=False)
             temp.replace(self.path)
-            assert_private_state_path(self.path, directory=False)
         except (PrivateStateError, OSError, ValueError):
             with suppress(OSError):
                 temp.unlink(missing_ok=True)
+            return False
+        return True
 
-    def load(self, scope: str) -> list[dict[str, str]]:
-        if not _SCOPE_RE.fullmatch(scope):
+    def load(self, scope: str, settings: MediaSettings) -> list[dict[str, str]]:
+        if not _ROOM_SCOPE_RE.fullmatch(scope) or not llm_api_configured(settings):
             return []
         with self._lock:
             self._load_locked()
-            entry = self._memory.get(scope)
+            entry = self._memory.get(self._scope_key(scope, settings))
             if not isinstance(entry, dict):
                 return []
             msgs = entry.get("messages")
@@ -120,8 +150,8 @@ class ApiMemoryStore:
                 return []
             return [dict(m) for m in msgs[-MAX_HISTORY_MESSAGES:]]
 
-    def save(self, scope: str, messages: list[dict[str, str]]) -> bool:
-        if not _SCOPE_RE.fullmatch(scope):
+    def save(self, scope: str, settings: MediaSettings, messages: list[dict[str, str]]) -> bool:
+        if not _ROOM_SCOPE_RE.fullmatch(scope) or not llm_api_configured(settings):
             return False
         sanitized: list[dict[str, str]] = []
         for item in messages[-MAX_HISTORY_MESSAGES:]:
@@ -133,27 +163,62 @@ class ApiMemoryStore:
                 sanitized.append({"role": role, "content": content.strip()[:_MAX_MSG_CHARS]})
         with self._lock:
             self._load_locked()
-            self._memory[scope] = {"messages": sanitized, "updated_at": time.time()}
+            key = self._scope_key(scope, settings)
+            if not key:
+                return False
+            self._memory[key] = {"messages": sanitized, "updated_at": time.time()}
             self._save_locked()
             return True
 
     def clear(self, scope: str) -> bool:
-        if not _SCOPE_RE.fullmatch(scope):
+        if not _ROOM_SCOPE_RE.fullmatch(scope):
             return False
         with self._lock:
             self._load_locked()
-            if scope in self._memory:
-                del self._memory[scope]
-                self._save_locked()
-                return True
-            return False
+            keys = [key for key in self._memory if key.startswith(f"{scope}:api-v2:")]
+            removed = {key: self._memory.pop(key) for key in keys}
+            if removed and not self._save_locked():
+                self._memory.update(removed)
+                raise OSError("cannot clear watch history")
+            return bool(removed)
 
 
 def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
     provider = settings.llm_api_provider
     model = settings.llm_api_model.strip()
     base = api_base(provider, settings.llm_api_base_url)
-    return provider, base, model
+    if provider == "openai_chat":
+        endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    elif provider == "gemini_native":
+        endpoint = f"{base}/v1beta/models/{quote(model, safe='')}:generateContent"
+    elif provider == "anthropic_messages":
+        if base.endswith("/messages"):
+            endpoint = base
+        elif base.endswith("/v1"):
+            endpoint = f"{base}/messages"
+        else:
+            endpoint = f"{base}/v1/messages"
+    else:
+        endpoint = base
+    # Use the same normalized wire URL for both the request and its history.
+    return provider, str(httpx.URL(endpoint)), model
+
+
+def same_llm_settings(left: MediaSettings, right: MediaSettings) -> bool:
+    try:
+        return (
+            _resolve_api_endpoint(left) == _resolve_api_endpoint(right)
+            and left.llm_api_key == right.llm_api_key
+            and left.llm_api_vision == right.llm_api_vision
+            and left.llm_api_temperature == right.llm_api_temperature
+        )
+    except httpx.InvalidURL:
+        return False
+
+
+def _new_model_client(endpoint: str) -> httpx.AsyncClient:
+    # A configured loopback model must not accidentally use an ambient proxy.
+    return httpx.AsyncClient(timeout=45.0, follow_redirects=False, trust_env=not _is_loopback_url(endpoint))
 
 
 def _extract_anthropic_content(payload: object) -> str:
@@ -182,7 +247,10 @@ async def call_llm_api(
     """Call the configured direct LLM API provider and return (status, raw_text)."""
     if not llm_api_configured(settings):
         return "config_incomplete", ""
-    provider, base, model = _resolve_api_endpoint(settings)
+    try:
+        provider, endpoint, model = _resolve_api_endpoint(settings)
+    except httpx.InvalidURL:
+        return "config_incomplete", ""
     key = settings.llm_api_key.strip()
 
     trimmed_history = [
@@ -192,10 +260,9 @@ async def call_llm_api(
     ]
 
     own_client = client is None
-    active_client = client or httpx.AsyncClient(timeout=45.0, follow_redirects=False)
+    active_client = client or _new_model_client(endpoint)
     try:
         if provider == "openai_chat":
-            endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             messages: list[dict[str, Any]] = []
             if system_prompt:
@@ -217,7 +284,6 @@ async def call_llm_api(
             }
             extract = _extract_chat_content
         elif provider == "gemini_native":
-            endpoint = f"{base}/v1beta/models/{quote(model, safe='')}:generateContent"
             headers = {"x-goog-api-key": key} if key else {}
             contents: list[dict[str, Any]] = []
             for msg in trimmed_history:
@@ -238,12 +304,6 @@ async def call_llm_api(
                 body["system_instruction"] = {"parts": [{"text": system_prompt}]}
             extract = _extract_gemini_content
         elif provider == "anthropic_messages":
-            if base.endswith("/messages"):
-                endpoint = base
-            elif base.endswith("/v1"):
-                endpoint = f"{base}/messages"
-            else:
-                endpoint = f"{base}/v1/messages"
             headers = {"anthropic-version": "2023-06-01"}
             if key:
                 headers["x-api-key"] = key
@@ -473,6 +533,32 @@ def _match_gift(
     return None
 
 
+RECOVERABLE_PAGE_STATES = frozenset({"stalled", "waiting", "opening", "room_unverified"})
+_STALL_GRACE_SEC = 45.0
+
+
+async def _wait_for_fresh_room(companion, watch, client_id, identity) -> bool:
+    """Wait for fresh data from this exact page; never open/re-arm an output."""
+    deadline = time.monotonic() + _STALL_GRACE_SEC
+    while (companion.phase != "stopping" and watch.allowed and not watch.paused()
+           and watch.client == client_id
+           and (watch.ident, watch.source, watch.room, watch.stream_end_count) == identity):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if (watch.status in {"playing", "chat_only"} and watch.exact_room
+                and watch.ready()):
+            return True
+        if watch.status not in RECOVERABLE_PAGE_STATES | {"playing", "chat_only"}:
+            break  # offline/login/verification/closed are not buffering.
+        # ingest/authorize signals on fresh data, a terminal state, or revoke.
+        try:
+            await asyncio.wait_for(watch.changed.wait(), remaining)
+        except TimeoutError:
+            break
+    return False
+
+
 async def run_api_companion(
     companion,
     watch,
@@ -484,28 +570,26 @@ async def run_api_companion(
     if not llm_api_configured(ms):
         return "error", "请先在「模型与感知」中配置主对话 API（模型名称与密钥）后再启动。"
 
-    scope = scope_for(watch.source, watch.room)
+    identity = watch.ident, watch.source, watch.room, watch.stream_end_count
+    launch_settings = ms
+    _, endpoint, _ = _resolve_api_endpoint(launch_settings)
+    scope = watch.history_scope()
     client_id = f"api-{secrets.token_hex(6)}"
-    history: list[dict[str, str]] = []
-    session_id = f"api_{secrets.token_hex(6)}"
-    if scope:
-        saved_sid = companion.sessions.get("api", scope)
-        loaded_history = companion.api_memory.load(scope)
-        if saved_sid and loaded_history:
-            session_id = saved_sid
-            history = loaded_history
-            companion.resumed = True
-        elif loaded_history:
-            history = loaded_history
-            companion.resumed = True
+    history = companion.api_memory.load(scope, launch_settings)
+    reused_history = bool(history)
+
+    def context_problem() -> tuple[str, str] | None:
+        if companion.phase == "stopping":
+            return "idle", ""
+        if (watch.ident, watch.source, watch.room, watch.stream_end_count) != identity or not watch.allowed:
+            return "done", "本轮已结束。"
+        if not same_llm_settings(launch_settings, watch.media.get()):
+            watch.clear_input(preserve_heartbeat=True)
+            return "error", "模型配置已变化，已停止当前会话，请重新启动。"
+        return None
 
     model_label = ms.llm_api_model.strip() or ms.llm_api_provider
-    companion.phase = "running"
-    companion.detail = (
-        f"已复用上次会话（{model_label}），持续陪看中。"
-        if companion.resumed
-        else f"已连接直连 API（{model_label}），持续陪看中。"
-    )
+    companion.detail = f"等待直播输入与模型（{model_label}）的首轮有效回复…"
 
     cached_persona = dict(watch.persona) if watch.persona else {}
     cached_note = str(watch.note or "")
@@ -514,9 +598,8 @@ async def run_api_companion(
     rounds = 0
     consecutive_errors = 0
     last_action_desc = "等待画面更新"
-
     own_client = client is None
-    active_client = client or httpx.AsyncClient(timeout=45.0, follow_redirects=False)
+    active_client = client or _new_model_client(endpoint)
     try:
         while companion.phase != "stopping":
             wait = 0 if first_poll else 25
@@ -529,14 +612,26 @@ async def run_api_companion(
                     "wait": wait,
                 })
             except PermissionError:
-                return "done", "本轮已结束，再次启动将默认复用当前会话。"
+                return "done", "本轮已结束。"
 
-            if companion.phase == "stopping":
-                return "idle", ""
+            if problem := context_problem():
+                return problem
 
             status = view.get("status", "")
+            if identity[1] == "page" and (
+                status in RECOVERABLE_PAGE_STATES
+                or (status in {"playing", "chat_only"} and not watch.exact_room)
+            ):
+                companion.phase = "waiting"
+                companion.detail = "直播画面暂时中断，等待当前房间恢复；不会自动开启发送。"
+                if not await _wait_for_fresh_room(companion, watch, client_id, identity):
+                    return "done", "直播输入未恢复或已停止，本轮陪看结束。"
+                # Never process a stale observation from before buffering. Poll
+                # again for a fresh turn in the verified original room.
+                companion.detail = f"已恢复当前房间，等待模型（{model_label}）处理新输入…"
+                continue
             if status not in {"playing", "connected", "chat_only"}:
-                return "done", "本轮已结束，再次启动将默认复用当前会话。"
+                return "done", "本轮已结束。"
 
             version = view.get("version")
             if isinstance(version, int) and version >= after:
@@ -550,6 +645,16 @@ async def run_api_companion(
             if not view.get("updated") or not view.get("turn"):
                 continue
 
+            current_scope = watch.history_scope()
+            if watch.source == "page" and not current_scope:
+                # Until the reader confirms its room, don't send data from
+                # that page or attach a remembered conversation to it.
+                continue
+            if current_scope != scope:
+                scope = current_scope
+                history = companion.api_memory.load(scope, launch_settings)
+                reused_history = bool(history)
+
             ms = watch.media.get()
             if not llm_api_configured(ms):
                 return "error", "主对话 API 配置不完整，请检查设置。"
@@ -561,6 +666,7 @@ async def run_api_companion(
             sys_prompt = build_api_system_prompt(cached_persona, cached_note, ms, chat_max)
             user_text = build_turn_user_text(view, has_image=bool(image_jpeg))
 
+            observation_epoch = watch.room_verification_epoch
             api_status, raw_reply = await call_llm_api(
                 ms,
                 sys_prompt,
@@ -570,38 +676,50 @@ async def run_api_companion(
                 client=active_client,
             )
 
-            if companion.phase == "stopping":
-                return "idle", ""
+            if problem := context_problem():
+                return problem
+            turn = str(view["turn"])
+            if (watch.history_scope() != scope or watch.room_verification_epoch != observation_epoch
+                    or turn not in watch.turns or not watch.ready()):
+                continue
 
             if api_status == "auth_error":
                 return "error", "主对话 API 鉴权失败（401/403），请核对密钥。"
             if api_status == "config_incomplete":
                 return "error", "主对话 API 配置不完整，请检查模型与密钥。"
-            if api_status in {"rate_limit", "timeout", "http_error"}:
+            parsed = None
+            if api_status == "ok":
+                try:
+                    parsed = decode_decision(checked_output(raw_reply, ms), live=True)
+                except ValueError:
+                    return "error", "模型回复包含敏感信息，已停止陪看。"
+            decision = normalize_decision(parsed)
+            if parsed is None or (decision["action"] == "silence" and parsed["action"] != "silence"):
                 consecutive_errors += 1
-                err_map = {
+                error = {
                     "rate_limit": "接口限流",
                     "timeout": "请求超时",
-                    "http_error": "请求异常",
-                }
+                    "ok": "未收到有效决策",
+                }.get(api_status, "请求异常")
                 companion.detail = (
-                    f"{model_label} · {err_map[api_status]}（第 {consecutive_errors}/5 次），稍后重试…"
+                    f"{model_label} · {error}（第 {consecutive_errors}/5 次），等待新的直播输入…"
                 )
                 if consecutive_errors >= 5:
-                    return "error", f"主对话 API 连续失败（{err_map[api_status]}），请检查网络或额度。"
+                    return "error", f"主对话 API 连续失败（{error}），请检查网络、额度或模型设置。"
                 await asyncio.sleep(min(5 * consecutive_errors, 20))
                 continue
 
-            consecutive_errors = 0
-            rounds += 1
             try:
-                decision = parse_decision(checked_output(raw_reply, ms), live=True)
                 checked_output(decision["text"], ms)
                 if decision["gift"]:
                     checked_output(decision["gift"]["name"], ms)
             except ValueError:
                 return "error", "模型回复包含敏感信息，已停止陪看。"
-            turn = str(view["turn"])
+            consecutive_errors = 0
+            rounds += 1
+            companion.phase = "running"
+            companion.resumed = reused_history
+            companion.detail = f"直连模型（{model_label}）已返回有效决策。"
             action = decision["action"]
             acted_parts: list[str] = []
 
@@ -619,10 +737,14 @@ async def run_api_companion(
                         })
                         acted_parts.append(f"弹幕:{res.get('delivery', 'local')}")
                     except PermissionError:
-                        return "done", "本轮已结束，再次启动将默认复用当前会话。"
+                        return "done", "本轮已结束。"
                     except (RuntimeError, ValueError):
                         acted_parts.append("弹幕跳过")
 
+            if problem := context_problem():
+                return problem
+            if watch.history_scope() != scope or watch.room_verification_epoch != observation_epoch:
+                continue
             if (
                 action in {"gift", "reply_and_gift"}
                 and decision["gift"] is not None
@@ -643,10 +765,14 @@ async def run_api_companion(
                         })
                         acted_parts.append(f"礼物:{matched['name']}({res.get('delivery', 'unknown')})")
                     except PermissionError:
-                        return "done", "本轮已结束，再次启动将默认复用当前会话。"
+                        return "done", "本轮已结束。"
                     except (RuntimeError, ValueError):
                         acted_parts.append("礼物跳过")
 
+            if problem := context_problem():
+                return problem
+            if watch.history_scope() != scope or watch.room_verification_epoch != observation_epoch:
+                continue
             last_action_desc = " / ".join(acted_parts) if acted_parts else "安静观察"
             history.append({
                 "role": "user",
@@ -658,11 +784,10 @@ async def run_api_companion(
             })
             history = history[-MAX_HISTORY_MESSAGES:]
             if scope:
-                companion.api_memory.save(scope, history)
-                companion.sessions.set("api", scope, session_id)
+                companion.api_memory.save(scope, launch_settings, history)
 
             companion.detail = f"直连 {model_label} · 第 {rounds} 轮 · {last_action_desc}"
     finally:
         if own_client:
             await active_client.aclose()
-    return "done", "本轮已结束，再次启动将默认复用当前会话。"
+    return "done", "本轮已结束。"

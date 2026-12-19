@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -11,10 +12,18 @@ from pathlib import Path
 
 from .hidden_client import HiddenClient
 from .private_state import PrivateStateError, assert_private_state_path
-from .watch_api_runner import ApiMemoryStore, run_api_companion
-from .watch_sessions import SessionStore, scope_for, valid_session_id
+from .watch_api_runner import (
+    RECOVERABLE_PAGE_STATES,
+    ApiMemoryStore,
+    run_api_companion,
+)
+from .watch_sessions import valid_session_id
 
 NAME = "live_companion"
+MANAGED_BRIDGE_ENV = "LIVE_AI_VIEWER_BRIDGE_RUN"
+_LIVE_PAGE_STATES = frozenset({"playing", "chat_only"})
+_CLI_STALL_GRACE_SEC = 45.0
+_FRESH_MANAGED_INPUT_TIMEOUT_SEC = 20.0
 CODEX_MODEL_PRESETS = (
     "gpt-5.4",
     "gpt-5.4-mini",
@@ -264,6 +273,7 @@ def _codex_mcp_flags(bridge: Path) -> list[str]:
     settings = dict(
         command=sys.executable,
         args=["-I", "-B", "-X", "utf8", str(bridge)],
+        env_vars=[MANAGED_BRIDGE_ENV],
         enabled_tools=["watch_live", "reply_to_live", "gift_to_live"],
         startup_timeout_sec=30,
         tool_timeout_sec=45,
@@ -415,11 +425,16 @@ def agy_args(
 
 
 class Companion:
-    def __init__(self, root, sessions: SessionStore | None = None):
+    def __init__(self, root):
         self.root = root
-        self.sessions = sessions or SessionStore(root)
         self.api_memory = ApiMemoryStore(root)
         self.task = self.process = None
+        self.bridge_generation = ""
+        self._cli_scope = None
+        self._cli_config = None
+        self._resume_attempt = False
+        self._api_entered = False
+        self._managed_start_scope = None
         self.kind = self.detail = ""
         self.phase = "idle"
         self.resumed = False
@@ -431,6 +446,7 @@ class Companion:
         if self.task or kind not in ("codex", "agy", "api"):
             raise RuntimeError
         self.resumed = False
+        self._managed_start_scope = watch.prepare_managed_client()
         if kind == "api":
             self.kind, self.phase, self.detail = "api", "starting", "正在连接主对话 API…"
             self.process = None
@@ -439,25 +455,54 @@ class Companion:
         env = {k: v for k, v in os.environ.items()
                if not k.upper().startswith(("LIVE_AI_VIEWER_", "BILIBILI_"))}
         self.kind, self.phase, self.detail = kind, "starting", "正在连接本机客户端…"
+        self._cli_scope = self._source_scope(watch)
+        self._cli_config = self._model_config(watch.media.get())
         self.process = HiddenClient(self.root / "陪看助手", env)
         self.task = asyncio.create_task(self._run(watch))
 
-    def stop(self):
+    def stop(self, *, receipt_owner: asyncio.Task | None = None):
         if self.process:
             self.phase, self.detail = "stopping", "正在停止后台陪看…"
             self.process.stop()
         elif self.task and not self.task.done() and self.phase != "stopping":
-            # Let a just-created task enter its try/finally before cancelling it.
-            starting = self.phase == "starting"
             self.phase, self.detail = "stopping", "正在停止后台陪看…"
-            if not starting:
+            # Do not cancel before the API coroutine can enter its finally.
+            # Do drain a platform receipt already handed to the reader.
+            if self._api_entered and self.task is not receipt_owner:
                 self.task.cancel()
+
+    async def _before_managed_launch(self, watch):
+        scope = self._managed_start_scope
+        if scope is None:
+            return None
+        expected = "共享标签页的新画面" if scope[0] == "share" else "已确认房间的新直播输入"
+        self.phase, self.detail = "waiting", f"等待{expected}，收到后自动启动模型…"
+        deadline = time.monotonic() + _FRESH_MANAGED_INPUT_TIMEOUT_SEC
+        while True:
+            if self.phase == "stopping":
+                return "idle", ""
+            if not watch.allowed or watch.paused() or scope != watch.managed_start_scope():
+                return "done", "观看来源或模型设置已变化，未启动新模型。"
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return "done", f"等待{expected}超时，未连接新模型。"
+            if watch.managed_start_ready():
+                self.phase, self.detail = "starting", "已收到新的直播输入，正在启动所选模型…"
+                return None
+            try:
+                await asyncio.wait_for(watch.changed.wait(), left)
+            except TimeoutError:
+                return "done", f"等待{expected}超时，未连接新模型。"
 
     async def _run_api(self, watch):
         phase = "error"
         detail = "主对话 API 运行异常，请检查网络、模型和密钥配置。"
+        self._api_entered = True
         try:
             if self.phase == "stopping":
+                return
+            if problem := await self._before_managed_launch(watch):
+                phase, detail = problem
                 return
             phase, detail = await run_api_companion(self, watch)
         except asyncio.CancelledError:
@@ -466,6 +511,7 @@ class Companion:
             # API errors may contain tokens or live data; surface fixed safe copy only.
             pass
         finally:
+            self._api_entered = False
             stopped = self.phase == "stopping"
             self.process = self.task = None
             if stopped:
@@ -500,11 +546,104 @@ class Companion:
             return code == 0 and self.phase != "stopping"
         return True
 
+    @staticmethod
+    def _source_scope(watch):
+        return watch.ident, watch.source, watch.room, watch.stream_end_count
+
+    def _model_config(self, settings):
+        if self.kind == "codex":
+            return settings.codex_model, settings.codex_effort
+        return settings.agy_model, settings.agy_effort
+
+    def _cli_context_problem(self, watch):
+        if self.phase == "stopping":
+            return "idle", ""
+        if not watch.allowed or watch.paused() or self._source_scope(watch) != self._cli_scope:
+            return "done", "本轮已结束。"
+        if self._model_config(watch.media.get()) != self._cli_config:
+            watch.clear_input(preserve_heartbeat=True)
+            return "error", "模型配置已变化，已停止当前会话，请重新启动。"
+        if watch.source == "page" and watch.status not in _LIVE_PAGE_STATES | RECOVERABLE_PAGE_STATES:
+            return "done", "本轮已结束。"
+        return None
+
+    @staticmethod
+    def _verified_page_input(watch):
+        return watch.status in _LIVE_PAGE_STATES and watch.exact_room and watch.ready()
+
+    async def _before_managed_cli(self, watch, *, first_launch):
+        """Wait between owned processes, without granting new write permissions."""
+        deadline = None
+        while True:
+            if problem := self._cli_context_problem(watch):
+                return problem
+            if deadline is not None and time.monotonic() >= deadline:
+                return "done", "直播输入未恢复，本轮陪看结束。"
+            if watch.source == "page" and not self._verified_page_input(watch):
+                if deadline is None:
+                    deadline = time.monotonic() + _CLI_STALL_GRACE_SEC
+                    self.phase = "waiting"
+                    self.detail = "直播输入暂时中断，等待指定房间的新画面或弹幕；不会自动开启发送。"
+                    if watch.outputs.chat or watch.outputs.gift:
+                        watch.outputs.disable()
+                        watch.permissions()
+                    # Never use an unverified page or the prior frame to resume.
+                    watch.clear_input()
+                until_signal = deadline - time.monotonic()
+                if until_signal <= 0:
+                    return "done", "直播输入未恢复，本轮陪看结束。"
+            elif (delay := watch.external_lease_delay()) > 0:
+                # An external or markerless host is not proven ours and keeps
+                # its full lease, even while an owned process is restarting.
+                if not watch.ready():
+                    return "done", "本轮已结束。"
+                self.phase, self.detail = "waiting", "等待上个观察客户端的租约到期，再继续陪看…"
+                until_signal = min(delay, 2.0)
+                deadline = None
+            elif not first_launch and not watch.ready():
+                return "done", "本轮已结束。"
+            else:
+                return None
+            try:
+                await asyncio.wait_for(watch.changed.wait(), until_signal)
+            except TimeoutError:
+                if deadline is not None:
+                    return "done", "直播输入未恢复，本轮陪看结束。"
+
+    def record_bridge_read(self, watch, generation):
+        if (not generation or generation != self.bridge_generation
+                or self.phase not in {"starting", "waiting"}
+                or self._cli_context_problem(watch)
+                or not watch.ready()
+                or (watch.source == "page" and not self._verified_page_input(watch))):
+            return
+        self.resumed = self._resume_attempt
+        model = self._cli_config[0]
+        hint = f"（{model}）" if model else ""
+        self.phase = "running"
+        self.detail = f"客户端{hint}已读取直播输入，持续陪看中。"
+
+    async def _run_managed_cli(self, argv, *, on_line, hide):
+        # Per *owned process*, not a persistent workspace setting or CLI argument.
+        # HiddenClient.run returns after reaping the process and closing its
+        # Windows job. No replacement can attach before this finally.
+        process = self.process
+        self.bridge_generation = secrets.token_urlsafe(24)
+        process.env[MANAGED_BRIDGE_ENV] = self.bridge_generation
+        try:
+            return await process.run(argv, None, on_line=on_line, hide=hide)
+        finally:
+            process.env.pop(MANAGED_BRIDGE_ENV, None)
+            self.bridge_generation = ""
+
     async def _run(self, watch):
         phase = "error"
         detail = "未能启动客户端，请检查安装路径和登录状态。"
         try:
             if self.phase == "stopping":
+                return
+            if problem := await self._before_managed_launch(watch):
+                phase, detail = problem
                 return
             exe = installed_cli(self.kind)
             if not exe:
@@ -523,14 +662,17 @@ class Companion:
                     return
                 effective_settings = _prepare_agy_settings(self.root, settings_path)
 
-            scope = scope_for(watch.source, watch.room)
+            # This launch owns one in-memory CLI conversation. The CLI's
+            # account/destination cannot be verified for a later launch.
+            session_id = ""
             seen_ids: set[str] = set()
 
             def on_line(raw: bytes) -> None:
+                nonlocal session_id
                 sid = extract_session_id(self.kind, raw)
-                if sid and scope and sid not in seen_ids:
+                if sid and sid not in seen_ids:
                     seen_ids.add(sid)
-                    self.sessions.set(self.kind, scope, sid)
+                    session_id = sid
 
             def build_args(session_id: str, ms) -> list[str]:
                 prompt = build_prompt(
@@ -557,66 +699,54 @@ class Companion:
                 )
 
             consecutive_idle_exits = 0
+            first_launch = True
             while True:
-                if self.phase == "stopping":
+                if problem := await self._before_managed_cli(watch, first_launch=first_launch):
+                    phase, detail = problem
                     return
+                first_launch = False
                 ms = watch.media.get()
-                saved_id = self.sessions.get(self.kind, scope) if scope else ""
-                self.resumed = bool(saved_id)
-                self.phase = "running"
-                active_model = ms.codex_model if self.kind == "codex" else ms.agy_model
-                model_hint = f"（{active_model}）" if active_model else ""
-                self.detail = (
-                    f"已复用上次会话{model_hint}，持续陪看中。"
-                    if saved_id
-                    else f"已新开会话{model_hint}，持续陪看中。"
-                )
+                saved_id = session_id
+                self._resume_attempt = bool(saved_id)
+                self.resumed = False
+                self.phase, self.detail = "starting", "正在启动客户端，等待其读到当前直播输入…"
                 read_before = watch.last_read
                 t0 = time.monotonic()
-                code, _ = await self.process.run(
+                code, _ = await self._run_managed_cli(
                     build_args(saved_id, ms),
-                    None,
                     on_line=on_line,
                     hide=ms.hide_cli,
                 )
 
-                if saved_id and code != 0 and watch.last_read == read_before and self.phase != "stopping":
-                    self.sessions.clear(scope, self.kind)
-                    self.resumed = False
-                    self.detail = "上次会话无法继续，已自动新开会话…"
-                    t0 = time.monotonic()
-                    code, _ = await self.process.run(
-                        build_args("", ms),
-                        None,
-                        on_line=on_line,
-                        hide=ms.hide_cli,
-                    )
-
-                if self.phase == "stopping":
+                if problem := self._cli_context_problem(watch):
+                    phase, detail = problem
                     return
+                if watch.source == "page" and not self._verified_page_input(watch):
+                    # Some clients exit on an empty/stalled view, successfully or
+                    # otherwise. Do not misdiagnose a stalled reader as a stale
+                    # conversation or launch a replacement until verified input.
+                    continue
+                if saved_id and code and watch.last_read == read_before:
+                    session_id = ""
+                    continue
                 if code:
                     detail = f"客户端退出（代码 {code}），请检查登录、额度、网络和 MCP 权限。"
                     break
                 if not watch.last_read:
                     detail = "客户端已退出，未读到直播。请检查登录和 live_companion 工具权限。"
                     break
-                if not watch.allowed or not watch.ready():
-                    phase, detail = "done", "本轮已结束，再次启动将默认复用当前会话。"
+                if not watch.ready():
+                    phase, detail = "done", "本轮已结束。"
                     break
                 if watch.last_read == read_before and (time.monotonic() - t0) < 5.0:
                     consecutive_idle_exits += 1
                     if consecutive_idle_exits >= 3:
-                        phase, detail = "done", "本轮已结束，再次启动将默认复用当前会话。"
+                        phase, detail = "done", "本轮已结束。"
                         break
                 else:
                     consecutive_idle_exits = 0
-
+                self.phase, self.detail = "waiting", "客户端已退出，正在准备重新连接…"
                 await asyncio.sleep(2.0)
-                if self.phase == "stopping" or not watch.allowed or not watch.ready():
-                    if self.phase == "stopping":
-                        return
-                    phase, detail = "done", "本轮已结束，再次启动将默认复用当前会话。"
-                    break
         except TimeoutError:
             detail = "客户端超时，已停止本轮陪看。"
         except Exception:
