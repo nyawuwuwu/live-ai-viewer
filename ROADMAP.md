@@ -1,5 +1,9 @@
 # live-ai-viewer 演进路线图与待办清单（Roadmap）
 
+> **已废弃 / Deprecated（2026-12-20）**
+> 本路线图已停止维护，所列功能不再是开发计划或交付承诺。以下内容仅留作历史参考。
+> This roadmap is archived for historical reference and is no longer an implementation plan.
+
 > **架构定位**：当前仓库已完成深度瘦身，移除早期模拟实验室与冗余控制平面，全面聚焦**个人桌面 AI 观众工作台**。
 >
 > **核心原则**：**Codex CLI / Antigravity CLI（`live_companion` MCP）与自定义直连 LLM API 双一等公民**，优先支持 **「复用本机 CLI 订阅 + 本机 GPU 免费听声 = 全程 0 额外 API 账单」** 的陪看体验。
