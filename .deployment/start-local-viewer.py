@@ -13,7 +13,7 @@ PORT = 8765
 
 def main():
     from live_ai_viewer.server.companion import sync_workspace_mcp_configs
-    from live_ai_viewer.server_cli import run_desktop_ui
+    from live_ai_viewer.server_cli import ensure_private_runtime_dirs, run_desktop_ui
 
     sync_workspace_mcp_configs(ROOT)
 
@@ -28,12 +28,13 @@ def main():
     os.chdir(ROOT)
     token = secrets.token_urlsafe(40)
     try:
+        data_dir = ensure_private_runtime_dirs(ROOT)
         return asyncio.run(
             run_desktop_ui(
                 root=ROOT,
                 host="127.0.0.1",
                 port=PORT,
-                data_dir=ROOT / ".runtime/data",
+                data_dir=data_dir,
                 operator_token=token,
             )
         )

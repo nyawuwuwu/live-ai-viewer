@@ -74,6 +74,29 @@ def _data_directory(path: Path) -> Path:
     return root
 
 
+def ensure_private_runtime_dirs(root: Path) -> Path:
+    """Create missing .runtime and .runtime/data with private ACLs; never weaken existing ones."""
+    from .server.private_state import (
+        assert_local_state_location,
+        assert_private_state_path,
+        create_private_directory,
+    )
+
+    runtime = root / ".runtime"
+    data = runtime / "data"
+    assert_local_state_location(runtime)
+    if runtime.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(runtime):
+        raise ValueError("select a private local runtime directory")
+    if not runtime.exists():
+        create_private_directory(runtime)
+    assert_private_state_path(runtime, directory=True, creates_subdirectories=True)
+    if data.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(data):
+        raise ValueError("select a private local data directory")
+    if not data.exists():
+        create_private_directory(data)
+    return _data_directory(data)
+
+
 async def run_desktop_ui(
     *,
     root: Path,
@@ -92,7 +115,10 @@ async def run_desktop_ui(
     owner = operator_token or os.environ.get("LIVE_AI_VIEWER_API_TOKEN") or secrets.token_urlsafe(40)
     if not valid_token(owner):
         raise ValueError("configure a valid local operator token before serving")
-    verified_data_dir = _data_directory(data_dir or _default_data_directory())
+    if data_dir is None:
+        verified_data_dir = ensure_private_runtime_dirs(root)
+    else:
+        verified_data_dir = _data_directory(data_dir)
     desktop = Desktop(root, port)
     app = create_desktop_app(
         desktop,

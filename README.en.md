@@ -32,7 +32,7 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 > [!WARNING]
 > **Keep "Auto Chat" and "Auto Gift" turned OFF on first run** (their default state) so replies only appear locally in the workbench.
 >
-> Once "Auto Gift" is enabled, the AI can spend real Bilibili batteries autonomously within your per-gift and daily limits **without per-transaction confirmation popups**. Automated tests use synthetic pages; verify real account chat, gifting, and billing under a small whitelist first. Cloud CLI or API providers will still receive enabled frames/transcripts and consume your subscription or quota.
+> Once "Auto Gift" is enabled, the AI can spend real Bilibili batteries autonomously within your per-gift and daily limits **without per-transaction confirmation popups**. Automated tests use synthetic pages; verify real account chat, gifting, and billing under a small whitelist first. Automated web chat also carries platform moderation or rate-limit risks — configure conservative cooldowns and follow platform rules. Cloud CLI or API providers will still receive enabled frames/transcripts and consume your subscription or quota.
 
 > 📘 Setup Guide (ZH): [Windows Quickstart](docs/quickstart-windows.md) ｜ 🗺️ Next Milestones (ZH): [AI Audience Roadmap & Solutions](ROADMAP.md) ｜ 📋 Docs Index: [docs/README.md](docs/README.md)
 

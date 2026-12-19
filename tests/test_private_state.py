@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from live_ai_viewer.server import private_state
-from live_ai_viewer.server_cli import _data_directory
+from live_ai_viewer.server_cli import _data_directory, ensure_private_runtime_dirs
 
 _USER = "S-1-5-21-1-2-3-1001"
 _SYSTEM = "S-1-5-18"
@@ -201,3 +201,30 @@ def test_state_startup_checks_existing_db_and_sidecars_before_opening(monkeypatc
     if os.name == "nt":
         expected.add(root.parent)
     assert set(seen) == expected
+
+
+def test_fresh_clone_creates_private_runtime_and_data_dirs_even_under_normal_parent():
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(prefix="live-ai-fresh-clone-") as raw:
+        clone_root = Path(raw)
+        data_dir = ensure_private_runtime_dirs(clone_root)
+        runtime_dir = clone_root / ".runtime"
+        assert data_dir == (runtime_dir / "data").resolve()
+        private_state.assert_private_state_path(runtime_dir, directory=True, creates_subdirectories=True)
+        private_state.assert_private_state_path(data_dir, directory=True, creates_subdirectories=True)
+        # Re-running on an already initialized checkout stays idempotent.
+        assert ensure_private_runtime_dirs(clone_root) == data_dir
+
+
+def test_existing_unverified_runtime_dir_is_rejected_not_repaired(monkeypatch, tmp_path):
+    runtime_dir = tmp_path / ".runtime"
+    runtime_dir.mkdir()
+    monkeypatch.setattr(
+        private_state,
+        "assert_private_state_path",
+        lambda *_a, **_kw: (_ for _ in ()).throw(private_state.PrivateStateError("broad acl")),
+    )
+    with pytest.raises(private_state.PrivateStateError):
+        ensure_private_runtime_dirs(tmp_path)

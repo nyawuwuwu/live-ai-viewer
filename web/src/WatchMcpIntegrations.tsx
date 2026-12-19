@@ -287,7 +287,7 @@ export default function WatchMcpIntegrations({
       <article className="card">
         <header className="section-header">
           <h2>MCP 工具与权限</h2>
-          <span className="tag">4 个工具</span>
+          <span className="tag">{TOOL_ROWS.length} 个工具</span>
         </header>
         <table>
           <thead>
