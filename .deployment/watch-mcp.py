@@ -1,5 +1,6 @@
 """Dedicated stdio surface for operator-approved live viewing."""
 import json
+import os
 import secrets
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from live_ai_viewer.server.private_state import assert_private_state_path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = secrets.token_urlsafe(24)
+RUN = os.environ.get("LIVE_AI_VIEWER_BRIDGE_RUN", "")
 mcp = FastMCP(
     "live_companion",
     log_level="ERROR",
@@ -32,10 +34,13 @@ async def call(action, **kwargs):
         settings = json.loads(path.read_bytes())
         if settings["port"] != 8765 or not valid_token(settings["token"]):
             raise ValueError
+        payload = {"client": CLIENT, "action": action, **kwargs}
+        if RUN:
+            payload["managed_run"] = RUN
         async with httpx.AsyncClient(trust_env=False, timeout=32, follow_redirects=False) as client:
             response = await client.post(
                 "http://127.0.0.1:8765/v1/watch-agent/call",
-                json={"client": CLIENT, "action": action, **kwargs},
+                json=payload,
                 headers={"Authorization": "Bearer " + settings["token"]},
             )
         if response.status_code == 403:

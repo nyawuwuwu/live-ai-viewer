@@ -495,9 +495,10 @@ async def test_llm_api_providers_test_and_decision_parsing(tmp_path, monkeypatch
     (tmp_path / ".runtime" / "data").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(watch_api_runner, "assert_private_state_path", lambda *_a, **_kw: None)
     mem = ApiMemoryStore(tmp_path)
+    profile = MediaSettings(llm_api_base_url="http://127.0.0.1:11434/v1", llm_api_model="fixture")
     msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(30)]
-    assert mem.save("room:42", msgs)
-    loaded = mem.load("room:42")
+    assert mem.save("room:42", profile, msgs)
+    loaded = mem.load("room:42", profile)
     assert len(loaded) == 20 and loaded[0]["content"] == "m10"
     assert mem.clear("room:42") is True
-    assert mem.load("room:42") == []
+    assert mem.load("room:42", profile) == []

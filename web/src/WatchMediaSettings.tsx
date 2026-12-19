@@ -696,6 +696,7 @@ export default function WatchMediaSettings({
                   value={draft.audio_interval_sec}
                   onChange={(e) => updateDraft({ audio_interval_sec: e.target.value })}
                 />
+                <small>每轮按顺序转写，每段最多 10 秒；长间隔可能产生多次 API 请求。转写太慢时最多保留最近 120 秒待处理音频。</small>
               </div>
               <div className="field">
                 <label htmlFor="media-silence-rms">静音过滤阈值 RMS（0.001–0.20）</label>

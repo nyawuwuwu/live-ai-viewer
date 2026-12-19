@@ -27,7 +27,8 @@ from .companion import (
 )
 from .http_api import _bounded_json, _error, _json_body, _while_connected
 from .private_state import assert_local_state_location, assert_private_state_path
-from .watch_api_runner import test_llm_api
+from .watch_api_runner import same_llm_settings, test_llm_api
+from .watch_audio_queue import PCM_BYTES_PER_SECOND, ListenQueue
 from .watch_delivery import Delivery
 from .watch_media import (
     MAX_WAV_BYTES,
@@ -45,13 +46,14 @@ from .watch_media import (
 )
 from .watch_personas import PersonaPresetStore
 from .watch_sandbox import SandboxTurn, run_sandbox_turn
-from .watch_sessions import SessionStore, scope_for
+from .watch_sessions import scope_for
 
+_BRIDGE_LEASE_SEC = 90
 MAX_JPEG = 307200
 MAX_WAV = MAX_WAV_BYTES
 INPUTS = {"page", "share", "login"}
 STATES = {"opening", "login", "playing", "chat_only", "waiting", "offline", "verify", "stalled",
-          "error", "closed", "cleanup_unknown"}
+          "room_unverified", "error", "closed", "cleanup_unknown"}
 
 
 def room_number(value: str) -> str:
@@ -108,6 +110,10 @@ class Watch:
         self.last_ui = time.monotonic()
         self.last_input = 0.0
         self.last_frame = 0.0
+        self.capture_epoch = ""
+        self.waiting_for_share_frame = False
+        self.waiting_for_page_input = False
+        self._fresh_managed_after_revoke = False
         self.jpeg = self.wav = ""
         self.agent_jpeg = ""
         self.agent_thumb: bytes | None = None
@@ -120,7 +126,11 @@ class Watch:
         self.audio_version = 0
         self.speech: deque[dict[str, str]] = deque(maxlen=12)
         self.audio_api_status = "idle"
-        self._pending_api_chunks: list[bytes] = []
+        self._asr_queue = ListenQueue()
+        self._asr_timer: asyncio.TimerHandle | None = None
+        self._audio_revoked = False
+        self._reader_audio_epoch = 0
+        self._reader_observation_epoch = 0
         self._last_audio_api_at = 0.0
         self._audio_api_task: asyncio.Task | None = None
         self.lines = deque(maxlen=24)
@@ -137,6 +147,9 @@ class Watch:
         self.allowed = False
         self.persona = {}
         self.client = ""
+        self._lease_generation = None
+        self.stream_end_count = 0
+        self.room_verification_epoch = 0
         self.last_read = 0.0
         self._sent_context: tuple[str, dict, str] | None = None
         self._last_watch_delivery = 0.0
@@ -147,9 +160,9 @@ class Watch:
         self.outputs = Delivery(root)
         self.media = MediaSettingsStore(root)
         self.personas = PersonaPresetStore(root)
-        self.sessions = SessionStore(root)
-        self.runner = Companion(root, self.sessions)
+        self.runner = Companion(root)
         self.pending = {}
+        self._receipt_owner: asyncio.Task | None = None
         self._delivery_done = asyncio.Event()
         self._delivery_done.set()
         self.exact_room = False
@@ -161,15 +174,18 @@ class Watch:
 
     def permissions(self, scan=False):
         self.turns.clear()
-        if self.source in {"page", "share"} and self.process and not self.process.stdin.is_closing():
+        if self.source == "page" and self.process and not self.process.stdin.is_closing():
             command = {"kind": "permissions", "revision": self.outputs.revision, "scan": scan}
             with suppress(OSError, RuntimeError):
                 self.process.stdin.write(json.dumps(command).encode("ascii") + b"\n")
         self.signal()
 
     def send_media_config(self):
-        if self.source == "page" and self.process and not self.process.stdin.is_closing():
-            command = {"kind": "media", "audio": self.media.get().audio_mode != "off"}
+        if self.source in {"page", "share"} and self.process and not self.process.stdin.is_closing():
+            command = {"kind": "media", "audioEpoch": self._reader_audio_epoch,
+                       "observationEpoch": self._reader_observation_epoch,
+                       "audio": (self.source == "page" and self.exact_room
+                                 and self.media.get().audio_mode != "off" and not self._audio_revoked)}
             with suppress(OSError, RuntimeError):
                 self.process.stdin.write(json.dumps(command).encode("ascii") + b"\n")
 
@@ -177,39 +193,42 @@ class Watch:
         # Writer chat and late ASR results are not proof of a running capture.
         return self.source == "share" and now - (self.last_frame or self.started_at) >= 30
 
+    def _input_room_verified(self) -> bool:
+        return self.source != "page" or self.exact_room
+
     def ready(self):
-        if not self.ident or self.lock.locked() or self.source == "login" or self.paused():
+        if (not self.ident or self.lock.locked() or self.source == "login" or self.paused()
+                or not self._input_room_verified()):
             return False
         now = time.monotonic()
         return (self.status in {"playing", "chat_only"} and bool(self.last_input)
                 and now - self.last_input < 30 and not self.share_expired(now))
 
     def can_write(self):
-        if self.source == "page":
-            room_ok = self.exact_room
-        elif self.source == "share":
-            room_ok = bool(self.room) and self.writer_ready and self.exact_room
-        else:
-            room_ok = False
+        # A shared tab proves capture liveness, not its Bilibili room. An
+        # independently read chat window does not bind it to the shared tab.
         now = time.monotonic()
-        return (room_ok and self.logged_in and self.status == "playing"
-                and self.allowed and not self.paused() and not self.lock.locked()
-                and (self.source != "share" or bool(self.last_frame) and now - self.last_frame < 18)
-                and now - self.last_input < 18)
+        return (self.source == "page" and self.exact_room and self.logged_in
+                and self.status == "playing" and self.allowed and not self.paused()
+                and not self.waiting_for_page_input
+                and not self.lock.locked() and now - self.last_input < 18)
 
-    def _filter_self_echo(self, lines: list[str], now: float) -> list[str]:
+    def _chat_lines(self, lines: list, now: float) -> list[str]:
         while self._recent_self_chats and now - self._recent_self_chats[0][0] > 25.0:
             self._recent_self_chats.popleft()
-        if not self._recent_self_chats:
-            return lines
-        recent = [msg for _, msg in self._recent_self_chats]
-        filtered: list[str] = []
-        for line in lines:
-            stripped = line.strip()
-            if any(stripped == sent or stripped.endswith(f": {sent}") or stripped.endswith(f"：{sent}") for sent in recent):
-                continue
-            filtered.append(line)
-        return filtered
+        recent = {msg for _, msg in self._recent_self_chats}
+        visible = []
+        for row in lines:
+            if isinstance(row, dict) and set(row) == {"line", "ownText"}:
+                # Only the reader's verified own-account DOM rows carry this field.
+                # A nickname, suffix, or identical text from anybody else is not proof.
+                line = _text(row["line"], 500)
+                if _text(row["ownText"], 500) in recent:
+                    continue
+            else:
+                line = _text(row, 500)
+            visible.append(line)
+        return visible
 
     def _apply_page_meta(self, item: dict) -> None:
         if "loggedIn" in item:
@@ -236,6 +255,7 @@ class Watch:
                        deadline=int(time.time() * 1000) + 5500, **payload)
         waiter = asyncio.get_running_loop().create_future()
         self.pending[key] = waiter
+        self._receipt_owner = asyncio.current_task()
         self._delivery_done.clear()
         try:
             self.process.stdin.write(json.dumps(request).encode("ascii") + b"\n")
@@ -246,6 +266,7 @@ class Watch:
             return "unknown"
         finally:
             self.pending.pop(key, None)
+            self._receipt_owner = None
             self._delivery_done.set()
 
     def receive(self, item):
@@ -268,22 +289,39 @@ class Watch:
                 d.menu = parsed_menu
                 d.scanned = True
             return
-        if item.get("writer") is True and self.source == "share":
+        if (item.get("status") in {"playing", "connected", "chat_only"}
+                or item.get("writerStatus") == "ready"):
+            # Legacy startup fixtures may omit epoch zero. After any settings
+            # cutover, both plain text and JPEG require the new reader epoch.
+            epoch = item.get("observationEpoch", 0)
+            if type(epoch) is not int or epoch != self._reader_observation_epoch:
+                return
+        if self.source == "share":
+            # Only the explicit /watch/frame upload supplies a shared picture or
+            # audio. This child pipe is exclusively the optional chat reader.
+            if item.get("writer") is not True or not self.room:
+                return
             writer_status = item.get("writerStatus", "")
             if writer_status not in {"opening", "ready", "login", "verify", "offline", "error", "closed"}:
                 raise ValueError
-            self.exact_room = item.get("exactRoom") is True
-            self.writer_ready = item.get("writerReady") is True and self.exact_room
+            self.exact_room = item.get("targetRoom") == self.room and item.get("exactRoom") is True
+            self.writer_ready = (
+                writer_status == "ready" and item.get("writerReady") is True and self.exact_room
+            )
             self.writer_status = writer_status
+            if not self.writer_ready:
+                if self.outputs.chat or self.outputs.gift:
+                    self.outputs.disable()
+                    self.permissions()
+                self._drop_auxiliary_chat()
+                self.signal()
+                return
             self._apply_page_meta(item)
-            if (not self.writer_ready or not self.exact_room) and (self.outputs.chat or self.outputs.gift):
-                self.outputs.disable()
-                self.permissions()
             lines = item.get("lines", [])
             if not isinstance(lines, list) or len(lines) > 40:
                 raise ValueError
             now = time.monotonic()
-            new = self._filter_self_echo([_text(line, 500) for line in lines], now)
+            new = self._chat_lines(lines, now)
             if new:
                 self.lines.extend(new)
                 self.version += 1
@@ -291,10 +329,22 @@ class Watch:
                 self.last_input = now
             self.signal()
             return
-        self.ingest(item)
+        if "writer" not in item:
+            self.ingest(item)
+
+    def _drop_auxiliary_chat(self) -> None:
+        # Clear only the independently selected web chat. The operator's
+        # consented tab frame/audio remains available for local responses.
+        if self.lines:
+            self.room_verification_epoch += 1
+            self.lines.clear()
+            self._line_entries.clear()
+            self.turns.clear()
+            self.last_input = max(self.last_frame, self.last_audio)
 
     def _write_frame_file(self, jpeg_b64: str) -> str:
-        if not self.allowed or self.source == "login" or not jpeg_b64:
+        if (not self.allowed or self.source == "login" or not jpeg_b64
+                or not self._input_room_verified()):
             return ""
         parent = self._frame_file.parent
         temp: Path | None = None
@@ -327,13 +377,21 @@ class Watch:
         self.changed = asyncio.Event()
 
     def authorize(self, allowed: bool, persona=None):
+        if self._audio_revoked != (not allowed):
+            self._reader_audio_epoch += 1
+        self._audio_revoked = not allowed
         if not allowed:
-            self.runner.stop()
+            if self.allowed:
+                self._fresh_managed_after_revoke = True
+            self.clear_audio()
+            self.runner.stop(receipt_owner=self._receipt_owner)
             self.outputs.disable()
             self.permissions()
             self._clear_frame_file()
         self.allowed = allowed
+        self.send_media_config()
         self.client = ""
+        self._lease_generation = None
         self.last_read = 0.0
         self._sent_context = None
         self._last_watch_delivery = 0.0
@@ -341,13 +399,58 @@ class Watch:
         self.persona = persona or {}
         self.signal()
 
+    def renew_capture_epoch(self) -> None:
+        # This gate belongs to the selected tab, not to the viewer lease.
+        self.capture_epoch = secrets.token_urlsafe(18) if self.source == "share" else ""
+
+    def managed_start_scope(self) -> tuple[str, str, int | str, int]:
+        epoch = self.capture_epoch if self.source == "share" else self._reader_observation_epoch
+        return self.source, self.ident, epoch, self.stream_end_count
+
+    def prepare_managed_client(self) -> tuple[str, str, int | str, int] | None:
+        # A fresh grant must not give a new run previously observed input, even
+        # when the named client is unchanged (its external account may not be).
+        # Automatic child recovery stays within one still-authorized run.
+        if self.source not in {"page", "share"}:
+            return None
+        if self._fresh_managed_after_revoke:
+            self._fresh_managed_after_revoke = False
+            local_preview = self.jpeg if self._input_room_verified() else ""
+            self.renew_capture_epoch()
+            self._reader_observation_epoch += 1
+            self._reader_audio_epoch += 1
+            self.waiting_for_share_frame = self.source == "share"
+            self.waiting_for_page_input = self.source == "page"
+            self.clear_input(preserve_heartbeat=True)
+            self.jpeg = local_preview  # owner-only, never an agent observation
+            if self.outputs.chat or self.outputs.gift:
+                self.outputs.disable()
+                self.permissions()
+            self.send_media_config()
+        if self.waiting_for_share_frame or self.waiting_for_page_input:
+            return self.managed_start_scope()
+        return None
+
+    def managed_start_ready(self) -> bool:
+        if not self.ready():
+            return False
+        if self.source == "share":
+            return not self.waiting_for_share_frame and bool(self.agent_jpeg)
+        if self.source != "page" or not (self.agent_jpeg or self._line_entries or self._speech_entries):
+            return False
+        self.waiting_for_page_input = False
+        return True
+
     def clear_audio(self):
         if self._audio_api_task and not self._audio_api_task.done():
             self._audio_api_task.cancel()
         self._audio_api_task = None
         self.wav = ""
         self.audio_chunks.clear()
-        self._pending_api_chunks.clear()
+        if self._asr_timer is not None:
+            self._asr_timer.cancel()
+            self._asr_timer = None
+        self._asr_queue = ListenQueue()
         self.speech.clear()
         self._speech_entries.clear()
         self.last_audio = 0.0
@@ -356,7 +459,7 @@ class Watch:
         self.audio_api_status = "idle"
         self._last_audio_api_at = 0.0
 
-    def clear_input(self):
+    def clear_input(self, *, preserve_heartbeat: bool = False):
         self.clear_audio()
         self.jpeg = self.agent_jpeg = ""
         self.agent_thumb = None
@@ -369,9 +472,50 @@ class Watch:
         self._recent_self_chats.clear()
         self._sent_context = None
         self._last_watch_delivery = 0.0
-        self.last_frame = self.last_input = 0
+        if not preserve_heartbeat:
+            self.last_frame = self.last_input = 0
         self.turns.clear()
         self.signal()
+
+    def _queue_audio(self, wav: bytes, now: float, ms: MediaSettings) -> None:
+        self._asr_queue.append(wav)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = ms.audio_interval_sec - (now - self._last_audio_api_at)
+        if self._last_audio_api_at == 0 or delay <= 0:
+            self._release_audio(self.ident, ms)
+        elif self._asr_timer is None:
+            # Release even the final partial interval if input becomes quiet.
+            self._asr_timer = loop.call_later(delay, self._release_audio, self.ident, ms)
+
+    def _release_audio(self, ident: str, ms: MediaSettings) -> None:
+        if self._asr_timer is not None:
+            self._asr_timer.cancel()
+            self._asr_timer = None
+        if (not ident or ident != self.ident or self.status != "playing" or self._audio_revoked
+                or self.paused() or self.media.get().audio_mode == "off"
+                or not self._input_room_verified()):
+            self.clear_audio()
+            return
+        self._last_audio_api_at = time.monotonic()
+        self._asr_queue.mark_ready()
+        if self._audio_api_task is None or self._audio_api_task.done():
+            self._audio_api_task = asyncio.create_task(self._drain_audio(ident, ms))
+
+    async def _drain_audio(self, ident: str, ms: MediaSettings) -> None:
+        while (self.ident == ident and not self._audio_revoked and not self.paused()
+               and self._input_room_verified() and self._audio_api_task is asyncio.current_task()):
+            clip = self._asr_queue.pop_ready()
+            if clip is None:
+                return
+            if wav_rms(clip) < ms.audio_silence_rms:
+                self.audio_api_status = "silent"
+                self.signal()
+                continue
+            self.audio_api_status = "listening"
+            await self._run_audio_api(ident, clip, ms)
 
     async def _run_audio_api(self, ident: str, clip: bytes, settings: MediaSettings) -> None:
         try:
@@ -382,7 +526,8 @@ class Watch:
         except Exception:
             # A third-party transcriber may include private audio or keys in errors.
             status, text = "http_error", ""
-        if (self.ident != ident or self.source == "login"
+        if (self.ident != ident or self.source == "login" or self._audio_revoked or self.paused()
+                or not self._input_room_verified()
                 or self._audio_api_task is not asyncio.current_task()):
             return
         self.audio_api_status = status
@@ -401,25 +546,46 @@ class Watch:
         if self.source == "login":
             self.status = "login" if status not in {"error", "closed"} else status
             return
-        if status != self.status and status not in {"playing", "connected"}:
+        exact_room = item.get("exactRoom") is True and status != "room_unverified"
+        page = self.source == "page"
+        room_changed = page and exact_room != self.exact_room
+        if page and not exact_room and status in {"playing", "connected", "chat_only"}:
+            status = "room_unverified"
+        left_live = status != self.status and status not in {"playing", "connected"}
+        if left_live and status in {"offline", "login", "verify", "error", "closed", "cleanup_unknown"}:
+            self.stream_end_count += 1
+        if left_live or room_changed:
+            # Drop frames, pending ASR and turns before switching room trust.
             self.clear_input()
-        if self.source == "page":
-            self.exact_room = item.get("exactRoom") is True
-            self._apply_page_meta(item)
-            if (not self.exact_room or status != "playing") and (self.outputs.chat or self.outputs.gift):
+        if page:
+            self.exact_room = exact_room
+            if room_changed:
+                self.room_verification_epoch += 1
+                if not exact_room:
+                    self._reader_audio_epoch += 1
+                self.send_media_config()
+            if exact_room:
+                self._apply_page_meta(item)
+            else:
+                self.chat_max_length = 0
+            if (not exact_room or status != "playing") and (self.outputs.chat or self.outputs.gift):
                 self.outputs.disable()
                 self.permissions()
         self.status = status
-        if status not in {"playing", "connected", "chat_only"}:
+        if not self._input_room_verified() or status not in {"playing", "connected", "chat_only"}:
             return
         lines = item.get("lines", [])
         if not isinstance(lines, list) or len(lines) > 40:
             raise ValueError
         now = time.monotonic()
-        new = self._filter_self_echo([_text(line, 500) for line in lines], now)
+        new = self._chat_lines(lines, now)
         frame = item.get("jpeg") if status != "chat_only" else None
         thumb = decode_thumb(item.get("thumb")) if frame else None
         wav_b64 = item.get("wav") if status != "chat_only" else None
+        if self.source == "page" and (type(item.get("audioEpoch")) is not int
+                                     or item["audioEpoch"] != self._reader_audio_epoch):
+            # Capture from before a mute/revoke or provider change is never reused.
+            wav_b64 = None
         ms = self.media.get()
         should_bump = bool(new)
         accept_image = False
@@ -446,7 +612,7 @@ class Watch:
                 self.agent_frame_at = now
                 should_bump = True
 
-        if wav_b64 and ms.audio_mode != "off":
+        if wav_b64 and ms.audio_mode != "off" and not self._audio_revoked and not self.paused():
             wav_valid = _media(wav_b64, audio=True)
             raw_wav = base64.b64decode(wav_valid)
             rms = wav_rms(raw_wav)
@@ -462,32 +628,9 @@ class Watch:
                 max_seconds=min(max(ms.audio_interval_sec, 3), 10),
             )
             self.wav = base64.b64encode(combined).decode("ascii")
-            if ms.audio_mode in {"api", "local"}:
-                self._pending_api_chunks.append(raw_wav)
-                if len(self._pending_api_chunks) > 4:
-                    del self._pending_api_chunks[:-4]
-                if (now - self._last_audio_api_at) >= ms.audio_interval_sec and (
-                    self._audio_api_task is None or self._audio_api_task.done()
-                ):
-                    clip = concat_wavs(
-                        self._pending_api_chunks,
-                        max_seconds=min(max(ms.audio_interval_sec, 3), 10),
-                    )
-                    self._pending_api_chunks.clear()
-                    if wav_rms(clip) < ms.audio_silence_rms:
-                        self.audio_api_status = "silent"
-                    else:
-                        self._last_audio_api_at = now
-                        self.audio_api_status = "listening"
-                        with suppress(RuntimeError):
-                            asyncio.get_running_loop()
-                            self._audio_api_task = asyncio.create_task(
-                                self._run_audio_api(self.ident, clip, ms)
-                            )
-        elif ms.audio_mode == "off":
-            self.wav = ""
-            self.audio_rms = 0.0
-            self.audio_api_status = "idle"
+            self._queue_audio(raw_wav, now, ms)
+        elif ms.audio_mode == "off" and (self.wav or self._asr_timer or self._audio_api_task):
+            self.clear_audio()
 
         if new:
             self.lines.extend(new)
@@ -517,13 +660,23 @@ class Watch:
     def output_options(self):
         return self.outputs.options(self.budget())
 
+    def history_scope(self) -> str:
+        return scope_for(self.source, self.room, verified=self.exact_room)
+
+    def session_status(self, settings: MediaSettings | None = None) -> dict[str, bool]:
+        scope = self.history_scope()
+        return {
+            "codex": False, "agy": False,
+            "api": bool(scope and self.runner.api_memory.load(scope, settings or self.media.get())),
+        }
+
     def snapshot(self):
         now = time.monotonic()
-        age = round(now - self.last_input) if self.last_input else None
-        scope = scope_for(self.source, self.room)
+        trusted_input = self._input_room_verified()
+        age = round(now - self.last_input) if trusted_input and self.last_input else None
         ms = self.media.get()
         audio_fresh = bool(
-            ms.audio_mode != "off"
+            trusted_input and ms.audio_mode != "off"
             and self.wav
             and now - self.last_audio <= max(ms.audio_interval_sec + 12, 18)
         )
@@ -532,15 +685,18 @@ class Watch:
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
                     outputs=self.output_options(),
                     ready=self.ready(), can_write=self.can_write(), runner=self.runner.snapshot(),
-                    sessions=self.sessions.status(scope), media=ms.public_dict(),
+                    sessions=self.session_status(ms), media=ms.public_dict(),
+                    capture_epoch=self.capture_epoch if self.source == "share" else "",
                     external=bool(self.client and not self.runner.task),
                     allowed=self.allowed, version=self.version, age=age,
-                    jpeg=self.jpeg if now - self.last_frame <= 12 else "",
+                    jpeg=self.jpeg if trusted_input and now - self.last_frame <= 12 else "",
                     audio=audio_fresh, audio_mode=ms.audio_mode,
                     audio_api_status=self.audio_api_status, audio_rms=self.audio_rms,
-                    last_diff=self.last_diff, speech=list(self.speech),
+                    audio_dropped_ms=(self._asr_queue.dropped_bytes * 1000 // PCM_BYTES_PER_SECOND),
+                    last_diff=self.last_diff if trusted_input else None,
+                    speech=list(self.speech) if trusted_input else [],
                     agent_age=round(now - self.last_read) if self.last_read else None,
-                    lines=list(self.lines), replies=list(self.replies))
+                    lines=list(self.lines) if trusted_input else [], replies=list(self.replies))
 
     def stats_snapshot(self):
         # Keep today's balance live even while reviewing a previous room.
@@ -613,9 +769,14 @@ class Watch:
         async with self.lock:
             if self.ident or self.paused() or self.runner.task:
                 raise RuntimeError
-            self.runner = Companion(self.root, self.sessions)
+            self.runner = Companion(self.root)
             self.source, self.room, self.note = source, room, note
             self.ident = secrets.token_urlsafe(18)
+            self._reader_observation_epoch = 0
+            self.renew_capture_epoch()
+            self.waiting_for_share_frame = False
+            self.waiting_for_page_input = False
+            self._fresh_managed_after_revoke = False
             self.started_at = time.monotonic() if source != "login" else 0.0
             self._older_replies.clear()
             self._speech_count = self._session_batteries = 0
@@ -629,6 +790,9 @@ class Watch:
             self.writer_status = "opening" if (source == "share" and room) else ""
             self.clear_input()
             self.authorize(False)
+            # A new operator-started preview may use its configured listening mode.
+            # A later explicit revoke cancels it until access is granted again.
+            self._audio_revoked = False
             self.last_ui = time.monotonic()
             self.status = "opening"
             if source != "share" or room:
@@ -666,8 +830,7 @@ class Watch:
             if self.status == "stopping":
                 proc.stdin.close()
                 return
-            if self.source == "page":
-                self.send_media_config()
+            self.send_media_config()
             while raw := await proc.stdout.readline():
                 item = json.loads(raw)
                 if not isinstance(item, dict):
@@ -697,6 +860,7 @@ class Watch:
                 self.writer_ready = False
                 self.exact_room = False
                 self.writer_status = result
+                self._drop_auxiliary_chat()
                 self.outputs.disable()
                 self.permissions()
             else:
@@ -706,10 +870,10 @@ class Watch:
                 self.clear_input()
                 self.status = result
 
-    async def stop(self, ident=None):
+    async def stop(self, ident=None) -> bool:
         async with self.lock:
             if ident is not None and ident != self.ident:
-                return
+                return False
             self.authorize(False)
             self.status = "stopping"
             # Drain the one in-flight receipt before freezing statistics or
@@ -734,16 +898,35 @@ class Watch:
             self.ident = self.source = self.room = self.note = ""
             if self.status != "cleanup_unknown":
                 self.status = "idle"
+            return True
 
-    def check(self, client):
+    def external_lease_delay(self) -> float:
+        if self.client and self._lease_generation is None:
+            return max(0.0, self.last_read + _BRIDGE_LEASE_SEC - time.monotonic())
+        return 0.0
+
+    def check(self, client, generation=None):
         now = time.monotonic()
         if (not self.allowed or self.paused() or not self.ident
                 or self.source == "login"):
             raise PermissionError
+        if generation is not None and (
+            not isinstance(generation, str) or not generation or not generation.isascii()
+            or not secrets.compare_digest(self.runner.bridge_generation, generation)
+        ):
+            raise PermissionError
+        if client == self.client and generation != self._lease_generation:
+            raise PermissionError
         if client != self.client:
-            if self.client and now - self.last_read < 90:
+            # Only a new launcher-proven process can succeed a previous managed
+            # bridge immediately. External clients and sibling bridges inside
+            # the same CLI process still obey the normal 90-second lease.
+            successor = (generation is not None and self._lease_generation is not None
+                         and generation != self._lease_generation)
+            if self.client and now - self.last_read < _BRIDGE_LEASE_SEC and not successor:
                 raise PermissionError
             self.client = client
+            self._lease_generation = generation
             self._sent_context = None
             self._last_watch_delivery = 0.0
             self.turns.clear()
@@ -752,7 +935,8 @@ class Watch:
     def _agent_delta(
         self, after: int, now: float, ms: MediaSettings
     ) -> tuple[bool, list[str], list[str], bool, bool]:
-        if not self.last_input or now - self.last_input > 30 or self.share_expired(now):
+        if (not self._input_room_verified() or not self.last_input
+                or now - self.last_input > 30 or self.share_expired(now)):
             return (False, [], [], False, False)
         has_audio = bool(
             ms.audio_mode != "off"
@@ -786,10 +970,12 @@ class Watch:
         action = data.get("action")
         if action not in ("watch", "reply", "gift"):
             raise ValueError
-        self.check(client)
+        self.check(client, data.get("managed_run"))
         now = time.monotonic()
         d = self.outputs
         if action in {"reply", "gift"}:
+            if not self._input_room_verified():
+                raise RuntimeError
             handle = _text(data.get("turn"), 64)
             turn = self.turns.get(handle)
             if not turn or now - turn[1] > 90:
@@ -799,7 +985,7 @@ class Watch:
                     raise RuntimeError
                 text = _text(data.get("text"), 160)
                 self.last_reply = turn[0]
-                self._recent_self_chats.append((now, text))
+                ident = self.ident
                 row = {"text": text, "time": time.strftime("%H:%M:%S"),
                        "version": turn[0], "delivery": "local"}
                 if len(self.replies) == self.replies.maxlen:
@@ -814,8 +1000,13 @@ class Watch:
                     result = (await self.submit("chat", text=text) if d.allow_text(text, cooldown_sec=cooldown, max_len=max_len)
                               else "limited")
                 except asyncio.CancelledError:
+                    # submit may have handed the command to the reader before cancellation.
                     row["delivery"] = "unknown"
+                    if self.ident == ident and self.allowed:
+                        self._recent_self_chats.append((time.monotonic(), text))
                     raise
+                if result in {"submitted", "unknown"} and self.ident == ident and self.allowed:
+                    self._recent_self_chats.append((time.monotonic(), text))
                 row["delivery"] = result
                 return {"saved": True, "delivery": result}
             if (not self.can_write() or not d.gift or turn[0] <= d.last_gift_version
@@ -893,7 +1084,7 @@ class Watch:
                         break
         if self.ident != ident or self.client != client:
             raise PermissionError
-        self.check(client)
+        self.check(client, data.get("managed_run"))
         now = time.monotonic()
         ms = self.media.get()
         result = dict(status=self.status, version=self.version, source=self.source,
@@ -943,6 +1134,7 @@ class Watch:
             while len(self.turns) > 16:
                 self.turns.pop(next(iter(self.turns)))
             result["turn"] = turn
+        self.runner.record_bridge_read(self, data.get("managed_run"))
         return result
 
 
@@ -1028,13 +1220,43 @@ class Desktop:
                 return _error(409, f"{exc.args[0]}_origin_changed")
             except OSError:
                 return _error(503, "media_storage_unavailable")
-            watch.send_media_config()
-            if (updated.audio_mode == "off" or updated.audio_mode != previous.audio_mode
-                    or updated.audio_api_base_url != previous.audio_api_base_url
-                    or updated.audio_api_key != previous.audio_api_key
-                    or updated.audio_api_provider != previous.audio_api_provider):
+            kind = watch.runner.kind
+            api_changed = not same_llm_settings(previous, updated)
+            active_cli_changed = (
+                (kind == "codex" and (updated.codex_model, updated.codex_effort)
+                 != (previous.codex_model, previous.codex_effort))
+                or (kind == "agy" and (updated.agy_model, updated.agy_effort)
+                    != (previous.agy_model, previous.agy_effort))
+            )
+            if watch.runner.task and (active_cli_changed or (kind == "api" and api_changed)):
+                # Stop the old client before using the replacement profile.
+                # Already delivered actions cannot be recalled.
+                watch.authorize(False)
+            audio_changed = any(
+                getattr(updated, key) != getattr(previous, key)
+                for key in vars(updated) if key.startswith(("audio_", "local_asr_"))
+            )
+            share_cli_changed = watch.source == "share" and (
+                (updated.codex_model, updated.codex_effort, updated.agy_model, updated.agy_effort)
+                != (previous.codex_model, previous.codex_effort, previous.agy_model, previous.agy_effort)
+            )
+            model_changed = api_changed or active_cli_changed or share_cli_changed
+            if watch.ident and (model_changed or audio_changed):
+                # Invalidate packets sampled before this settings cutover, even
+                # if the browser sends them later with the unchanged watch ID.
+                watch.renew_capture_epoch()
+                watch._reader_observation_epoch += 1
+            if watch.ident and model_changed:
+                if watch.source == "share":
+                    watch.waiting_for_share_frame = True
+                # The next provider must not inherit the live ring buffers either.
+                # Keep the heartbeat so this does not end a still-active capture.
+                watch.clear_input(preserve_heartbeat=True)
+            if updated.audio_mode == "off" or audio_changed or model_changed:
+                watch._reader_audio_epoch += 1
                 watch.clear_audio()
                 watch.signal()
+            watch.send_media_config()
             return _bounded_json(updated.public_dict())
 
         @app.post("/v1/watch/media/test")
@@ -1100,14 +1322,18 @@ class Desktop:
         @app.post("/v1/watch/start")
         async def start(request: Request):
             try:
-                return _bounded_json({"id": await watch.start(await _json_body(request))})
+                ident = await watch.start(await _json_body(request))
+                if watch.source == "share":
+                    return _bounded_json({"id": ident, "capture_epoch": watch.capture_epoch})
+                return _bounded_json({"id": ident})
             except RuntimeError:
                 return _error(409, "busy_or_paused")
 
         @app.post("/v1/watch/stop")
         async def stop(request: Request):
             data = await _json_body(request)
-            await watch.stop(_text(data.get("id"), 64))
+            if not await watch.stop(_text(data.get("id"), 64)):
+                return _error(409, "stale")
             return _bounded_json({"stopped": True})
 
         def grant():
@@ -1131,15 +1357,28 @@ class Desktop:
         async def launch_client(request: Request):
             data = await _json_body(request, maximum=256)
             kind = data.get("kind")
-            if set(data) != {"id", "kind"} or kind not in ("codex", "agy", "api", "stop"):
+            if (set(data) not in ({"id", "kind"}, {"id", "kind", "room"})
+                    or kind not in ("codex", "agy", "api", "stop")
+                    or ("room" in data and (kind == "stop" or not isinstance(data["room"], str)))):
                 return _error(400, "invalid_client")
             if not watch.ident or data.get("id") != watch.ident:
                 return _error(409, "inactive")
             if kind == "stop":
                 watch.authorize(False)
             else:
+                # Recheck the requested room before readiness; otherwise an
+                # unverified source looks indistinguishable from a busy session.
+                if "room" in data and (
+                    watch.source != "page" or data["room"] != watch.room or not watch.exact_room
+                ):
+                    return _error(409, "room_unverified")
                 if not watch.ready() or watch.runner.task or watch.client:
                     return _error(409, "inactive_or_busy")
+                if "room" in data:
+                    available = (llm_api_configured(watch.media.get()) if kind == "api"
+                                 else bool(installed_cli(kind)))
+                    if not available:
+                        return _error(409, "model_unavailable")
                 if not watch.allowed:
                     grant()
                 watch.runner.launch(kind, watch)
@@ -1153,12 +1392,13 @@ class Desktop:
                 return _error(400, "invalid_session_reset")
             if not watch.ident or data.get("id") != watch.ident or watch.runner.task:
                 return _error(409, "inactive_or_busy")
-            scope = scope_for(watch.source, watch.room)
-            if scope:
-                watch.sessions.clear(scope, None if kind == "all" else kind)
-                if kind in ("api", "all"):
+            scope = watch.history_scope()
+            if scope and kind in ("api", "all"):
+                try:
                     watch.runner.api_memory.clear(scope)
-            return _bounded_json({"sessions": watch.sessions.status(scope)})
+                except OSError:
+                    return _error(503, "history_storage_unavailable")
+            return _bounded_json({"sessions": watch.session_status()})
 
         @app.post("/v1/watch/limits")
         async def limits(request: Request):
@@ -1256,12 +1496,17 @@ class Desktop:
             if (watch.source != "share" or data.get("id") != watch.ident
                     or watch.lock.locked() or not data.get("jpeg") or watch.paused()):
                 return _error(409, "inactive")
+            if not watch.capture_epoch or data.get("capture_epoch") != watch.capture_epoch:
+                return _error(409, "stale_capture")
             watch.ingest({
                 "status": "playing",
                 "jpeg": data["jpeg"],
                 "wav": data.get("wav"),
                 "thumb": data.get("thumb"),
             })
+            # The only transition that releases a pending cross-destination
+            # launch. Ingest and this ACK both run after epoch verification.
+            watch.waiting_for_share_frame = False
             return _bounded_json({"ok": True})
 
         @app.post("/v1/watch-agent/call")

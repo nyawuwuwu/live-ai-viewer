@@ -120,6 +120,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
 
   const chatOn = o?.chat ?? false;
   const giftOn = o?.gift ?? false;
+  const whitelistCount = o?.whitelist?.length ?? 0;
 
   const pageReady = Boolean(info?.can_write && !reason);
   const budgetReason = o?.budget_unavailable ? '电池账本暂时无法读取，已停用送礼。恢复后需要手动开启。'
@@ -315,7 +316,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
             role="switch"
             aria-checked={giftOn}
             aria-label="送礼物"
-            aria-describedby={[reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason'].filter(Boolean).join(' ') || undefined}
+            aria-describedby={['watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason'].filter(Boolean).join(' ')}
             className={giftOn ? 'button compact' : 'button secondary compact'}
             disabled={giftBusy || chatBusy || !canToggleGift || (!giftOn && (limitsDirty || limitsBusy))}
             onClick={() => {
@@ -325,6 +326,11 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
             {giftBusy ? '处理中…' : giftOn ? '已开启' : '已关闭'}
           </button>
         </div>
+        <p className="muted" id="watch-gift-scope">
+          {whitelistCount > 0
+            ? "已设白名单：开启后，只可自动送出名单内、在当前房间已核实价格且符合单次和每日上限的礼物。"
+            : "白名单为空表示不限制礼物种类。开启后，AI 可从当前房间所有已识别且已核价的礼物中选择，在单次和每日上限内自动送出。要禁止送礼，请保持开关关闭。"}
+        </p>
         {giftError ? (
           <div className="notice error" role="alert">
             {giftError}

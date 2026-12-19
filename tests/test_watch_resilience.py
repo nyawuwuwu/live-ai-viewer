@@ -63,21 +63,26 @@ def test_audio_preflight_checks_exact_host_and_provider():
     assert not ready("http://127.0.0.1:8080", "gemini_native")
 
 
-def test_invalid_session_fields_do_not_break_live_state(tmp_path):
+def test_invalid_history_fields_do_not_break_live_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "live_ai_viewer.server.watch_api_runner.assert_private_state_path",
+        lambda *_args, **_kw: None,
+    )
     w = Watch(tmp_path)
-    w.sessions.path.parent.mkdir(parents=True)
     memory = w.runner.api_memory
+    memory.path.parent.mkdir(parents=True)
     scope = "room:42"
-    w.sessions.path.write_text(json.dumps({"api": {scope: {
-        "id": "abcdefgh", "updated_at": 10**600,
-    }}}))
+    settings = MediaSettings(llm_api_base_url="http://127.0.0.1:8081/v1", llm_api_model="local-test")
     good = {"role": "user", "content": "ok"}
-    memory.path.write_text(json.dumps({scope: {
-        "updated_at": 10**600,
-        "messages": [{"role": [], "content": "bad"}, {"role": "user", "content": "\ud800"}, good],
-    }}))
-    assert w.sessions.status(scope)["api"]
-    assert memory.load(scope) == [good]
+    assert memory.save(scope, settings, [good])
+    state = json.loads(memory.path.read_text(encoding="utf-8"))
+    entry = next(iter(state["entries"].values()))
+    entry.update(
+        updated_at=10**600,
+        messages=[{"role": [], "content": "bad"}, {"role": "user", "content": "\ud800"}, good],
+    )
+    memory.path.write_text(json.dumps(state), encoding="utf-8")
+    assert memory.load(scope, settings) == [good]
 
 
 def test_preset_changes_never_overwrite_partial_or_unwritable_files(tmp_path, monkeypatch):
@@ -177,7 +182,7 @@ async def test_chat_cannot_extend_shared_video_lifetime(tmp_path):
     w.ingest({"status": "playing", "jpeg": FRAME})
     w.authorize(True)
     w.last_frame -= 31
-    w.receive({"writer": True, "writerReady": True, "exactRoom": True,
+    w.receive({"writer": True, "targetRoom": "42", "writerReady": True, "exactRoom": True,
                "writerStatus": "ready", "lines": ["新弹幕"]})
     assert not w.ready() and not w.can_write() and w.share_expired(time.monotonic())
     assert not (await w.agent({"client": "test", "action": "watch"}))["updated"]
@@ -221,10 +226,13 @@ async def test_corrupt_ledger_disables_only_gifts_and_allows_stop(tmp_path):
 @pytest.mark.parametrize("settlement_error", [False, True])
 async def test_stop_waits_for_last_gift_and_keeps_reservation(tmp_path, monkeypatch, settlement_error):
     w = Watch(tmp_path)
-    await w.start({"source": "share"})
-    w.room = "42"
-    w.ingest({"status": "playing", "jpeg": FRAME})
-    w.receive({"writer": True, "writerReady": True, "writerStatus": "ready", "exactRoom": True})
+
+    async def fake_worker():
+        pass
+
+    monkeypatch.setattr(w, "_worker", fake_worker)
+    await w.start({"source": "page", "room": "42"})
+    w.ingest({"status": "playing", "jpeg": FRAME, "exactRoom": True, "loggedIn": True})
     w.authorize(True)
     w.outputs.gift = True
     w.outputs.menu = [{"name": "花", "unit": 2}]
@@ -241,7 +249,7 @@ async def test_stop_waits_for_last_gift_and_keeps_reservation(tmp_path, monkeypa
     writes = []
     w.process = SimpleNamespace(stdin=SimpleNamespace(
         is_closing=lambda: False, write=lambda raw: writes.append(json.loads(raw)),
-        drain=lambda: asyncio.sleep(0),
+        drain=lambda: asyncio.sleep(0), close=lambda: None,
     ))
     data = await w.agent({"client": "test", "action": "watch"})
     send = asyncio.create_task(w.agent({"client": "test", "action": "gift", "turn": data["turn"],

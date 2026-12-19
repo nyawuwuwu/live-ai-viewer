@@ -29,11 +29,10 @@ def valid_session_id(value: object) -> str | None:
     return None
 
 
-def scope_for(source: str, room: str) -> str:
-    if source in {"page", "official", "share"} and isinstance(room, str) and re.fullmatch(r"[1-9][0-9]{0,18}", room):
+def scope_for(source: str, room: str, *, verified: bool = False) -> str:
+    """A typed room number for tab share is not proof of the captured tab."""
+    if source == "page" and verified and isinstance(room, str) and re.fullmatch(r"[1-9][0-9]{0,18}", room):
         return f"room:{room}"
-    if source == "share":
-        return "share"
     return ""
 
 

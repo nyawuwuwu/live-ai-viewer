@@ -11,17 +11,23 @@ const media = {
   local_asr_engine: 'sensevoice', local_asr_device: 'cuda',
   audio_interval_sec: 6, audio_silence_rms: 0.008, reply_cooldown_sec: 60,
   image_fast_sec: 5, image_slow_sec: 30, frame_diff_threshold: 0.06, hide_cli: true,
+  llm_api_model: 'fixture', llm_api_base_url: 'http://127.0.0.1:8000/v1',
 }
 const state = {
   id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'},
-  outputs: {chat: false, gift: false, once: 0, daily: 0, used: 0, menu: [], notice: ''},
+  outputs: {chat: false, gift: false, once: 10, daily: 20, used: 0, menu: [], notice: '', whitelist: []},
   lines: [], replies: [], media,
 }
-const browser = await chromium.launch({channel: 'msedge', headless: true, chromiumSandbox: true})
+const alternateChromium = process.env.WATCH_TEST_CHROMIUM
+const browser = await chromium.launch(alternateChromium
+  ? {executablePath: alternateChromium, headless: true}
+  : {channel: 'msedge', headless: true, chromiumSandbox: true})
 try {
   const page = await browser.newPage()
   page.setDefaultTimeout(6000)
   const errors = []
+  const actions = []
+  let allowReady = false
   page.on('pageerror', err => errors.push(err.message))
   await page.addInitScript(() => sessionStorage.setItem('live-viewer-desktop', 'x'.repeat(48)))
   await page.route('**/*', route => {
@@ -37,7 +43,29 @@ try {
     if (path === '/v1/status') return send({safety: {paused: false}, platform: 'desktop'})
     // Keep the startup snapshot stale throughout the test.
     if (path === '/v1/watch/preflight') return send({audio_mode: 'off', audio_ready: false})
-    if (path === '/v1/watch/state') return send({...state, audio_mode: media.audio_mode})
+    if (path === '/v1/watch/state') {
+      const ready = Boolean(state.id && allowReady)
+      return send({...state, audio_mode: media.audio_mode, ready, exact_room: ready,
+        status: ready ? 'playing' : state.status})
+    }
+    if (path === '/v1/watch/start' || path === '/v1/watch/client' || path === '/v1/watch/stop') {
+      const body = route.request().postDataJSON()
+      actions.push([path, body])
+      if (path.endsWith('/start')) {
+        Object.assign(state, {id: 'fake-session', source: body.source, room: body.room, status: 'opening'})
+        return send({id: state.id})
+      }
+      if (path.endsWith('/client')) {
+        state.runner = {kind: body.kind, phase: 'running', detail: 'fixture'}
+        return send(state.runner)
+      }
+      Object.assign(state, {id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}})
+      return send({stopped: true})
+    }
+    if (path === '/v1/watch/permissions') {
+      actions.push([path, route.request().postDataJSON()])
+      return route.fulfill({status: 409, json: {error: 'unexpected_write'}})
+    }
     if (path === '/v1/watch/cli-models') return send({codex: [], agy: []})
     if (path === '/v1/watch/media') {
       if (route.request().method() === 'POST') {
@@ -65,8 +93,36 @@ try {
     await badge(label).waitFor()
     assert.equal(await badge(label).evaluate(el => el.classList.contains('positive')), mode === 'api')
   }
-  assert.deepEqual(errors, [])
   console.log('PASS desktop audio status after saving API, local and off modes')
+
+  await page.getByRole('button', {name: '自定义 API', exact: true}).click()
+  await page.locator('#watch-room').fill('https://live.bilibili.com/42/')
+  const launch = page.getByRole('button', {name: '一键启动观众'})
+  await launch.click()
+  await page.getByText('等待指定房间的画面或弹幕…').waitFor()
+  assert.equal(actions.length, 1)
+  allowReady = true
+  await page.getByText('自定义 API · 运行中').waitFor()
+  assert.deepEqual(actions, [
+    ['/v1/watch/start', {source: 'page', room: '42', note: ''}],
+    ['/v1/watch/client', {id: 'fake-session', room: '42', kind: 'api'}],
+  ])
+  const giftSwitch = page.getByRole('switch', {name: '送礼物'})
+  assert.equal(await giftSwitch.getAttribute('aria-checked'), 'false')
+  assert.ok((await giftSwitch.getAttribute('aria-describedby')).includes('watch-gift-scope'))
+  await page.getByText('白名单为空表示不限制礼物种类。', {exact: false}).waitFor()
+  await page.getByRole('button', {name: '停止观看', exact: true}).click()
+  await launch.waitFor()
+
+  allowReady = false
+  await launch.click()
+  await page.getByText('等待指定房间的画面或弹幕…').waitFor()
+  await page.getByRole('button', {name: '停止启动并结束观看'}).click()
+  await launch.waitFor()
+  assert.equal(actions.filter(([path]) => path === '/v1/watch/client').length, 1)
+  assert.deepEqual(actions.at(-1), ['/v1/watch/stop', {id: 'fake-session'}])
+  assert.deepEqual(errors, [])
+  console.log('PASS one-click exact-room launch, cancel, and pre-enable gift guidance')
 } finally {
   await browser.close()
 }

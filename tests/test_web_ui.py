@@ -3,7 +3,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from live_ai_viewer.server.web_ui import _assets, mount_web_ui, read_default_persona
+from live_ai_viewer.server.web_ui import _assets, read_default_persona
 
 
 def test_packaged_default_is_exact_approved_persona():

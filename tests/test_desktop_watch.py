@@ -14,7 +14,6 @@ from live_ai_viewer.server import watch as watch_mod
 from live_ai_viewer.server.http_api import create_desktop_app
 from live_ai_viewer.server.watch import Desktop, Watch, room_number
 from live_ai_viewer.server.watch_media import THUMB_BYTES, build_wav_header, make_test_wav
-from live_ai_viewer.server.watch_sessions import scope_for
 
 _FRAME = base64.b64encode(b"\xff\xd8" + b"x" * 30 + b"\xff\xd9").decode()
 
@@ -149,29 +148,33 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
 
 
 @pytest.mark.asyncio
-async def test_desktop_session_reset_endpoint(tmp_path):
+async def test_desktop_session_reset_endpoint(tmp_path, monkeypatch):
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
     app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
+    async def noop_worker():
+        return None
+
+    monkeypatch.setattr(desktop.watch, "_worker", noop_worker)
     ident = await desktop.watch.start({"source": "page", "room": "42"})
-    desktop.watch.sessions.set("codex", "room:42", "0199a213-81c0-7800-8aa1-bbab2a035a53")
+    media = desktop.watch.media.update({
+        "llm_api_base_url": "http://127.0.0.1:8081/v1", "llm_api_model": "local-model",
+    })
+    desktop.watch.runner.api_memory.save("room:42", media, [{"role": "user", "content": "hi"}])
 
     headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
         state = await client.get("/v1/watch/state", headers=headers)
         assert state.status_code == 200
-        assert state.json()["sessions"] == {"codex": True, "agy": False, "api": False}
+        assert state.json()["sessions"] == {"codex": False, "agy": False, "api": False}
+        desktop.watch.ingest({"status": "playing", "exactRoom": True, "lines": ["正在直播"]})
+        state = await client.get("/v1/watch/state", headers=headers)
+        assert state.json()["sessions"] == {"codex": False, "agy": False, "api": True}
 
-        reset = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "codex"})
-        assert reset.status_code == 200
-        assert reset.json()["sessions"] == {"codex": False, "agy": False, "api": False}
-
-        desktop.watch.sessions.set("api", "room:42", "api_session_123")
-        desktop.watch.runner.api_memory.save("room:42", [{"role": "user", "content": "hi"}])
         reset_api = await client.post("/v1/watch/session/reset", headers=headers, json={"id": ident, "kind": "api"})
         assert reset_api.status_code == 200
         assert reset_api.json()["sessions"]["api"] is False
-        assert desktop.watch.runner.api_memory.load("room:42") == []
+        assert desktop.watch.runner.api_memory.load("room:42", media) == []
 
         desktop.watch.runner.task = asyncio.create_task(asyncio.sleep(1))
         try:
@@ -282,9 +285,6 @@ async def test_adaptive_frame_diff_gate_and_audio_modes(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_share_mode_writer_and_media_http_routes(tmp_path, monkeypatch):
-    assert scope_for("share", "42") == "room:42"
-    assert scope_for("share", "") == "share"
-
     owner = "o" * 40
     desktop = Desktop(tmp_path, 8765)
     app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
@@ -302,22 +302,40 @@ async def test_share_mode_writer_and_media_http_routes(tmp_path, monkeypatch):
     assert w.room == "42"
     w.ingest({"status": "playing", "jpeg": _FRAME})
     w.authorize(True)
-    assert not w.can_write()  # writer not ready yet
+    assert not w.can_write()
 
-    w.receive({"writer": True, "writerReady": True, "exactRoom": True, "writerStatus": "ready", "lines": ["共享房弹幕"]})
-    assert w.can_write()
+    w.receive({"writer": True, "targetRoom": "42", "writerReady": True, "exactRoom": True, "writerStatus": "ready", "lines": ["共享房弹幕"]})
+    assert w.ready() and w.writer_ready and w.exact_room
+    assert not w.can_write()  # the separate chat window verifies only its own room
     assert "共享房弹幕" in w.lines
+    with monkeypatch.context() as fake:
+        fake.setattr(w, "process", SimpleNamespace(stdin=SimpleNamespace(write=lambda *_: pytest.fail("unexpected write"))))
+        assert await w.submit("chat", text="合成回复") == "blocked"
+        assert await w.submit("gift", name="fixture", unit=1, quantity=1) == "blocked"
 
     # Writer disconnect/login disables outputs without wiping shared video/audio or authorization
     w.outputs.chat = True
-    w.receive({"writer": True, "writerReady": False, "exactRoom": True, "writerStatus": "login"})
+    w.receive({"writer": True, "targetRoom": "42", "writerReady": False, "exactRoom": True, "writerStatus": "login"})
     assert not w.can_write()
     assert not w.outputs.chat
     assert w.status == "playing" and w.jpeg == _FRAME and w.allowed
 
-    # HTTP media settings & test endpoint never expose raw API key
+    # Even a signed-in, verified independent chat window cannot authorize share writes.
+    w.receive({"writer": True, "targetRoom": "42", "writerReady": True, "exactRoom": True, "writerStatus": "ready", "loggedIn": True})
+    monkeypatch.setattr(w.outputs, "settings", lambda: {"once": 2, "daily": 10, "used": 0})
     headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
+        for chat, gift in [(True, False), (False, True), (True, True)]:
+            response = await client.post("/v1/watch/permissions", headers=headers, json={
+                "id": ident, "revision": w.outputs.revision, "chat": chat, "gift": gift,
+            })
+            assert response.status_code == 409 and response.json()["error"] == "unavailable"
+        assert not w.outputs.chat and not w.outputs.gift and w.budget()["used"] == 0
+        view = await w.agent({"action": "watch", "client": "synthetic"})
+        reply = await w.agent({"action": "reply", "client": "synthetic", "turn": view["turn"], "text": "本地回复"})
+        assert reply == {"saved": True, "sent": False}
+
+        # HTTP media settings & test endpoint never expose raw API key.
         r1 = await client.post("/v1/watch/media", headers=headers, json={
             "audio_mode": "api",
             "audio_api_provider": "openai_transcriptions",
@@ -417,7 +435,8 @@ async def test_delta_dedup_coalescing_agy_frame_and_local_asr(tmp_path):
     with pytest.raises(PermissionError):
         await asyncio.wait_for(waiter, 1)
 
-    # 6. Local ASR mode cleanly reports local_unavailable when no backend is installed
+    # 6. Regrant after the previous explicit revoke before expecting local ASR.
+    w.authorize(True)
     w.media.update({"audio_mode": "local", "audio_interval_sec": 3})
     w._last_audio_api_at = 0.0
     w.ingest({"status": "playing", "wav": loud_wav})
@@ -451,13 +470,13 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
     w.authorize(True, {"name": "小橘", "instructions": "初始人设"})
     assert w.can_write()
 
-    # 1. Self-echo suppression filters AI's own recent reply when reflected back in danmaku
+    # 1. A local-only reply is not evidence that a similar line came from our account.
     view1 = await w.agent({"action": "watch", "client": "c1", "after": 0})
     assert view1["chat_max_length"] == 20
     await w.agent({"action": "reply", "client": "c1", "turn": view1["turn"], "text": "这波不亏"})
     w.ingest({"status": "playing", "lines": ["小橘: 这波不亏", "观众2: 666"], "exactRoom": True})
     view2 = await w.agent({"action": "watch", "client": "c1", "after": view1["version"]})
-    assert view2["lines"] == ["观众2: 666"]
+    assert view2["lines"] == ["小橘: 这波不亏", "观众2: 666"]
 
     # 2. Long background UI idle never blocks writing (75s kill removed)
     w.last_ui = time.monotonic() - 3600
@@ -600,3 +619,38 @@ async def test_custom_persona_preset_store_and_routes(tmp_path, monkeypatch):
         r_del = await client.delete(f"/v1/watch/personas/{created['id']}", headers=headers)
         assert r_del.status_code == 200
         assert r_del.json() == {"deleted": True, "presets": []}
+
+
+@pytest.mark.asyncio
+async def test_quick_launch_checks_room_source_and_config_before_grant(tmp_path, monkeypatch):
+    owner = "q" * 40
+    desktop = Desktop(tmp_path, 8765)
+    app = create_desktop_app(desktop, operator_token=owner, host="127.0.0.1", port=8765, default_persona_text="hi")
+    w = desktop.watch
+    monkeypatch.setattr(w, "_worker", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(watch_mod, "installed_cli", lambda _kind: None)
+    headers = {"Host": "127.0.0.1:8765", "Authorization": f"Bearer {owner}"}
+    launched = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765", headers=headers,
+    ) as client:
+        got = await client.post("/v1/watch/start", json={"source": "page", "room": "42"})
+        assert got.status_code == 200
+        ident = got.json()["id"]
+        monkeypatch.setattr(w.runner, "launch", lambda kind, _watch: launched.append(kind))
+        w.ingest({"status": "playing", "jpeg": _FRAME, "exactRoom": False})
+        payload = {"id": ident, "room": "42", "kind": "api"}
+        result = await client.post("/v1/watch/client", json=payload)
+        assert result.status_code == 409 and result.json()["error"] == "room_unverified"
+        w.ingest({"status": "playing", "jpeg": _FRAME, "exactRoom": True})
+        result = await client.post("/v1/watch/client", json={**payload, "room": "43"})
+        assert result.status_code == 409 and result.json()["error"] == "room_unverified"
+        for kind in ("api", "agy", "codex"):
+            result = await client.post("/v1/watch/client", json={**payload, "kind": kind})
+            assert result.status_code == 409 and result.json()["error"] == "model_unavailable"
+        assert not w.allowed and not launched
+        w.media.update({"llm_api_base_url": "http://127.0.0.1:8000/v1", "llm_api_model": "fixture"})
+        result = await client.post("/v1/watch/client", json=payload)
+        assert result.status_code == 200 and w.allowed and launched == ["api"]
+        assert not w.outputs.chat and not w.outputs.gift
+        await w.stop(ident)
