@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import sys
 import time
 from collections import Counter, deque
@@ -19,17 +20,22 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 
 from .companion import (
-    CODEX_MODEL_PRESETS, Companion, discover_agy_models, installed_cli,
+    CODEX_MODEL_PRESETS,
+    Companion,
+    discover_agy_models,
+    installed_cli,
     sync_workspace_mcp_configs,
 )
 from .http_api import _bounded_json, _error, _json_body, _while_connected
-from .private_state import assert_private_state_path
+from .private_state import assert_local_state_location, assert_private_state_path
 from .watch_api_runner import test_llm_api
 from .watch_delivery import Delivery
 from .watch_media import (
     MAX_WAV_BYTES,
+    KeyDestinationChanged,
     MediaSettings,
     MediaSettingsStore,
+    audio_api_configured,
     concat_wavs,
     decode_thumb,
     llm_api_configured,
@@ -147,6 +153,8 @@ class Watch:
         self.sessions = SessionStore(root)
         self.runner = Companion(root, self.sessions)
         self.pending = {}
+        self._delivery_done = asyncio.Event()
+        self._delivery_done.set()
         self.exact_room = False
         self.logged_in = True
         self.chat_max_length = 0
@@ -168,13 +176,18 @@ class Watch:
             with suppress(OSError, RuntimeError):
                 self.process.stdin.write(json.dumps(command).encode("ascii") + b"\n")
 
+    def share_expired(self, now: float) -> bool:
+        # Writer chat and late ASR results are not proof of a running capture.
+        return self.source == "share" and now - (self.last_frame or self.started_at) >= 30
+
     def ready(self):
         if not self.ident or self.lock.locked() or self.source == "login" or self.paused():
             return False
         if self.source == "official":
             return self.status == "connected"
+        now = time.monotonic()
         return (self.status in {"playing", "chat_only"} and bool(self.last_input)
-                and time.monotonic() - self.last_input < 30)
+                and now - self.last_input < 30 and not self.share_expired(now))
 
     def can_write(self):
         if self.source == "page":
@@ -186,6 +199,7 @@ class Watch:
         now = time.monotonic()
         return (room_ok and self.logged_in and self.status == "playing"
                 and self.allowed and not self.paused() and not self.lock.locked()
+                and (self.source != "share" or bool(self.last_frame) and now - self.last_frame < 18)
                 and now - self.last_input < 18)
 
     def _filter_self_echo(self, lines: list[str], now: float) -> list[str]:
@@ -214,6 +228,8 @@ class Watch:
 
     def sync_persona(self, persona: dict) -> None:
         if self.allowed and isinstance(persona, dict) and persona:
+            if self.persona != persona:
+                self.turns.clear()
             self.persona = dict(persona)
             self.signal()
 
@@ -225,14 +241,17 @@ class Watch:
                        deadline=int(time.time() * 1000) + 5500, **payload)
         waiter = asyncio.get_running_loop().create_future()
         self.pending[key] = waiter
+        self._delivery_done.clear()
         try:
             self.process.stdin.write(json.dumps(request).encode("ascii") + b"\n")
-            await self.process.stdin.drain()
-            return await asyncio.wait_for(waiter, 7)
+            async with asyncio.timeout(7):
+                await self.process.stdin.drain()
+                return await waiter
         except (TimeoutError, OSError, RuntimeError):
             return "unknown"
         finally:
             self.pending.pop(key, None)
+            self._delivery_done.set()
 
     def receive(self, item):
         if "receipt" in item:
@@ -289,6 +308,7 @@ class Watch:
         temp: Path | None = None
         try:
             raw = base64.b64decode(jpeg_b64, validate=True)
+            assert_local_state_location(parent)
             parent.mkdir(parents=True, exist_ok=True)
             if parent.is_symlink() or (self._frame_file.exists() and self._frame_file.is_symlink()):
                 return ""
@@ -305,8 +325,10 @@ class Watch:
                     temp.unlink(missing_ok=True)
 
     def _clear_frame_file(self) -> None:
-        with suppress(OSError):
-            self._frame_file.unlink(missing_ok=True)
+        with suppress(OSError, ValueError):
+            assert_local_state_location(self._frame_file.parent)
+            if not self._frame_file.parent.is_symlink():
+                self._frame_file.unlink(missing_ok=True)
 
     def signal(self):
         self.changed.set()
@@ -325,20 +347,13 @@ class Watch:
         self._last_watch_delivery = 0.0
         self.turns.clear()
         self.persona = persona or {}
-        if allowed and self.agent_jpeg and self.source != "login":
-            self._write_frame_file(self.agent_jpeg)
         self.signal()
 
-    def clear_input(self):
+    def clear_audio(self):
         if self._audio_api_task and not self._audio_api_task.done():
             self._audio_api_task.cancel()
         self._audio_api_task = None
-        self.jpeg = self.wav = self.agent_jpeg = ""
-        self.agent_thumb = None
-        self.agent_frame_at = 0.0
-        self.agent_frame_version = 0
-        self.last_diff = None
-        self._clear_frame_file()
+        self.wav = ""
         self.audio_chunks.clear()
         self._pending_api_chunks.clear()
         self.speech.clear()
@@ -349,6 +364,15 @@ class Watch:
         self.audio_api_status = "idle"
         self._last_audio_api_at = 0.0
         self._last_direct_audio_wake = 0.0
+
+    def clear_input(self):
+        self.clear_audio()
+        self.jpeg = self.agent_jpeg = ""
+        self.agent_thumb = None
+        self.agent_frame_at = 0.0
+        self.agent_frame_version = 0
+        self.last_diff = None
+        self._clear_frame_file()
         self.lines.clear()
         self._line_entries.clear()
         self._recent_self_chats.clear()
@@ -359,11 +383,16 @@ class Watch:
         self.signal()
 
     async def _run_audio_api(self, ident: str, clip: bytes, settings: MediaSettings) -> None:
-        if settings.audio_mode == "local":
-            status, text = await transcribe_local_audio(clip, settings)
-        else:
-            status, text = await transcribe_audio(clip, settings)
-        if self.ident != ident or self.source == "login":
+        try:
+            if settings.audio_mode == "local":
+                status, text = await transcribe_local_audio(clip, settings)
+            else:
+                status, text = await transcribe_audio(clip, settings)
+        except Exception:
+            # A third-party transcriber may include private audio or keys in errors.
+            status, text = "http_error", ""
+        if (self.ident != ident or self.source == "login"
+                or self._audio_api_task is not asyncio.current_task()):
             return
         self.audio_api_status = status
         if status == "ok" and text:
@@ -372,7 +401,6 @@ class Watch:
                 self._speech_count += 1
                 self.version += 1
                 self._speech_entries.append((self.version, text))
-                self.last_input = time.monotonic()
         self.signal()
 
     def ingest(self, item):
@@ -425,8 +453,6 @@ class Watch:
                 self.agent_jpeg = jpeg
                 self.agent_thumb = thumb
                 self.agent_frame_at = now
-                if self.allowed:
-                    self._write_frame_file(jpeg)
                 should_bump = True
 
         if wav_b64 and ms.audio_mode != "off":
@@ -494,6 +520,23 @@ class Watch:
                 self.audio_version = self.version
             self.signal()
 
+    def _disable_gifts(self):
+        if self.outputs.gift:
+            self.outputs.gift = False
+            self.outputs.revision += 1
+            self.permissions()
+
+    def budget(self):
+        try:
+            return self.outputs.settings()
+        except (OSError, ValueError, sqlite3.Error):
+            # Keep stop/revoke and local chat available even when SQLite is locked.
+            self._disable_gifts()
+            return dict(budget_unavailable=True, day="", once=0, daily=0, used=0)
+
+    def output_options(self):
+        return self.outputs.options(self.budget())
+
     def snapshot(self):
         now = time.monotonic()
         age = round(now - self.last_input) if self.last_input else None
@@ -507,7 +550,7 @@ class Watch:
         return dict(id=self.ident, source=self.source, room=self.room, status=self.status,
                     exact_room=self.exact_room, logged_in=self.logged_in, chat_max_length=self.chat_max_length,
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
-                    outputs=self.outputs.options(),
+                    outputs=self.output_options(),
                     ready=self.ready(), can_write=self.can_write(), runner=self.runner.snapshot(),
                     sessions=self.sessions.status(scope), media=ms.public_dict(),
                     external=bool(self.client and not self.runner.task),
@@ -521,8 +564,9 @@ class Watch:
 
     def stats_snapshot(self):
         # Keep today's balance live even while reviewing a previous room.
+        budget = self.budget()
         stats = self._session_stats() if self.started_at or not self.last_stats else self.last_stats
-        return {**stats, "outputs": {**stats["outputs"], **self.outputs.settings()}}
+        return {**stats, "outputs": {**stats["outputs"], **budget}}
 
     def _session_stats(self):
         now = time.monotonic()
@@ -569,7 +613,7 @@ class Watch:
 
     async def start(self, data: dict):
         source = data.get("source")
-        if source not in INPUTS:
+        if not isinstance(source, str) or source not in INPUTS:
             raise ValueError
         if source in {"page", "official"}:
             room = room_number(data.get("room"))
@@ -668,13 +712,13 @@ class Watch:
             while raw := await proc.stdout.readline():
                 item = json.loads(raw)
                 if not isinstance(item, dict):
-                    break
+                    raise ValueError
                 self.receive(item)
                 if self.source != "share" and self.status in {"closed", "denied", "error", "cleanup_unknown"}:
                     result = self.status
-            if await proc.wait() != 0 and result == "closed":
+            if await asyncio.wait_for(proc.wait(), 7) != 0 and result == "closed":
                 result = "error"
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             result = "error"
         finally:
             if proc and proc.returncode is None:
@@ -690,26 +734,30 @@ class Watch:
             for waiter in self.pending.values():
                 if not waiter.done():
                     waiter.set_result("unknown")
-            if self.source == "share" and self.status != "stopping":
+            if self.source == "share" and not self.lock.locked():
                 self.writer_ready = False
                 self.exact_room = False
                 self.writer_status = result
                 self.outputs.disable()
                 self.permissions()
             else:
+                self.authorize(False)
+                await self._delivery_done.wait()
                 self.finish_stats()
                 self.clear_input()
-                self.authorize(False)
                 self.status = result
 
     async def stop(self, ident=None):
         async with self.lock:
             if ident is not None and ident != self.ident:
                 return
-            self.finish_stats()
             self.authorize(False)
-            self.clear_input()
             self.status = "stopping"
+            # Drain the one in-flight receipt before freezing statistics or
+            # allowing another room to reuse this Watch. submit() bounds the wait.
+            await self._delivery_done.wait()
+            self.finish_stats()
+            self.clear_input()
             if self.runner.task:
                 with suppress(asyncio.CancelledError):
                     await self.runner.task
@@ -745,7 +793,7 @@ class Watch:
     def _agent_delta(
         self, after: int, now: float, ms: MediaSettings
     ) -> tuple[bool, list[str], list[str], bool, bool]:
-        if not self.last_input or now - self.last_input > 30:
+        if not self.last_input or now - self.last_input > 30 or self.share_expired(now):
             return (False, [], [], False, False)
         direct_ok = self._direct_audio_supported()
         audio_fresh = bool(
@@ -767,7 +815,9 @@ class Watch:
         if after == 0:
             lines = list(self.lines)[-16:]
             speech = [row["text"] for row in list(self.speech)[-8:]]
-            has_delta = self.version > 0
+            has_delta = bool(lines or speech or include_image or (
+                ms.audio_mode == "direct" and has_audio and self.audio_version
+            ))
         else:
             if self.version <= after:
                 return (False, [], [], False, has_audio)
@@ -784,20 +834,21 @@ class Watch:
 
     async def agent(self, data):
         client = _text(data.get("client"), 64)
+        action = data.get("action")
+        if action not in ("watch", "listen", "reply", "gift"):
+            raise ValueError
         self.check(client)
         now = time.monotonic()
-        action = data.get("action")
         d = self.outputs
         if action in {"reply", "gift"}:
             handle = _text(data.get("turn"), 64)
             turn = self.turns.get(handle)
-            if not turn or now - turn[1] > 90 or (action, handle) in d.used:
+            if not turn or now - turn[1] > 90:
                 raise RuntimeError
             if action == "reply":
                 if turn[0] <= self.last_reply:
                     raise RuntimeError
                 text = _text(data.get("text"), 160)
-                d.used.add((action, handle))
                 self.last_reply = turn[0]
                 self._recent_self_chats.append((now, text))
                 row = {"text": text, "time": time.strftime("%H:%M:%S"),
@@ -824,15 +875,22 @@ class Watch:
             name, unit, quantity = _text(data.get("name"),32), data.get("unit"), data.get("quantity")
             if not any(i.get("name") == name and i.get("unit") == unit for i in turn[2]):
                 raise ValueError
-            ticket = d.reserve(name, unit, quantity)
-            d.used.add((action, handle))
+            try:
+                ticket = d.reserve(name, unit, quantity)
+            except (OSError, sqlite3.Error):
+                self._disable_gifts()
+                raise RuntimeError("gift storage unavailable") from None
             d.last_gift_version = turn[0]
             d.last_gift = now
             result = "unknown"
             try:
                 result = await self.submit("gift", name=name, unit=unit, quantity=quantity)
             finally:
-                d.settle(ticket, result)
+                try:
+                    d.settle(ticket, result)
+                except (OSError, ValueError, sqlite3.Error):
+                    # The durable pending reservation still counts towards both caps.
+                    result = "unknown"
                 d.record_gift(name, unit, quantity, result)
                 if result != "blocked":
                     self._session_batteries += unit * quantity
@@ -841,12 +899,8 @@ class Watch:
                     "unknown": "结果未知，保留额度并停用送礼",
                 }[result]
                 if result == "unknown":
-                    d.gift = False
-                    d.revision += 1
-                    self.permissions()
+                    self._disable_gifts()
             return {"delivery": result}
-        if action not in {"watch", "listen"}:
-            raise ValueError
         ms = self.media.get()
         audio_fresh = bool(
             ms.audio_mode != "off"
@@ -932,16 +986,20 @@ class Watch:
         if speech:
             result["speech"] = speech
         self._last_watch_delivery = now
-        options = d.options()
+        # Reading a frame does not need the ledger or gift history unless tipping is on.
+        caps = self.budget() if d.gift else None
+        menu = d.effective_menu() if d.gift else []
         result["auto_chat"] = d.chat
         result["auto_gift"] = d.gift
-        result["available_gifts"] = options["menu"]
-        result["max_batteries"] = max(0, min(options["once"], options["daily"] - options["used"])) if d.gift else 0
+        result["available_gifts"] = menu
+        result["max_batteries"] = 0
+        if caps and d.gift:
+            result["max_batteries"] = max(0, min(caps["once"], caps["daily"] - caps["used"]))
         if self.chat_max_length > 0:
             result["chat_max_length"] = self.chat_max_length
         if self.version > self.last_reply or (d.gift and self.version > d.last_gift_version):
             turn = secrets.token_urlsafe(16)
-            self.turns[turn] = (self.version, now, options["menu"])
+            self.turns[turn] = (self.version, now, menu)
             while len(self.turns) > 16:
                 self.turns.pop(next(iter(self.turns)))
             result["turn"] = turn
@@ -1023,14 +1081,20 @@ class Desktop:
         @app.post("/v1/watch/media")
         async def update_media(request: Request):
             data = await _json_body(request, maximum=4096)
-            updated = watch.media.update(data)
+            previous = watch.media.get()
+            try:
+                updated = watch.media.update(data)
+            except KeyDestinationChanged as exc:
+                return _error(409, f"{exc.args[0]}_origin_changed")
+            except OSError:
+                return _error(503, "media_storage_unavailable")
             watch.send_media_config()
-            if updated.audio_mode == "off":
-                watch.wav = ""
-                watch.audio_chunks.clear()
-                watch._pending_api_chunks.clear()
-                watch.audio_rms = 0.0
-                watch.audio_api_status = "idle"
+            if (updated.audio_mode == "off" or updated.audio_mode != previous.audio_mode
+                    or updated.audio_api_base_url != previous.audio_api_base_url
+                    or updated.audio_api_key != previous.audio_api_key
+                    or updated.audio_api_provider != previous.audio_api_provider):
+                watch.clear_audio()
+                watch.signal()
             return _bounded_json(updated.public_dict())
 
         @app.post("/v1/watch/media/test")
@@ -1079,6 +1143,8 @@ class Desktop:
                 return _error(400, "invalid_persona_preset")
             except RuntimeError:
                 return _error(409, "persona_preset_limit")
+            except OSError:
+                return _error(503, "persona_storage_unavailable")
             return _bounded_json({"preset": saved, "presets": watch.personas.list()}, maximum=262144)
 
         @app.delete("/v1/watch/personas/{preset_id}")
@@ -1087,6 +1153,8 @@ class Desktop:
                 deleted = watch.personas.delete(preset_id)
             except ValueError:
                 return _error(400, "invalid_persona_preset")
+            except OSError:
+                return _error(503, "persona_storage_unavailable")
             return _bounded_json({"deleted": deleted, "presets": watch.personas.list()}, maximum=262144)
 
         @app.post("/v1/watch/start")
@@ -1157,9 +1225,13 @@ class Desktop:
             data = await _json_body(request)
             if watch.pending or watch.lock.locked():
                 return _error(409, "busy")
-            watch.outputs.set_caps(data.get("once"), data.get("daily"))
+            try:
+                watch.outputs.set_caps(data.get("once"), data.get("daily"))
+            except (OSError, sqlite3.Error):
+                watch._disable_gifts()
+                return _error(503, "budget_unavailable")
             watch.permissions()
-            return _bounded_json(watch.outputs.options())
+            return _bounded_json(watch.output_options())
 
         @app.post("/v1/watch/permissions")
         async def permissions(request: Request):
@@ -1167,14 +1239,16 @@ class Desktop:
             d = watch.outputs
             chat, gift = data.get("chat"), data.get("gift")
             if (data.get("id") != watch.ident or not watch.ident
-                    or data.get("revision") != d.revision
+                    or type(data.get("revision")) is not int or data["revision"] != d.revision
                     or type(chat) is not bool or type(gift) is not bool):
                 return _error(409, "stale")
             if (chat and not d.chat or gift and not d.gift) and not watch.can_write():
                 return _error(409, "unavailable")
             scan = gift and not d.gift
             if scan:
-                caps = d.settings()
+                caps = watch.budget()
+                if caps.get("budget_unavailable"):
+                    return _error(503, "budget_unavailable")
                 if caps["once"] <= 0 or caps["used"] >= caps["daily"]:
                     return _error(409, "limit")
                 d.menu = []
@@ -1182,7 +1256,7 @@ class Desktop:
             d.chat, d.gift = chat, gift
             d.revision += 1
             watch.permissions(scan or (gift and not d.scanned))
-            return _bounded_json(d.options())
+            return _bounded_json(watch.output_options())
 
         @app.post("/v1/watch/rescan")
         async def rescan_gifts(request: Request):
@@ -1195,19 +1269,23 @@ class Desktop:
             d.scanned = False
             d.revision += 1
             watch.permissions(scan=True)
-            return _bounded_json(d.options())
+            return _bounded_json(watch.output_options())
 
         @app.post("/v1/watch/gift-whitelist")
         async def update_whitelist(request: Request):
             data = await _json_body(request, maximum=4096)
-            if set(data) - {"id", "names"} or "names" not in data:
+            if set(data) - {"id", "revision", "names"} or "names" not in data:
                 return _error(400, "invalid_whitelist")
+            revision = data.get("revision", watch.outputs.revision)
+            if (data.get("id") != watch.ident or not watch.ident
+                    or type(revision) is not int or revision != watch.outputs.revision):
+                return _error(409, "stale")
             try:
                 watch.outputs.set_whitelist(data["names"])
             except ValueError:
                 return _error(400, "invalid_whitelist")
-            watch.signal()
-            return _bounded_json(watch.outputs.options())
+            watch.permissions(scan=watch.outputs.gift and not watch.outputs.scanned)
+            return _bounded_json(watch.output_options())
 
         @app.get("/v1/watch/preflight")
         async def preflight():
@@ -1220,11 +1298,7 @@ class Desktop:
             has_node = bool(shutil.which("node.exe"))
             has_playwright = (self.root / ".deployment/reader/node_modules/playwright-core").is_dir()
             ms = watch.media.get()
-            audio_ready = (
-                ms.audio_mode == "api"
-                and (bool(ms.audio_api_model.strip()) or ms.audio_api_provider == "deepseek_asr")
-                and (bool(ms.audio_api_key.strip()) or ms.audio_api_base_url.strip().startswith(("http://127.0.0.1", "http://localhost")))
-            )
+            audio_ready = ms.audio_mode == "api" and audio_api_configured(ms)
             return _bounded_json({
                 "node": has_node,
                 "playwright": has_playwright,
@@ -1289,9 +1363,7 @@ class Desktop:
                     if msvcrt.kbhit() and msvcrt.getwch() == "\r":
                         reopen = True
                     w = self.watch
-                    if w.ident and (w.paused()
-                                    or (w.source == "share" and w.last_input
-                                        and time.monotonic() - w.last_input > 30)):
+                    if w.ident and (w.paused() or w.share_expired(time.monotonic())):
                         await w.stop(w.ident)
                     await asyncio.sleep(.25)
             finally:

@@ -333,6 +333,8 @@ async def discover_agy_models(exe: str | None = None) -> tuple[list[str], bool]:
                 seen = set(discovered)
                 return discovered + [m for m in AGY_MODEL_PRESETS if m not in seen], True
     except (OSError, TimeoutError, ValueError):
+        pass
+    finally:
         if proc and proc.returncode is None:
             with suppress(ProcessLookupError):
                 proc.kill()
@@ -447,9 +449,12 @@ class Companion:
         if self.process:
             self.phase, self.detail = "stopping", "正在停止后台陪看…"
             self.process.stop()
-        elif self.task and not self.task.done():
+        elif self.task and not self.task.done() and self.phase != "stopping":
+            # Let a just-created task enter its try/finally before cancelling it.
+            starting = self.phase == "starting"
             self.phase, self.detail = "stopping", "正在停止后台陪看…"
-            self.task.cancel()
+            if not starting:
+                self.task.cancel()
 
     async def _run_api(self, watch):
         phase = "error"

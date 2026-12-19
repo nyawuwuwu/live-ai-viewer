@@ -41,6 +41,22 @@ test('operator bearer travels only in a same-origin uncached request header', as
   assert.equal(requests.length, 4)
 })
 
+test('slow model probes and CLI discovery have time to return server errors', async (t) => {
+  const delays: number[] = []
+  const original = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (cb: () => void, ms: number) => {
+    delays.push(ms)
+    return original(cb, ms)
+  })
+  const api = new OperatorApi(token, async () => json({ok: true}))
+  await api.post('/v1/watch/llm/test')
+  await api.post('/v1/watch/media/test')
+  await api.get('/v1/watch/cli-models')
+  await api.get('/v1/watch/state')
+  api.close()
+  assert.deepEqual(delays, [55_000, 25_000, 12_000, 7000])
+})
+
 test('operator client refuses outgoing, ambiguous, or agent-RPC paths before fetch', async () => {
   const api = new OperatorApi(token, async () => { assert.fail('unsafe route was contacted') })
   for (const path of [

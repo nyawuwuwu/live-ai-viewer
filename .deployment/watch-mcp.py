@@ -8,11 +8,12 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import AudioContent, ImageContent, TextContent, ToolAnnotations
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from live_ai_viewer.server.agent_proxy import valid_token
 from live_ai_viewer.server.private_state import assert_private_state_path
 
+ROOT = Path(__file__).resolve().parents[1]
 CLIENT = secrets.token_urlsafe(24)
 mcp = FastMCP(
     "live_companion", log_level="ERROR",

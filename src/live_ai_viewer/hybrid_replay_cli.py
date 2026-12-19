@@ -26,7 +26,11 @@ from .server.hybrid_arbitration import (
     DecisionScopeEnded,
     MockDecisionArbiter,
 )
-from .server.private_state import assert_local_state_location, assert_private_state_path
+from .server.private_state import (
+    assert_local_state_location,
+    assert_private_state_path,
+    create_private_directory,
+)
 
 _AgentResult = Literal["reply", "revoked", "timeout", "invalid"]
 _AGENT_RESULTS = ("reply", "revoked", "timeout", "invalid")
@@ -264,10 +268,12 @@ def hybrid_replay_from_args(args: argparse.Namespace) -> int:
             # Treat that as bad rehearsal rules without exposing operator input.
             raise ValueError("invalid rehearsal rules") from None
         with tempfile.TemporaryDirectory(prefix="live-ai-hybrid-") as workspace:
+            audit_dir = Path(workspace) / "private"
+            create_private_directory(audit_dir)
             result = asyncio.run(
                 _run(
                     fixture=fixture,
-                    db_path=Path(workspace) / "audit.sqlite",
+                    db_path=audit_dir / "audit.sqlite",
                     config=config,
                     rules=rules,
                     agent_position=args.simulate_agent_at,
@@ -287,5 +293,7 @@ def hybrid_replay_from_args(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, sqlite3.Error):
         print("replay-hybrid-mock: local rehearsal or private audit failed", file=sys.stderr)
         return 2
-    print(json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False))
+    # Legacy Windows pipe encodings cannot reliably carry UTF-8 JSON text.
+    escape = os.name == "nt" and not sys.stdout.isatty()
+    print(json.dumps(result, ensure_ascii=escape, sort_keys=True, allow_nan=False))
     return 0

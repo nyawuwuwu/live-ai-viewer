@@ -459,7 +459,13 @@ async def test_review_rejects_unsafe_sidecar_without_touching_it_or_execution(tm
     else:
         target.write_text("synthetic fixture")
         if case == "symlink":
-            sidecar.symlink_to(target)
+            try:
+                sidecar.symlink_to(target)
+            except OSError as exc:
+                if os.name == "nt" and exc.winerror == 1314:
+                    host.close()
+                    pytest.skip("Windows account lacks the privilege to create symlinks")
+                raise
         else:
             os.link(target, sidecar)
     existing = target.read_bytes()

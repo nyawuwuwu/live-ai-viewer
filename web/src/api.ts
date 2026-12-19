@@ -3,6 +3,14 @@ type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 export const OPERATOR_TOKEN_PATTERN = /^[A-Za-z0-9._~-]{32,256}$/
 const ROUTE = /^\/v1\/[a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)*$/
 const MAX_RESPONSE_BYTES = 3_000_000
+// Let the server report its own bounded model/CLI errors before the browser aborts.
+const WATCH_TIMEOUT_MS: Record<string, number> = {
+  '/v1/watch/sandbox/chat': 55_000,
+  '/v1/watch/llm/test': 55_000,
+  '/v1/watch/media/test': 25_000,
+  '/v1/watch/cli-models': 12_000,
+  '/v1/watch/stop': 20_000,
+}
 
 export class ApiError extends Error {
   readonly status: number
@@ -302,7 +310,7 @@ export class OperatorApi {
     const timer = globalThis.setTimeout(() => {
       timedOut = true
       controller.abort()
-    }, path === '/v1/watch/sandbox/chat' ? 55000 : path === '/v1/watch/stop' ? 20000 : 7000)
+    }, WATCH_TIMEOUT_MS[path] ?? 7000)
     try {
       const headers: Record<string, string> = {
         Accept: 'application/json',

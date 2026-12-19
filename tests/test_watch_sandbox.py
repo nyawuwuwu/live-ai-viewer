@@ -1,4 +1,5 @@
 """Exercise desktop routes through the operator boundary using only synthetic data."""
+import asyncio
 import json
 import time
 import tomllib
@@ -157,6 +158,35 @@ async def test_review(desk, monkeypatch, payload, change, expected):
     assert result["decision"]["action"] == expected
     assert bool(result["warnings"]) == (expected != "gift")
     assert not desktop.watch.outputs.path.exists() and not desktop.watch.replies
+
+
+async def test_media_update_protects_secrets_and_cancels_late_transcripts(desk, monkeypatch):
+    client, desktop = desk
+    w = desktop.watch
+    await w.start({"source": "share"})
+    url = "/v1/watch/media"
+    saved = await client.post(url, json={"audio_mode": "api", "audio_api_key": "test-key-1234"})
+    assert saved.status_code == 200
+    denied = await client.post(url, json={"audio_api_provider": "gemini_native"})
+    assert denied.status_code == 409 and "audio_api_origin_changed" in denied.text
+    assert "test-key-1234" not in denied.text
+    started = asyncio.Event()
+
+    async def late(*args):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return "ok", "late"
+
+    monkeypatch.setattr(watch_module, "transcribe_audio", late)
+    w.wav = "old"
+    task = w._audio_api_task = asyncio.create_task(w._run_audio_api(w.ident, b"", w.media.get()))
+    await asyncio.wait_for(started.wait(), 1)
+    assert (await client.post(url, json={"audio_mode": "off"})).status_code == 200
+    await asyncio.wait_for(task, 1)
+    assert not w.speech and not w.wav and w.audio_api_status == "idle" and not w.version
+    await w.stop()
 
 
 async def test_stats_and_last_session(desk):

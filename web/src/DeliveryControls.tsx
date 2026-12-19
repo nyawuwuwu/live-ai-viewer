@@ -8,6 +8,7 @@ export type Outputs = {
   daily: number;
   used: number;
   revision: number;
+  budget_unavailable?: boolean;
   scanned: boolean;
   menu: { name: string; unit: number; single_only?: boolean }[];
   all_menu?: { name: string; unit: number; single_only?: boolean }[];
@@ -121,7 +122,8 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
   const giftOn = o?.gift ?? false;
 
   const pageReady = Boolean(info?.can_write && !reason);
-  const budgetReason = limitsDirty ? '请先保存修改后的送礼上限。'
+  const budgetReason = o?.budget_unavailable ? '电池账本暂时无法读取，已停用送礼。恢复后需要手动开启。'
+    : limitsDirty ? '请先保存修改后的送礼上限。'
     : !o ? '' : !o.once || !o.daily ? '送礼需先填写并保存两项大于 0 元的上限。'
     : o.used >= o.daily ? '今日送礼额度已用完。' : '';
 
@@ -208,7 +210,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
     setWlBusy(true);
     setGiftError('');
     try {
-      await api.post('/v1/watch/gift-whitelist', { id: info.id, names });
+      await api.post('/v1/watch/gift-whitelist', { id: info.id, revision: info.outputs.revision, names });
     } catch (err) {
       setGiftError(toErrorMessage(err));
     }
@@ -223,6 +225,10 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
 
   function toggleWhitelistItem(name: string): void {
     const current = o?.whitelist ?? [];
+    if (current.length === 1 && current[0] === name) {
+      setGiftError('取消最后一种礼物会解除限制。要允许全部，请点「全部允许」。要禁止送礼，请关闭送礼开关。');
+      return;
+    }
     const next = current.includes(name)
       ? current.filter((item) => item !== name)
       : [...current, name];
@@ -369,11 +375,11 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
             </div>
           ) : (
             <>
-              <div className="muted">点击礼物标签可勾选或取消白名单（空选表示全部允许）：</div>
+              <div className="muted">首次点击只允许该礼物。之后可增减白名单，点「全部允许」才会解除限制。</div>
               <div className="actions">
                 {(o.all_menu ?? o.menu).map((item, idx) => {
                   const wl = o.whitelist ?? [];
-                  const selected = wl.length === 0 || wl.includes(item.name);
+                  const selected = wl.includes(item.name);
                   return (
                     <button
                       type="button"
@@ -421,6 +427,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
         </details>
       ) : null}
 
+      {!o?.budget_unavailable && <>
       <form
         noValidate
         onSubmit={(e) => {
@@ -491,6 +498,7 @@ export default function DeliveryControls({ api, info, refresh, reason, budgetOnl
           ? `今日已用（含待核对） ${formatYuan(o.used)} / ${formatYuan(o.daily)}（${o.day ? `${o.day}，` : ''}按北京时间重置）`
           : '今日已用（含待核对） 开始观看后显示（按北京时间重置）'}
       </p>
+      </>}
     </section>
   );
 }

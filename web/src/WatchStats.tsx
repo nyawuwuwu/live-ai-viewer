@@ -12,7 +12,7 @@ type Stats = {
   reply_counts: Record<Delivery|'total',number>
   runner:{kind:string,phase:string}, agent_age:number|null
   replies:{time:string,text:string,delivery:Delivery}[]
-  outputs:{day:string, used:number, daily:number, once:number, chat:boolean, gift:boolean,
+  outputs:{day:string, used:number, daily:number, once:number, chat:boolean, gift:boolean, budget_unavailable?:boolean,
     whitelist:string[], gift_history:{time:string,name:string,quantity:number,total:number,delivery:Delivery}[]}
 }
 function duration(seconds:number) {
@@ -27,7 +27,7 @@ function summary(s: Stats) {
     '内容更新 ' + s.version + ' 次，语音转写 ' + s.speech_count + ' 条',
     '回复 ' + s.reply_counts.total + ' 条 · ' + states.map(k => delivery[k]+' '+s.reply_counts[k]).join(' / '),
     '本场占用 ' + s.session_batteries + ' 电池（含待核对）',
-    '当日已用 ' + s.outputs.used + ' / ' + s.outputs.daily + ' 电池',
+    s.outputs.budget_unavailable ? '当日电池账本暂不可用' : '当日已用 ' + s.outputs.used + ' / ' + s.outputs.daily + ' 电池',
   ].join('\n')
 }
 
@@ -64,11 +64,11 @@ export default function WatchStats({api}:{api:OperatorApi}) {
         <div><small>内容更新 / 最近帧差</small><strong>{stats.version} 次 / {stats.last_diff ?? '—'}</strong></div>
         <div><small>语音转写 / 近期弹幕</small><strong>{stats.speech_count} / {stats.line_count} 条</strong></div>
       </div>}
-      <div className="budget-line">
+      {out.budget_unavailable ? <p role="alert">电池账本暂不可用，本场占用 {stats.session_batteries} 电池。</p> : <div className="budget-line">
         <strong>今日电池 {out.used} / {out.daily}</strong>
         <progress aria-label="今日电池使用进度" max={Math.max(1,out.daily)} value={out.used} />
         <span>剩余 {Math.max(0,out.daily-out.used)} · 本场占用 {stats.session_batteries}</span>
-      </div>
+      </div>}
       <p className="muted">含待核对金额，按北京时间每日重置。已提交表示已操作网页，到账结果以平台为准。</p>
       {hasSession && <>
         <div className="actions">

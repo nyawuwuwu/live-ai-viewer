@@ -31,7 +31,6 @@ class Delivery:
         self.chat_recent: deque[tuple[float, str]] = deque(maxlen=40)
         self.last_gift_version = 0
         self.revision = 0
-        self.used = set()
 
     def disable(self):
         self.chat = self.gift = False
@@ -45,7 +44,6 @@ class Delivery:
         self.notice = ""
         self.chat_recent.clear()
         self.last_gift_version = 0
-        self.used.clear()
 
     def set_whitelist(self, names: list[str]) -> list[str]:
         if not isinstance(names, list) or len(names) > 32:
@@ -90,13 +88,18 @@ class Delivery:
                     raise ValueError
                 assert_private_state_path(entry, directory=False)
         conn = sqlite3.connect(self.path, timeout=1, isolation_level=None)
-        conn.executescript("""
-          CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY, once_cap INTEGER NOT NULL,
-            daily_cap INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS reservations (
-            id TEXT PRIMARY KEY, day TEXT NOT NULL, gift TEXT NOT NULL,
-            quantity INTEGER NOT NULL, unit INTEGER NOT NULL, status TEXT NOT NULL);
-        """)
+        try:
+            conn.executescript("""
+              CREATE TABLE IF NOT EXISTS limits (id INTEGER PRIMARY KEY, once_cap INTEGER NOT NULL,
+                daily_cap INTEGER NOT NULL);
+              CREATE TABLE IF NOT EXISTS reservations (
+                id TEXT PRIMARY KEY, day TEXT NOT NULL, gift TEXT NOT NULL,
+                quantity INTEGER NOT NULL, unit INTEGER NOT NULL, status TEXT NOT NULL);
+              CREATE INDEX IF NOT EXISTS reservations_day ON reservations(day);
+            """)
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
 
     def caps(self, db, today):
@@ -105,6 +108,9 @@ class Delivery:
             "SELECT COALESCE(SUM(quantity*unit),0) FROM reservations WHERE day=? AND status!='blocked'",
             (today,),
         ).fetchone()[0]
+        if (not all(type(n) is int for n in (once, daily, used))
+                or not 0 <= once <= daily <= 2**31 - 1 or used < 0):
+            raise sqlite3.DataError("invalid budget state")
         return {"once": once, "daily": daily, "used": used, "day": today}
 
     def settings(self):
@@ -148,12 +154,19 @@ class Delivery:
         return ticket
 
     def settle(self, ticket, status):
+        if status not in ("blocked", "submitted", "unknown"):
+            raise ValueError("invalid receipt")
         with closing(self.db()) as db:
-            db.execute("UPDATE reservations SET status=? WHERE id=? AND status='pending'",
-                       (status, ticket))
+            changed = db.execute(
+                "UPDATE reservations SET status=? WHERE id=? AND status='pending'",
+                (status, ticket),
+            ).rowcount
+            if changed != 1:
+                raise sqlite3.DataError("reservation not pending")
 
-    def options(self):
-        caps = self.settings()
+    def options(self, caps=None):
+        if caps is None:
+            caps = self.settings()
         return {
             "chat": self.chat,
             "gift": self.gift,

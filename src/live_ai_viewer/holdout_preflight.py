@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 from collections import Counter
@@ -142,19 +143,24 @@ def _declared_route(row: _Witness) -> tuple[str, str | None]:
 
 
 def _fixture_path(value: str) -> Path:
-    if (
-        not value
-        or not value.isprintable()
-        or value.startswith("//")
-        or ":" in value
-        or "\\" in value
-    ):
+    if not value or not value.isprintable() or value.replace("\\", "/").startswith("//"):
+        raise ValueError("ordinary local fixture file required")
+    if os.name == "nt":
+        # Accept a local drive prefix, never a drive-relative path or named stream.
+        rest = value[2:] if re.match(r"^[a-zA-Z]:[\\/]", value) else value
+        if ":" in rest or "?" in rest:
+            raise ValueError("ordinary local fixture file required")
+    elif ":" in value or "\\" in value:
         raise ValueError("ordinary local fixture file required")
     path = Path(value)
     if any(
         part.split(".", 1)[0].rstrip().upper() in _RESERVED_LOCATORS for part in path.parts
     ):
         raise ValueError("ordinary local fixture file required")
+    if os.name == "nt":
+        from .server.private_state import assert_local_state_location
+
+        assert_local_state_location(path)
     return path
 
 

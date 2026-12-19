@@ -296,8 +296,14 @@ export default function WatchMediaSettings({
       setMessage('设置已保存并实时生效。');
     } catch (issue) {
       setError(
-        issue instanceof ApiError && issue.status === 400
-          ? '参数格式或模型名称不符合要求（不能以 - 开头或含空格），请核对后重试。'
+        issue instanceof ApiError && issue.code === 'llm_api_origin_changed'
+          ? '主对话服务地址已变更。请填写新地址的密钥，或先清除已保存的主对话密钥。'
+          : issue instanceof ApiError && issue.code === 'audio_api_origin_changed'
+          ? '听声服务地址已变更。请填写新地址的密钥，或先清除已保存的听声密钥。'
+          : issue instanceof ApiError && issue.code === 'media_storage_unavailable'
+          ? '无法写入本机设置，请检查私有数据目录权限和磁盘空间。'
+          : issue instanceof ApiError && issue.status === 400
+          ? '请检查模型名称和服务地址。地址不能包含账号、密码、查询参数或片段。'
           : '保存失败，请检查工作台连接。',
       );
     } finally {
@@ -547,7 +553,7 @@ export default function WatchMediaSettings({
                   value={draft.llm_api_key}
                   placeholder={
                     saved.llm_api_has_key
-                      ? `已保存（${saved.llm_api_key_hint}），留空保留原密钥`
+                      ? `已保存（${saved.llm_api_key_hint}），同一服务留空保留`
                       : '输入密钥（仅存本机私有配置；本机回环地址可留空）'
                   }
                   onChange={(e) => updateDraft({ llm_api_key: e.target.value })}
@@ -821,7 +827,7 @@ export default function WatchMediaSettings({
                       value={draft.audio_api_key}
                       placeholder={
                         saved.audio_api_has_key
-                          ? `已保存（${saved.audio_api_key_hint}），留空保留原密钥`
+                          ? `已保存（${saved.audio_api_key_hint}），同一服务留空保留`
                           : '输入密钥（仅存本机私有配置，不回传）'
                       }
                       onChange={(e) => updateDraft({ audio_api_key: e.target.value })}

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -285,16 +286,21 @@ async def _record(
 async def _audit(
     proposals: list[MessageProposal | SilenceProposal], root: Path | None
 ) -> tuple[tuple[ActionExecutionRecord, ...], str | None]:
+    from .server.private_state import create_private_directory
+
     if not proposals:
         return (), None
     if root is None:
         with tempfile.TemporaryDirectory(prefix="viewer-local-proposal-") as directory:
-            checked = _audit_root(directory)
+            child = Path(directory) / "private"
+            create_private_directory(child)
+            checked = _audit_root(child)
             return await _record(proposals, checked / "audit.sqlite"), None
     # Check again just before the first mutation after inference. The existing
     # root and prior audits are not edited; a failure cleans only our temp child.
     checked = _audit_root(root)
-    run_dir = Path(tempfile.mkdtemp(prefix="local-proposal-", dir=checked))
+    run_dir = checked / ("local-proposal-" + secrets.token_hex(8))
+    create_private_directory(run_dir)
     target = run_dir / "audit.sqlite"
     try:
         child = _audit_root(run_dir)

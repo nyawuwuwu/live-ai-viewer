@@ -10,6 +10,8 @@ from live_ai_viewer.server.watch_api_runner import (
     ApiMemoryStore,
     call_llm_api,
     parse_decision,
+)
+from live_ai_viewer.server.watch_api_runner import (
     test_llm_api as probe_llm_api,
 )
 from live_ai_viewer.server.watch_media import (

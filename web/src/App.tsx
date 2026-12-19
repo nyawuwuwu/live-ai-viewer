@@ -297,6 +297,7 @@ export default function App() {
           )}
           {desktop && <div hidden={tab !== 'watch' && tab !== 'safety'}>
             <WatchDesk api={api} paused={status.safety.paused} budgetOnly={tab === 'safety'}
+              visible={tab === 'watch' || tab === 'safety'}
               onWatch={() => navigate('watch')} onSettings={() => navigate('perception')}
               onIntegrations={() => navigate('integrations')}
               onRefresh={() => refresh.current()} />

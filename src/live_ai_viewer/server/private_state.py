@@ -1,4 +1,4 @@
-"""Read-only verification of the Windows ACL protecting local operator state."""
+"""Verify private local state and create new private directories without changing existing ACLs."""
 
 from __future__ import annotations
 
@@ -206,3 +206,32 @@ def assert_private_state_path(
     raise PrivateStateError(
         "private Windows state could not be verified; use a current-user local data directory"
     )
+
+
+def create_private_directory(path: Path) -> None:
+    """Exclusively create a new directory. Never repair an existing object."""
+    if not _IS_WINDOWS:
+        path.mkdir(mode=0o700)
+        return
+    assert_local_state_location(path)
+    try:
+        import ntsecuritycon
+        import pywintypes
+        import win32api
+        import win32file
+        import win32security
+
+        with _closed_handle(win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), ntsecuritycon.TOKEN_QUERY,
+        )) as token:
+            user = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+            sid = win32security.ConvertSidToStringSid(user)
+        attrs = pywintypes.SECURITY_ATTRIBUTES()
+        attrs.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})",
+            win32security.SDDL_REVISION_1,
+        )
+        win32file.CreateDirectory(str(path.absolute()), attrs)
+    except Exception:
+        raise PrivateStateError("private directory creation failed") from None
+    assert_private_state_path(path, directory=True, creates_subdirectories=True)

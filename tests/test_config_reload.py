@@ -134,7 +134,7 @@ def test_valid_single_crlf_document_and_repeated_payload_byte_digest(selected, m
         ("blocked_patterns: !!seq [example]", "yaml_complexity"),
         ("blocked_patterns: " + "[" * 20 + "x" + "]" * 20, "yaml_complexity"),
         ("blocked_patterns: [ " + "x," * 4500 + "]", "yaml_complexity"),
-        ("#" + "x" * (64 * 1024), "yaml_size"),
+        pytest.param("#" + "x" * (64 * 1024), "yaml_size", id="oversize-yaml"),
         ("execution_mode: live", "live_not_supported"),
     ],
 )

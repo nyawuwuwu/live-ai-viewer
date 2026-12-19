@@ -11,6 +11,7 @@ from pathlib import Path
 
 if sys.platform == "win32":
     import msvcrt
+
     import win32api
     import win32con
     import win32event

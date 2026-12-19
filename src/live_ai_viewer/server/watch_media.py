@@ -1,6 +1,7 @@
 """Desktop watch media settings, frame-diff & WAV helpers, and external audio API client."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import math
@@ -56,10 +57,14 @@ _TRANSCRIBE_PROMPT = (
 )
 
 
+class KeyDestinationChanged(ValueError):
+    """An existing secret must not follow a change of service origin."""
+
+
 def mask_key(key: str) -> str:
     if not key:
         return ""
-    if len(key) <= 6:
+    if len(key) <= 8:
         return "***"
     return f"{key[:3]}***{key[-4:]}"
 
@@ -71,11 +76,9 @@ def _valid_int(value: object, lo: int, hi: int) -> int:
 
 
 def _valid_float(value: object, lo: float, hi: float) -> float:
-    if type(value) not in (int, float) or not math.isfinite(float(value)):
+    if type(value) not in (int, float) or not lo <= value <= hi:
         raise ValueError("invalid float setting")
     num = float(value)
-    if not lo <= num <= hi:
-        raise ValueError("float setting out of range")
     return round(num, 4)
 
 
@@ -90,9 +93,26 @@ def _valid_url(value: object) -> str:
     if len(trimmed) > 512 or any(ch.isspace() for ch in trimmed):
         raise ValueError("invalid url")
     parsed = urlsplit(trimmed)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
+            or parsed.port == 0 or parsed.username is not None
+            or any(c in trimmed for c in ("?", "#", "\\"))):
         raise ValueError("invalid url")
+    trimmed.encode("utf-8")
     return trimmed.rstrip("/")
+
+
+def api_base(provider: str, base_url: str) -> str:
+    return base_url.strip().rstrip("/") or {
+        "gemini_native": _DEFAULT_GEMINI_BASE,
+        "anthropic_messages": _DEFAULT_ANTHROPIC_BASE,
+        "deepseek_asr": _DEFAULT_DEEPSEEK_BASE,
+    }.get(provider, _DEFAULT_OPENAI_BASE)
+
+
+def _origin(settings: MediaSettings, prefix: str):
+    url = api_base(getattr(settings, prefix + "_provider"), getattr(settings, prefix + "_base_url"))
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
 def _valid_single_line(value: object, limit: int) -> str:
@@ -101,6 +121,7 @@ def _valid_single_line(value: object, limit: int) -> str:
     if any(ord(ch) < 32 for ch in value):
         raise ValueError("invalid text")
     trimmed = value.strip()
+    trimmed.encode("utf-8")
     if len(trimmed) > limit:
         raise ValueError("invalid text")
     return trimmed
@@ -233,15 +254,18 @@ class MediaSettings:
 def llm_api_configured(settings: MediaSettings) -> bool:
     if not settings.llm_api_model.strip():
         return False
-    base = settings.llm_api_base_url.strip().rstrip("/")
-    if not base:
-        if settings.llm_api_provider == "gemini_native":
-            base = _DEFAULT_GEMINI_BASE
-        elif settings.llm_api_provider == "anthropic_messages":
-            base = _DEFAULT_ANTHROPIC_BASE
-        else:
-            base = _DEFAULT_OPENAI_BASE
+    base = api_base(settings.llm_api_provider, settings.llm_api_base_url)
     return bool(settings.llm_api_key.strip()) or _is_loopback_url(base)
+
+
+def audio_api_configured(settings: MediaSettings) -> bool:
+    provider = settings.audio_api_provider
+    if provider != "deepseek_asr" and not settings.audio_api_model.strip():
+        return False
+    return bool(settings.audio_api_key.strip()) or (
+        provider not in {"gemini_native", "deepseek_asr"}
+        and _is_loopback_url(api_base(provider, settings.audio_api_base_url))
+    )
 
 
 _SETTING_FIELDS = frozenset(MediaSettings.__dataclass_fields__)
@@ -278,7 +302,7 @@ class MediaSettingsStore:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
+        except (OSError, ValueError, RecursionError):
             return
         if not isinstance(raw, dict):
             return
@@ -289,18 +313,22 @@ class MediaSettingsStore:
         except (TypeError, ValueError):
             return
 
-    def _save_locked(self) -> None:
-        if not self._can_access_disk(create=True):
+    def _save_locked(self, updated: MediaSettings) -> None:
+        if not self.path.parent.exists() and not self.path.parent.parent.exists():
+            # Embedded/in-memory workbenches do not have a runtime directory.
             return
+        if not self._can_access_disk(create=True):
+            raise OSError("media settings storage unavailable")
         temp = self.path.parent / f"watch-media-{secrets.token_hex(8)}.new"
         try:
             with temp.open("x", encoding="utf-8") as handle:
-                json.dump(asdict(self._memory), handle, ensure_ascii=True, separators=(",", ":"))
+                json.dump(asdict(updated), handle, ensure_ascii=True, separators=(",", ":"))
+            assert_private_state_path(temp, directory=False)
             temp.replace(self.path)
-            assert_private_state_path(self.path, directory=False)
         except (PrivateStateError, OSError, ValueError):
             with suppress(OSError):
                 temp.unlink(missing_ok=True)
+            raise OSError("media settings storage unavailable") from None
 
     def get(self) -> MediaSettings:
         with self._lock:
@@ -323,6 +351,8 @@ class MediaSettingsStore:
         with self._lock:
             if not self._loaded:
                 self._load_locked()
+                if not self._loaded and self.path.exists():
+                    raise OSError("cannot replace unreadable media settings")
             current = asdict(self._memory)
             for key, value in patch.items():
                 if key in {"clear_audio_api_key", "clear_llm_api_key"}:
@@ -339,9 +369,14 @@ class MediaSettingsStore:
             if clear_llm_key:
                 current["llm_api_key"] = ""
             validated = MediaSettings(**current).validate()
+            for prefix in ("llm_api", "audio_api"):
+                key = prefix + "_key"
+                if (getattr(validated, key) and not patch.get(key, "").strip()
+                        and _origin(self._memory, prefix) != _origin(validated, prefix)):
+                    raise KeyDestinationChanged(prefix)
+            self._save_locked(validated)
             self._memory = validated
             self._loaded = True
-            self._save_locked()
             return replace(validated)
 
 
@@ -435,6 +470,37 @@ def _is_loopback_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
 
 
+async def post_model(client: httpx.AsyncClient, url: str, *, seconds: int, **kwargs) -> httpx.Response:
+    """Bound elapsed time and decoded bytes even for a slow streaming provider."""
+    async with asyncio.timeout(seconds):
+        async with client.stream("POST", url, follow_redirects=False, **kwargs) as response:
+            if response.status_code != 200:
+                return httpx.Response(response.status_code)
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > 1_048_576:
+                    raise ValueError("model response exceeds limit")
+                data.extend(chunk)
+            return httpx.Response(
+                200, content=bytes(data),
+                headers={"content-type": response.headers.get("content-type", "")},
+            )
+
+
+def checked_output(text: str, settings: MediaSettings) -> str:
+    text.encode("utf-8")
+    if any(key and key in text for key in (settings.audio_api_key, settings.llm_api_key)):
+        raise ValueError("sensitive model output")
+    return text
+
+
+def _transcript_payload(response: httpx.Response) -> str:
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise ValueError("invalid transcription response")
+    return payload["text"]
+
+
 def _extract_chat_content(payload: object) -> str:
     if not isinstance(payload, dict):
         return ""
@@ -505,8 +571,14 @@ async def transcribe_local_audio(wav_bytes: bytes, settings: MediaSettings) -> t
     backend = get_local_transcriber(settings.local_asr_engine)
     if backend is None:
         return "local_unavailable", ""
-    status, raw_text = await backend.transcribe(wav_bytes, settings)
-    cleaned = clean_transcript(raw_text)
+    try:
+        async with asyncio.timeout(20):
+            status, raw_text = await backend.transcribe(wav_bytes, settings)
+        cleaned = clean_transcript(checked_output(raw_text, settings))
+    except TimeoutError:
+        return "timeout", ""
+    except Exception:
+        return "http_error", ""
     if status == "ok" and not cleaned:
         return "empty", ""
     return status, cleaned
@@ -521,18 +593,9 @@ async def transcribe_audio(
     """Transcribe a WAV clip using the configured external audio API."""
     model = settings.audio_api_model.strip()
     provider = settings.audio_api_provider
-    base = settings.audio_api_base_url.strip().rstrip("/")
-    if not base:
-        if provider == "gemini_native":
-            base = _DEFAULT_GEMINI_BASE
-        elif provider == "deepseek_asr":
-            base = _DEFAULT_DEEPSEEK_BASE
-        else:
-            base = _DEFAULT_OPENAI_BASE
+    base = api_base(provider, settings.audio_api_base_url)
     key = settings.audio_api_key.strip()
-    if provider != "deepseek_asr" and not model:
-        return "config_incomplete", ""
-    if not key and (provider in {"gemini_native", "deepseek_asr"} or not _is_loopback_url(base)):
+    if not audio_api_configured(settings):
         return "config_incomplete", ""
 
     instruction = settings.audio_api_prompt.strip() or _TRANSCRIBE_PROMPT
@@ -546,8 +609,8 @@ async def transcribe_audio(
                 data["language"] = settings.audio_api_language
             if settings.audio_api_prompt:
                 data["prompt"] = settings.audio_api_prompt
-            response = await active_client.post(
-                f"{base}/audio/transcriptions",
+            response = await post_model(
+                active_client, f"{base}/audio/transcriptions", seconds=20,
                 headers=headers,
                 data=data,
                 files={"file": ("clip.wav", wav_bytes, "audio/wav")},
@@ -558,14 +621,14 @@ async def transcribe_audio(
                 return "http_error", ""
             ctype = response.headers.get("content-type", "").lower()
             if "json" in ctype:
-                raw_text = str(response.json().get("text", ""))
+                raw_text = _transcript_payload(response)
             else:
                 raw_text = response.text
         elif provider == "deepseek_asr":
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             endpoint = base if base.endswith("/tools/asr") else f"{base}/tools/asr"
-            response = await active_client.post(
-                endpoint,
+            response = await post_model(
+                active_client, endpoint, seconds=20,
                 headers=headers,
                 files={"file": ("clip.wav", wav_bytes, "audio/wav")},
             )
@@ -573,7 +636,7 @@ async def transcribe_audio(
                 return "auth_error", ""
             if response.status_code != 200:
                 return "http_error", ""
-            raw_text = str(response.json().get("text", ""))
+            raw_text = _transcript_payload(response)
         elif provider == "openai_audio_chat":
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             b64 = base64.b64encode(wav_bytes).decode("ascii")
@@ -590,8 +653,8 @@ async def transcribe_audio(
                 ],
                 "temperature": 0,
             }
-            response = await active_client.post(
-                f"{base}/chat/completions",
+            response = await post_model(
+                active_client, f"{base}/chat/completions", seconds=20,
                 headers=headers,
                 json=body,
             )
@@ -612,8 +675,8 @@ async def transcribe_audio(
                     }
                 ]
             }
-            response = await active_client.post(
-                f"{base}/v1beta/models/{quote(model, safe='')}:generateContent",
+            response = await post_model(
+                active_client, f"{base}/v1beta/models/{quote(model, safe='')}:generateContent", seconds=20,
                 headers={"x-goog-api-key": key},
                 json=body,
             )
@@ -624,9 +687,10 @@ async def transcribe_audio(
             raw_text = _extract_gemini_content(response.json())
         else:
             return "config_incomplete", ""
-    except httpx.TimeoutException:
+        checked_output(raw_text, settings)
+    except (httpx.TimeoutException, TimeoutError):
         return "timeout", ""
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, RecursionError):
         return "http_error", ""
     finally:
         if own_client:

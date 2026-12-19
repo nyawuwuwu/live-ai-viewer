@@ -19,9 +19,9 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1) {
     const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
     const extractUnit = (root) => {
       const panelPrices = [...root.querySelectorAll('.panel-price,.gift-price')].filter(visible)
-      for (const el of panelPrices) {
-        const m = (el.innerText || '').trim().match(/^([1-9]\d{0,7})\s*电池$/)
-        if (m) return Number(m[1])
+      if (panelPrices.length) {
+        const prices = panelPrices.map(el => (el.innerText || '').trim().match(/^([1-9]\d{0,7})\s*电池$/)?.[1])
+        return prices[0] && prices.every(price => price === prices[0]) ? Number(prices[0]) : null
       }
       const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7})\s*电池/g)].map(m => Number(m[1]))
       if (!matches.length) return null
@@ -44,9 +44,9 @@ async function quote(target, expected, commit, targetUrl, tileIndex = -1) {
       if (button.matches(':disabled,[disabled],.disabled,[aria-disabled=true]')) return null
       const rect = button.getBoundingClientRect()
       const onTop = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
-      if (!onTop || (!button.contains(onTop) && !onTop.contains(button))) return null
+      if (!onTop || !button.contains(onTop)) return null
       if (commit) {
-        if (Date.now() > expected.deadline) return null
+        if (Date.now() >= expected.deadline) return null
         button.click()
       }
       return { name, unit, supportsQty }
@@ -120,7 +120,8 @@ export async function scan(target, active, mousePage = target) {
 export async function deliver(target, action, current, offers, mousePage = target) {
   const url = target.url()
   let attempted = false
-  const allowed = () => current() && Date.now() < action.deadline && url === target.url()
+  const allowed = () => current() && Number.isSafeInteger(action.deadline) &&
+    Date.now() < action.deadline && url === target.url()
   if (!allowed()) return 'blocked'
   try {
     if (action.kind === 'chat') {
@@ -147,12 +148,16 @@ export async function deliver(target, action, current, offers, mousePage = targe
         if (!allowed()) return 'blocked'
         attempted = true
         const clicked = await send.evaluate((button, expected)=>{
+          const editors = [...document.querySelectorAll('textarea')].filter(el =>
+            el.closest(expected.areas) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
+          if (editors.length !== 1 || editors[0].disabled || editors[0].readOnly ||
+              editors[0].value !== expected.text) return false
           if(location.href !== expected.url || Date.now() >= expected.deadline ||
              button.matches(':disabled,[disabled],.disabled,[aria-disabled=true]') ||
              (!button.classList.contains('send-btn-wrapper') && button.innerText.trim() !== '发送')) return false
           button.click()
           return true
-        }, {url, deadline:action.deadline}, {timeout:800})
+        }, {url, deadline:action.deadline, text:action.text, areas:chatAreas}, {timeout:800})
         if (!clicked) return 'blocked'
         await wait(450)
         const toastErr = await hasErrorToast(target)

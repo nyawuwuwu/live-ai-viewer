@@ -234,6 +234,17 @@ try {
   assert.equal(state.chatMessages.length, 0);
   assert.equal(state.giftSubmissions.length, 0);
 
+  // A page update during the readiness check must not send or erase other text.
+  await page.locator('.chat-input-ctnr textarea').evaluate(el => {
+    el.addEventListener('input', () => setTimeout(() => { el.value = '已被替换'; }, 30), {once: true});
+  });
+  assert.equal(await deliver(page, {
+    kind: 'chat', text: '原始弹幕', deadline: Date.now() + 5000,
+  }, () => true, offers), 'blocked');
+  assert.equal((await getState()).chatClicks, 0);
+  assert.equal(await page.locator('.chat-input-ctnr textarea').inputValue(), '已被替换');
+  await page.locator('.chat-input-ctnr textarea').fill('');
+
   const chatResult = await deliver(
     page,
     { kind: 'chat', text: '合成弹幕测试', deadline: Date.now() + 5000 },
@@ -264,6 +275,17 @@ try {
     { name: '辣条', unit: 10, quantity: 3, total: 30, index: 1 },
   ]);
 
+  await page.locator('.gift-card').evaluate(card => {
+    const price = document.createElement('div');
+    price.className = 'panel-price';
+    price.textContent = '25 电池';
+    card.appendChild(price);
+  });
+  assert.equal(await deliver(page, {
+    kind: 'gift', name: '辣条', unit: 10, quantity: 1, deadline: Date.now() + 5000,
+  }, () => true, offers), 'blocked');
+  assert.equal((await getState()).giftClicks, 1);
+  await page.locator('.gift-card .panel-price').evaluate(el => el.remove());
   await page.evaluate(() => window.__updateGift(1, { unit: 25 }));
   await page.mouse.move(0, 0);
 
@@ -388,7 +410,7 @@ try {
       video.src = url;
       video.muted = false;
       video.volume = 1;
-      await video.play();
+      video.loop = true;
       const ctx = new AudioContext({ sampleRate: 16000 });
       const src = ctx.createMediaElementSource(video);
       const proc = ctx.createScriptProcessor(4096, 1, 1);
@@ -402,8 +424,17 @@ try {
       src.connect(proc);
       proc.connect(gain);
       gain.connect(ctx.destination);
-      await new Promise((r) => setTimeout(r, 600));
-      return { peak, state: ctx.state };
+      await ctx.resume();
+      await video.play();
+      const deadline = performance.now() + 5000;
+      while (peak <= 0.1 && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      const state = ctx.state;
+      video.pause();
+      await ctx.close();
+      URL.revokeObjectURL(url);
+      return { peak, state };
     });
     assert.equal(captured.state, 'running');
     assert.ok(captured.peak > 0.1, `expected non-zero silent PCM peak, got ${captured.peak}`);

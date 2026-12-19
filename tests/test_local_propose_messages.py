@@ -17,6 +17,7 @@ from live_ai_viewer.cli import main
 from live_ai_viewer.core.events import AsrTranscriptEvent, VisionFrameEvent
 from live_ai_viewer.perception.base import PerceptionPayload
 from live_ai_viewer.safety.ledger import SQLiteLedger
+from live_ai_viewer.server.private_state import create_private_directory
 
 _MODEL = "test-local-messages-model"
 _PRIVATE = "synthetic-value-not-for-output"
@@ -73,7 +74,12 @@ def _serve(responses) -> Iterator[tuple[str, list]]:
             assert not thread.is_alive()
 
 
-def _fixture_loaders(monkeypatch):
+def _fixture_loaders(monkeypatch, tmp_path):
+    # Stub model loaders only. Exercise the real fixed-drive file checks.
+    monkeypatch.chdir(tmp_path)
+    for name in ("fixture-on-device.onnx", "fixture-voice-asset.int8.onnx", "fixture-tokens.txt"):
+        (tmp_path / name).touch()
+
     class TranscriptFixture(_ASR):
         def transcribe(self, pcm_s16le, *, sample_rate):
             assert len(pcm_s16le) > 64000 and sample_rate == 16000
@@ -144,12 +150,12 @@ def _inspect_wire(item, media):
 def test_existing_cli_synthetic_audio_to_scoped_messages_and_sqlite(
     tmp_path, monkeypatch, capsys, proposal,
 ):
-    _fixture_loaders(monkeypatch)
+    _fixture_loaders(monkeypatch, tmp_path)
     monkeypatch.setenv("ANTHROPIC_API_KEY", _PRIVATE)
     monkeypatch.setenv("LIVE_AI_VIEWER_LLM_API_KEY", _PRIVATE)
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
     private = tmp_path / "audit"
-    private.mkdir(mode=0o700)
+    create_private_directory(private)
     media = _recording(tmp_path / "private-synthetic-recording.wav")
     with _serve([(200, _packet(proposal))]) as (endpoint, seen):
         assert main(_args(media, endpoint, private)) == 0
@@ -188,10 +194,10 @@ def test_existing_cli_synthetic_audio_to_scoped_messages_and_sqlite(
 def test_late_failure_disposes_entire_batch_and_never_writes_an_audit(
     tmp_path, monkeypatch, capsys, late, code,
 ):
-    _fixture_loaders(monkeypatch)
+    _fixture_loaders(monkeypatch, tmp_path)
     media = _recording(tmp_path / "private-synthetic-recording.wav", clips=2)
     private = tmp_path / "audit"
-    private.mkdir(mode=0o700)
+    create_private_directory(private)
     prior = private / "earlier-file"
     prior.write_bytes(b"already present")
     with _serve([(200, _packet()), (200, late)]) as (endpoint, seen):
@@ -237,10 +243,10 @@ def test_all_observations_are_validated_before_the_first_post(tmp_path, monkeypa
     monkeypatch.setattr(implementation, "_capture", capture)
     monkeypatch.setattr(implementation, "_messages_proposal", no_post)
     private = tmp_path / "audit"
-    private.mkdir(mode=0o700)
+    create_private_directory(private)
     with pytest.raises(implementation.LocalProposalError):
         asyncio.run(implementation.run_local_proposal(
-            "synthetic.wav", endpoint="http://127.0.0.1:1/v1", model=_MODEL,
+            _recording(tmp_path / "synthetic.wav"), endpoint="http://127.0.0.1:1/v1", model=_MODEL,
             allow_local_model=True, protocol="anthropic_messages", vad=_VAD(),
             asr=implementation.SenseVoiceASR(_ASR()), audit_dir=private,
         ))
@@ -320,12 +326,12 @@ def test_messages_reject_blank_or_modifier_only_actual_projection_before_any_pos
 
     monkeypatch.setattr(implementation, "_capture", capture)
     directory = tmp_path / "private-audit"
-    directory.mkdir(mode=0o700)
+    create_private_directory(directory)
     failure = None
     with _serve([(200, _packet())] * len(rows)) as (endpoint, seen):
         try:
             asyncio.run(implementation.run_local_proposal(
-                "synthetic.wav", endpoint=endpoint, model=_MODEL, allow_local_model=True,
+                _recording(tmp_path / "synthetic.wav"), endpoint=endpoint, model=_MODEL, allow_local_model=True,
                 protocol="anthropic_messages", vad=_VAD(),
                 asr=implementation.SenseVoiceASR(_ASR()), audit_dir=directory,
             ))
@@ -352,10 +358,10 @@ def test_messages_accept_a_retained_base_character_without_rewriting_asr(
 
     monkeypatch.setattr(implementation, "_capture", capture)
     directory = tmp_path / "private-audit"
-    directory.mkdir(mode=0o700)
+    create_private_directory(directory)
     with _serve([(200, _packet())]) as (endpoint, seen):
         report = asyncio.run(implementation.run_local_proposal(
-            "synthetic.wav", endpoint=endpoint, model=_MODEL, allow_local_model=True,
+            _recording(tmp_path / "synthetic.wav"), endpoint=endpoint, model=_MODEL, allow_local_model=True,
             protocol="anthropic_messages", vad=_VAD(),
             asr=implementation.SenseVoiceASR(_ASR()), audit_dir=directory,
         ))

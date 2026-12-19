@@ -61,7 +61,8 @@ const audioApiStatusLabels: Record<string, string> = {
 
 type Capture = Awaited<ReturnType<typeof captureTab>>
 
-export default function WatchDesk({api, paused, budgetOnly, onWatch, onSettings, onRefresh, onIntegrations}: {
+export default function WatchDesk({api, paused, visible, budgetOnly, onWatch, onSettings, onRefresh, onIntegrations}: {
+  visible: boolean
   onIntegrations: () => void
   api: OperatorApi, paused: boolean, budgetOnly: boolean, onWatch: () => void, onSettings?: () => void, onRefresh: () => void
 }) {
@@ -144,19 +145,9 @@ export default function WatchDesk({api, paused, budgetOnly, onWatch, onSettings,
   }
   useEffect(() => {
     alive.current = true
-    let timer = 0
-    const poll = async () => {
-      await refresh()
-      if (alive.current) timer = window.setTimeout(poll, 1600)
-    }
-    void poll()
     void api.get<Preflight>('/v1/watch/preflight').then(data => {
       if (alive.current) setPreflight(data)
     }).catch(() => {})
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void refresh()
-    }
-    document.addEventListener('visibilitychange', onVisible)
     const leaving = () => {
       capture.current?.stop()
       if (capture.current && current.current) {
@@ -166,12 +157,30 @@ export default function WatchDesk({api, paused, budgetOnly, onWatch, onSettings,
     window.addEventListener('pagehide', leaving)
     return () => {
       alive.current = false
-      window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener('pagehide', leaving)
       capture.current?.stop()
     }
   }, [api])
+
+  useEffect(() => {
+    let timer = 0
+    let disposed = false
+    const poll = async () => {
+      // Keep monitoring a shared tab for revocation even when its preview is hidden.
+      if (capture.current || (visible && !document.hidden)) await refresh()
+      if (!disposed) timer = window.setTimeout(poll, 1600)
+    }
+    const onVisible = () => {
+      if (visible && !document.hidden) void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    void poll()
+    return () => {
+      disposed = true
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [api, visible])
 
   async function run(action: () => Promise<void>) {
     if (busy) return

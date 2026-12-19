@@ -2,8 +2,10 @@
 import asyncio
 import base64
 import importlib.util
+import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -121,6 +123,7 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
     assert captured == [("watch", {"after": 3, "wait": 5})]
 
     w = Watch(tmp_path)
+    monkeypatch.setattr(w, "_worker", lambda _: asyncio.sleep(0))
     await w.start({"source": "page", "room": "42"})
     w.ingest({"status": "playing", "lines": ["第一条"], "exactRoom": True})
     w.authorize(True)
@@ -512,8 +515,23 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
             w.outputs.gift = True
             w.receive({"menu": [{"name": "人气票", "unit": 1, "singleOnly": True}, {"name": "辣条", "unit": 10}], "revision": w.outputs.revision})
 
-            rw = await client.post("/v1/watch/gift-whitelist", headers=headers, json={"id": ident, "names": ["人气票"]})
+            commands = []
+            w.process = SimpleNamespace(stdin=SimpleNamespace(
+                is_closing=lambda: False, write=lambda raw: commands.append(json.loads(raw))
+            ))
+            revision = w.outputs.revision
+            for wrong_id, wrong_rev in (("old", revision), (ident, revision - 1)):
+                stale = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
+                    "id": wrong_id, "revision": wrong_rev, "names": ["人气票"],
+                })
+                assert stale.status_code == 409 and not commands and not w.outputs.whitelist
+            rw = await client.post("/v1/watch/gift-whitelist", headers=headers, json={
+                "id": ident, "revision": revision, "names": ["人气票"],
+            })
+            w.process = None
             assert rw.status_code == 200
+            assert commands == [{"kind": "permissions", "revision": revision + 1, "scan": False}]
+            assert not w.turns
             assert [i["name"] for i in rw.json()["menu"]] == ["人气票"]
             assert len(rw.json()["all_menu"]) == 2
 

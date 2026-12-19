@@ -1,8 +1,10 @@
 """Real localhost Chat Completions requests using a tiny independent fixture server."""
 
+import asyncio
 import json
 import socket
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -124,19 +126,34 @@ def test_real_loopback_one_post_uses_fixed_text_no_env_auth_or_files(
 
     with _http_stub(ipv6=ipv6) as (endpoint, seen):
         address = urlsplit(endpoint)
-        connect = socket.socket.connect
         attempts = []
 
-        def exact_connect(sock, destination):
+        def check_destination(sock, destination):
             if sock.family in {socket.AF_INET, socket.AF_INET6}:
                 assert destination[:2] == (address.hostname, address.port)
                 attempts.append(destination[:2])
-            return connect(sock, destination)
 
         with monkeypatch.context() as only:
             only.setattr(Path, "open", forbidden)
             only.setattr(sqlite3, "connect", forbidden)
-            only.setattr(socket.socket, "connect", exact_connect)
+            if sys.platform == "win32":
+                # Proactor uses ConnectEx for HTTP and socket.connect only for
+                # the loop's own wake-up socket pair. Observe the actual request.
+                sock_connect = asyncio.ProactorEventLoop.sock_connect
+
+                async def exact_async_connect(loop, sock, destination):
+                    check_destination(sock, destination)
+                    return await sock_connect(loop, sock, destination)
+
+                only.setattr(asyncio.ProactorEventLoop, "sock_connect", exact_async_connect)
+            else:
+                connect = socket.socket.connect
+
+                def exact_connect(sock, destination):
+                    check_destination(sock, destination)
+                    return connect(sock, destination)
+
+                only.setattr(socket.socket, "connect", exact_connect)
             _run(endpoint, capsys, "validated_reply")
         assert attempts == [(address.hostname, address.port)] and len(seen) == 1
         method, route, headers, body = seen[0]

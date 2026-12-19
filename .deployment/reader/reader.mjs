@@ -463,7 +463,7 @@ try {
           if (readyNow) {
             boundRoom = new URL(url).pathname;
             previous = new Set(state.lines);
-            canWrite = true;
+            canWrite = state.loggedIn === true;
             emitWriter('ready', { lines, loggedIn: state.loggedIn, chatMaxLength: state.chatMaxLength });
             if (scanRequested && canWrite && !sending) {
               scanning = true;
@@ -511,7 +511,7 @@ try {
           }
           if (page.url() === url) {
             if (status === 'playing') previous = new Set(state.lines);
-            canWrite = status === 'playing' && sameRoom();
+            canWrite = status === 'playing' && sameRoom() && state.loggedIn === true;
             emit(out);
             if (scanRequested && canWrite && !sending) {
               scanning = true;

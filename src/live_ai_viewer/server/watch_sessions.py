@@ -17,6 +17,12 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 _SCOPE_RE = re.compile(r"^(?:room:[1-9][0-9]{0,18}|share)$")
 
 
+def session_timestamp(value: object) -> float:
+    if type(value) in (int, float) and 0 <= value <= 2**53:
+        return float(value)
+    return 0.0
+
+
 def valid_session_id(value: object) -> str | None:
     if isinstance(value, str) and _SESSION_ID_RE.fullmatch(value):
         return value
@@ -60,7 +66,7 @@ class SessionStore:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
+        except (OSError, ValueError, RecursionError):
             return
         if not isinstance(raw, dict):
             return
@@ -75,8 +81,7 @@ class SessionStore:
                 sid = valid_session_id(entry.get("id"))
                 if not sid:
                     continue
-                updated = entry.get("updated_at")
-                ts = float(updated) if isinstance(updated, (int, float)) else 0.0
+                ts = session_timestamp(entry.get("updated_at"))
                 loaded[kind][scope] = {"id": sid, "updated_at": ts}
         self._memory = loaded
 

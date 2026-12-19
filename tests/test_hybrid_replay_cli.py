@@ -14,6 +14,7 @@ from live_ai_viewer.core.events import ChatMessageEvent
 from live_ai_viewer.platforms.mock.adapter import MockPlatformAdapter
 from live_ai_viewer.safety import SQLiteLedger
 from live_ai_viewer.server.hybrid_arbitration import DecisionScopeEnded, MockDecisionArbiter
+from live_ai_viewer.server.private_state import create_private_directory
 
 _ROOT = Path(__file__).resolve().parents[1]
 _CONFIG = {"runtime": {"mode": "hybrid"}, "trigger": {"mention_keywords": ["小橘"]}}
@@ -226,7 +227,7 @@ def test_current_guard_bound_to_started_ticket_not_foreign_bearer_or_receipt():
 async def test_native_sqlite_revoke_after_insert_rolls_back_only_agent_row(tmp_path, monkeypatch):
     fixture, _ = _fixture(tmp_path)
     private_dir = tmp_path / "private"
-    private_dir.mkdir(mode=0o700)
+    create_private_directory(private_dir)
     db_path = private_dir / "audit.sqlite"
     created = []
     insertions = []

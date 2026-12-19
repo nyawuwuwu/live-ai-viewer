@@ -54,7 +54,7 @@ def add_server_parsers(sub: argparse._SubParsersAction) -> None:
         )
         api.add_argument("--host", choices=("127.0.0.1", "::1"))
         api.add_argument("--port", type=int)
-        api.add_argument("--data-dir", type=Path, default=_default_data_directory())
+        api.add_argument("--data-dir", type=Path)
     lab = sub.add_parser(
         "ui-mock-mao-lab", help="serve the separate local in-memory CNY-MAO mock lab"
     )
@@ -101,7 +101,12 @@ def _data_directory(path: Path) -> Path:
         assert_private_state_path(
             absolute_parent, directory=True, creates_subdirectories=not path.exists()
         )
-    path.mkdir(mode=0o700, exist_ok=True, parents=True)
+    # Windows 0700 may produce OWNER RIGHTS. Use the verified parent's user
+    # ACL, then check the actual child before opening any data files.
+    if os.name == "nt":
+        path.mkdir(exist_ok=True, parents=True)
+    else:
+        path.mkdir(mode=0o700, exist_ok=True, parents=True)
     root = path.resolve(strict=True)
     meta = root.stat()
     if not stat.S_ISDIR(meta.st_mode) or (
@@ -190,7 +195,7 @@ async def _serve_api(args: argparse.Namespace, *, desktop=None) -> int:
             raise ValueError("mock observation requires local proposal-only rules and matching role")
         assert_local_state_location(fixture)
     hook = WebhookPusher(cfg.server.agent_webhook_url)
-    data_dir = _data_directory(args.data_dir)
+    data_dir = _data_directory(args.data_dir or _default_data_directory())
     db = None if read_only_bridge else await MemoryStore.open(data_dir / "memory.sqlite")
     service = None
     try:

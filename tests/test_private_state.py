@@ -22,6 +22,18 @@ _FULL = 0x1F01FF
 _VALID = [(0, 3, _FULL, _USER), (0, 3, _FULL, _SYSTEM), (0, 3, _FULL, _ADMIN)]
 
 
+def test_create_exclusive_private_directory(tmp_path):
+    path = tmp_path / "fresh"
+    private_state.create_private_directory(path)
+    private_state.assert_private_state_path(path, directory=True, creates_subdirectories=True)
+    marker = path / "marker"
+    marker.write_bytes(b"unchanged")
+    private_state.assert_private_state_path(marker, directory=False)
+    with pytest.raises((FileExistsError, private_state.PrivateStateError)):
+        private_state.create_private_directory(path)
+    assert marker.read_bytes() == b"unchanged"
+
+
 def _check(aces, *, owner=_USER, directory=True, creates_subdirectories=False):
     return private_state._allows_private_use(
         current_user=_USER,

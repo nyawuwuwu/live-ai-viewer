@@ -443,6 +443,7 @@ def test_cli_model_and_effort_flags_and_agy_discovery():
 @pytest.mark.asyncio
 async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, monkeypatch):
     import base64
+
     from live_ai_viewer.server import watch_delivery
 
     (tmp_path / ".runtime" / "data").mkdir(parents=True, exist_ok=True)

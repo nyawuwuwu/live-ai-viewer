@@ -128,15 +128,8 @@ def _anthropic_text(packet: dict) -> str | None:
 
 
 async def _check(
-    endpoint: str, model: str, *, allowed: bool, protocol: _WireProtocol = "openai_compat",
+    endpoint: str, model: str, *, protocol: _WireProtocol,
 ) -> _Outcome:
-    if allowed is not True or protocol not in _PROTOCOLS:
-        return "invalid_input"
-    try:
-        validate_local_model_target(endpoint, model)
-    except ValueError:
-        return "invalid_input"
-
     import httpx
 
     from .config import LLMConfig
@@ -284,11 +277,17 @@ def add_local_model_check_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def local_model_check_from_args(args: argparse.Namespace) -> int:
+    # Creating the Windows event loop itself opens a loopback socket pair.
+    # Reject missing consent and invalid addresses before even creating it.
+    protocol = args.protocol or "openai_compat"
+    if args.allow_local_model is not True or protocol not in _PROTOCOLS:
+        return _report("invalid_input", protocol)
     try:
-        protocol = args.protocol or "openai_compat"
-        outcome = asyncio.run(_check(
-            args.endpoint, args.model, allowed=args.allow_local_model, protocol=protocol,
-        ))
+        validate_local_model_target(args.endpoint, args.model)
+    except ValueError:
+        return _report("invalid_input", protocol)
+    try:
+        outcome = asyncio.run(_check(args.endpoint, args.model, protocol=protocol))
         return _report(outcome, protocol)
     except KeyboardInterrupt:
         return 130

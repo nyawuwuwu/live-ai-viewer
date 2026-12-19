@@ -28,6 +28,7 @@ def _clean_single_line(value: object, max_chars: int) -> str:
     if not isinstance(value, str) or any(ord(ch) < 32 for ch in value):
         raise ValueError("invalid text")
     trimmed = value.strip()
+    trimmed.encode("utf-8")
     if not trimmed or len(trimmed) > max_chars:
         raise ValueError("invalid text length")
     return trimmed
@@ -65,15 +66,15 @@ class PersonaPresetStore:
             return False
         return True
 
-    def _load_locked(self) -> None:
+    def _load_locked(self) -> bool:
         if not self._can_access_disk(create=False):
-            return
+            return not self.path.exists()
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError):
-            return
+        except (OSError, ValueError, RecursionError):
+            return False
         if not isinstance(raw, list):
-            return
+            return False
         loaded: dict[str, dict[str, object]] = {}
         for item in raw[:MAX_CUSTOM_PERSONAS]:
             if not isinstance(item, dict):
@@ -85,8 +86,10 @@ class PersonaPresetStore:
                 instructions = _clean_instructions(item.get("instructions"))
             except ValueError:
                 continue
-            ts_raw = item.get("updated_at")
-            ts = float(ts_raw) if isinstance(ts_raw, (int, float)) else 0.0
+            ts_raw = item.get("updated_at", 0.0)
+            if type(ts_raw) not in (int, float) or not 0 <= ts_raw <= 2**53:
+                continue
+            ts = float(ts_raw)
             loaded[pid] = {
                 "id": pid,
                 "label": label,
@@ -95,6 +98,8 @@ class PersonaPresetStore:
                 "updated_at": ts,
             }
         self._memory = loaded
+        # Allow viewing recoverable entries, but never overwrite a partial library.
+        return len(loaded) == len(raw)
 
     def _ordered_locked(self) -> list[dict[str, object]]:
         return sorted(
@@ -103,18 +108,23 @@ class PersonaPresetStore:
             reverse=True,
         )
 
-    def _save_locked(self) -> None:
-        if not self._can_access_disk(create=True):
+    def _save_locked(self, entries: dict[str, dict[str, object]]) -> None:
+        if not self.path.parent.exists() and not self.path.parent.parent.exists():
+            self._memory = entries
             return
+        if not self._can_access_disk(create=True):
+            raise OSError("persona storage unavailable")
         temp = self.path.parent / f"watch-personas-{secrets.token_hex(8)}.new"
         try:
             with temp.open("x", encoding="utf-8") as handle:
-                json.dump(self._ordered_locked(), handle, ensure_ascii=True, separators=(",", ":"))
+                json.dump(list(entries.values()), handle, ensure_ascii=True, separators=(",", ":"))
+            assert_private_state_path(temp, directory=False)
             temp.replace(self.path)
-            assert_private_state_path(self.path, directory=False)
+            self._memory = entries
         except (PrivateStateError, OSError, ValueError):
             with suppress(OSError):
                 temp.unlink(missing_ok=True)
+            raise OSError("persona storage unavailable") from None
 
     def list(self) -> list[dict[str, object]]:
         with self._lock:
@@ -141,7 +151,8 @@ class PersonaPresetStore:
             pid = valid_preset_id(preset_id)
 
         with self._lock:
-            self._load_locked()
+            if not self._load_locked():
+                raise OSError("cannot replace unreadable presets")
             if pid not in self._memory and len(self._memory) >= MAX_CUSTOM_PERSONAS:
                 raise RuntimeError("limit_reached")
             entry: dict[str, object] = {
@@ -151,16 +162,17 @@ class PersonaPresetStore:
                 "instructions": clean_instructions,
                 "updated_at": round(time.time(), 3),
             }
-            self._memory[pid] = entry
-            self._save_locked()
+            self._save_locked({**self._memory, pid: entry})
             return dict(entry)
 
     def delete(self, preset_id: str) -> bool:
         pid = valid_preset_id(preset_id)
         with self._lock:
-            self._load_locked()
+            if not self._load_locked():
+                raise OSError("cannot replace unreadable presets")
             if pid not in self._memory:
                 return False
-            del self._memory[pid]
-            self._save_locked()
+            remaining = self._memory.copy()
+            del remaining[pid]
+            self._save_locked(remaining)
             return True
