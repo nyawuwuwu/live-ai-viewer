@@ -5,7 +5,7 @@
 
 ---
 
-**已完成。** 方案 B 的 13 项清单已在 `088e625` 完成，当时通过桌面专项 122 项、前端 145 项。验收使用本机测试模型及独立 MCP 客户端，未实发或消费。后续修复与最新复测结果见[交接报告](交接报告.md)和[审查记录](docs/review-2026-12-19.md)。
+**已完成（归档文档）。** 方案 B 的 13 项清单已在 `088e625` 完成，当时通过桌面专项 122 项、前端 145 项。验收使用本机测试模型及独立 MCP 客户端，未实发或消费。后续修复与最新复测结果见[交接报告](handover-2026-12-19.md)和[审查记录](review-2026-12-19.md)。
 
 ## 一、背景与改造目标
 
@@ -196,24 +196,24 @@
 ## 六、分阶段实施计划与文件清单
 
 ### Phase 1：后端沙盒引擎、统计聚合与 MCP 信息接口
-- [x] 新增 [watch_sandbox.py](src/live_ai_viewer/server/watch_sandbox.py)：请求校验、人设解析、虚拟礼物检验、防呆/违规 warnings 检测与耗时统计；
-- [x] 修改 [watch.py](src/live_ai_viewer/server/watch.py)：
+- [x] 新增 [watch_sandbox.py](../../src/live_ai_viewer/server/watch_sandbox.py)：请求校验、人设解析、虚拟礼物检验、防呆/违规 warnings 检测与耗时统计；
+- [x] 修改 [watch.py](../../src/live_ai_viewer/server/watch.py)：
   - `Watch` 增加 `started_at` 与 `stats_snapshot()`；
   - `Desktop.mount()` 新增 `POST /v1/watch/sandbox/chat`、`GET /v1/watch/stats`、`GET /v1/watch/mcp-info`、`POST /v1/watch/mcp-sync`；
-- [x] 检查 [companion.py](src/live_ai_viewer/server/companion.py)：确保 `sync_workspace_mcp_configs()` 返回或可查询写入路径，供 `/v1/watch/mcp-sync` 复用。
+- [x] 检查 [companion.py](../../src/live_ai_viewer/server/companion.py)：确保 `sync_workspace_mcp_configs()` 返回或可查询写入路径，供 `/v1/watch/mcp-sync` 复用。
 
 ### Phase 2：前端页面实现与桌面路由切换
-- [x] 新增 [watchMcpConfig.ts](web/src/watchMcpConfig.ts)：多客户端真实 MCP 配置模板生成；
-- [x] 新增 [WatchSandboxStats.tsx](web/src/WatchSandboxStats.tsx)：离线人设试聊沙盒 + 本场运行统计与复盘；
-- [x] 新增 [WatchMcpIntegrations.tsx](web/src/WatchMcpIntegrations.tsx)：外部 MCP 接入体检、授权控制、配置生成与提示词复制；
-- [x] 修改 [App.tsx](web/src/App.tsx)：
+- [x] 新增 [watchMcpConfig.ts](../../web/src/watchMcpConfig.ts)：多客户端真实 MCP 配置模板生成；
+- [x] 新增 [WatchSandboxStats.tsx](../../web/src/WatchSandboxStats.tsx)：离线人设试聊沙盒 + 本场运行统计与复盘；
+- [x] 新增 [WatchMcpIntegrations.tsx](../../web/src/WatchMcpIntegrations.tsx)：外部 MCP 接入体检、授权控制、配置生成与提示词复制；
+- [x] 修改 [App.tsx](../../web/src/App.tsx)：
   - `desktop === true` 时将 `dashboard` 改为「试聊与统计」、`integrations` 改为「外部接入」；
   - 移除 `desktop && tab === 'perception'` 下冗余的「模拟感知草稿」折叠块；
   - 向 `WatchSandboxStats` 传入 `onNavigate` 回调（便于未配 API 时直跳「模型与感知」）；
-- [x] 修改 [WatchDesk.tsx](web/src/WatchDesk.tsx)：将原「使用已连接的 MCP 客户端」简化为引导前往「外部接入」页的入口，并抽离共享外部陪看提示词常量以免重复。
+- [x] 修改 [WatchDesk.tsx](../../web/src/WatchDesk.tsx)：将原「使用已连接的 MCP 客户端」简化为引导前往「外部接入」页的入口，并抽离共享外部陪看提示词常量以免重复。
 
 ### Phase 3：自动化测试与前端构建验证
-- [x] 扩充 [test_desktop_watch.py](tests/test_desktop_watch.py)（或新增 `tests/test_watch_sandbox.py`）：
+- [x] 扩充 [test_desktop_watch.py](../../tests/test_desktop_watch.py)（或新增 `tests/test_watch_sandbox.py`）：
   - 覆盖 `/v1/watch/sandbox/chat`（`active` / `preset` / `custom` 三种人设源、正常回复、越界拒绝 400、缺少 API 返回 `config_incomplete`、确认零真实写盘/零礼物账本写入/零 `watch.replies` 污染）；
   - 覆盖 `/v1/watch/stats` 统计数字与投递状态分类；
   - 覆盖 `/v1/watch/mcp-info`（确认绝不泄露 `.runtime/watch-bridge.json` token）与 `/v1/watch/mcp-sync`；
@@ -229,7 +229,7 @@
 ## 七、验收标准与验证命令
 
 ### 7.1 自动化检查标准
-1. 在[开发环境](README.md#离线回放控制平面与开发测试)中运行桌面专项测试。
+1. 在[开发环境](../../README.md#开发测试与离线框架)中运行桌面专项测试。
    ```powershell
    python -m pytest -q -rs tests/test_watch_sandbox.py tests/test_watch_media.py tests/test_watch_client.py tests/test_desktop_watch.py tests/test_watch_delivery.py tests/test_watch_resilience.py
    ```
