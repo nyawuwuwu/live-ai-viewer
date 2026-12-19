@@ -1,7 +1,6 @@
 """Text-only persona trials. No live Watch, delivery object, or session store."""
 from __future__ import annotations
 
-import json
 import time
 from typing import Annotated, Literal
 
@@ -11,7 +10,8 @@ from .watch_api_runner import (
     build_api_system_prompt,
     build_turn_user_text,
     call_llm_api,
-    parse_decision,
+    decode_decision,
+    normalize_decision,
 )
 from .watch_media import MediaSettings, llm_api_configured
 from .watch_personas import MAX_INSTRUCTIONS_BYTES, MAX_NAME_CHARS
@@ -107,17 +107,10 @@ class SandboxTurn(_Input):
 
 
 def _review(raw: str, turn: SandboxTurn, menu: list[dict]):
-    quiet = {"action": "silence", "text": "", "gift": None}
-    try:
-        obj = json.loads(raw)
-        if not isinstance(obj, dict) or obj.get("action") not in (
-            "silence", "reply", "gift", "reply_and_gift"
-        ):
-            raise ValueError
-        decision = parse_decision(raw)
-        json.dumps(decision, ensure_ascii=False).encode("utf-8")
-    except (ValueError, TypeError, RecursionError):
-        return quiet, ["模型未返回合法的动作 JSON，本轮按安静观察处理。"]
+    obj = decode_decision(raw, live=True)
+    decision = normalize_decision(obj)
+    if obj is None:
+        return decision, ["模型未返回合法的动作 JSON，本轮按安静观察处理。"]
 
     warnings = []
     wants_text = obj["action"] in ("reply", "reply_and_gift")

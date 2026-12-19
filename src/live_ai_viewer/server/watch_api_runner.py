@@ -381,11 +381,10 @@ def _unique_fields(pairs):
     return fields
 
 
-def parse_decision(raw_text: str, *, live: bool = False) -> dict[str, Any]:
-    """Extract a normalized companion action decision from model output."""
-    default: dict[str, Any] = {"action": "silence", "text": "", "gift": None}
+def decode_decision(raw_text: str, *, live: bool) -> dict[str, Any] | None:
+    """Validate the envelope once, retaining the requested action for trial warnings."""
     if not isinstance(raw_text, str) or len(raw_text) > 16384 or not raw_text.strip():
-        return default
+        return None
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
@@ -395,19 +394,33 @@ def parse_decision(raw_text: str, *, live: bool = False) -> dict[str, Any]:
     # objects for a payable action. Parsing from each brace was also quadratic.
     start = cleaned.find("{")
     if start < 0 or start > 256 or (live and start != 0) or "[" in cleaned[:start]:
-        return default
+        return None
     try:
         obj = json.loads(cleaned[start:], object_pairs_hook=_unique_fields)
         json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, RecursionError):
-        return default
+        return None
     if not isinstance(obj, dict):
-        return default
+        return None
 
     action = obj.get("action")
     if not isinstance(action, str) or action not in _VALID_ACTIONS:
+        return None
+    return obj
+
+
+def parse_decision(raw_text: str, *, live: bool = False) -> dict[str, Any]:
+    """Extract a normalized companion action decision from model output."""
+    return normalize_decision(decode_decision(raw_text, live=live))
+
+
+def normalize_decision(obj: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize a decoded decision, falling back to silence for unusable actions."""
+    default: dict[str, Any] = {"action": "silence", "text": "", "gift": None}
+    if obj is None:
         return default
 
+    action = obj["action"]
     raw_reply = obj.get("text")
     text = " ".join(raw_reply.split()) if isinstance(raw_reply, str) else ""
 

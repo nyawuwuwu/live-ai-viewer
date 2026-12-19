@@ -15,6 +15,7 @@ from live_ai_viewer.server import watch_sandbox as sandbox
 from live_ai_viewer.server.http_api import create_http_app
 from live_ai_viewer.server.service import ViewerService
 from live_ai_viewer.server.watch import Desktop
+from live_ai_viewer.server.watch_api_runner import parse_decision
 
 pytestmark = pytest.mark.asyncio
 CHAT = "/v1/watch/sandbox/chat"
@@ -157,6 +158,35 @@ async def test_review(desk, monkeypatch, payload, change, expected):
     result = (await client.post(CHAT, json=body)).json()
     assert result["decision"]["action"] == expected
     assert bool(result["warnings"]) == (expected != "gift")
+    assert not desktop.watch.outputs.path.exists() and not desktop.watch.replies
+
+
+@pytest.mark.parametrize("raw,expected,warning", [
+    ('```json\n{"action":"reply","text":"  你好  "}\n```', "reply", None),
+    (' ```JSON\r\n{"action":"silence"}\r\n``` ', "silence", None),
+    ('```\n{"action":"gift","gift":{"name":"人气票","unit":1,"quantity":1}}\n```', "gift", None),
+    ('{"action":"silence","action":"reply","text":"重复"}', "silence", "动作 JSON"),
+    ('```json\n{"action":"gift","gift":{"name":"人气票","unit":1,"unit":2,"quantity":1}}\n```',
+     "silence", "动作 JSON"),
+    ('说明 {"action":"reply","text":"不应执行"}', "silence", "动作 JSON"),
+    ('{"action":"reply","text":"   "}', "silence", "回复内容为空"),
+])
+async def test_trial_uses_live_decision_format(desk, monkeypatch, raw, expected, warning):
+    client, desktop = desk
+    configure(desktop.watch)
+
+    async def fake(*args):
+        return "ok", raw
+
+    monkeypatch.setattr(sandbox, "call_llm_api", fake)
+    body = dict(BASE, auto_gift=True, max_batteries=20)
+    result = (await client.post(CHAT, json=body)).json()
+    assert result["decision"]["action"] == expected
+    assert result["decision"] == parse_decision(raw, live=True)
+    if warning:
+        assert len(result["warnings"]) == 1 and warning in result["warnings"][0]
+    else:
+        assert not result["warnings"]
     assert not desktop.watch.outputs.path.exists() and not desktop.watch.replies
 
 
