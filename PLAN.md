@@ -5,7 +5,7 @@
 
 ---
 
-完成记录见 [交接报告](交接报告.md)。桌面专项 122 项、前端 145 项通过。工作台验收使用本机测试模型及独立 MCP 客户端，未实发或消费。
+**已完成。** 方案 B 的 13 项清单已在 `088e625` 完成，当时通过桌面专项 122 项、前端 145 项。验收使用本机测试模型及独立 MCP 客户端，未实发或消费。后续修复与最新复测结果见[交接报告](交接报告.md)和[审查记录](docs/review-2026-12-19.md)。
 
 ## 一、背景与改造目标
 
@@ -229,10 +229,9 @@
 ## 七、验收标准与验证命令
 
 ### 7.1 自动化检查标准
-1. **Python 专项测试**：
+1. 在[开发环境](README.md#离线回放控制平面与开发测试)中运行桌面专项测试。
    ```powershell
-   $env:PYTHONPATH = '.\src;.\.tonight-7ee3b61\.venv\Lib\site-packages'
-   .\.venv\Scripts\python.exe -m pytest tests/test_watch_media.py tests/test_watch_client.py tests/test_desktop_watch.py tests/test_watch_delivery.py tests/test_watch_sandbox.py -q
+   python -m pytest -q -rs tests/test_watch_sandbox.py tests/test_watch_media.py tests/test_watch_client.py tests/test_desktop_watch.py tests/test_watch_delivery.py tests/test_watch_resilience.py
    ```
    全部通过，0 失败。
 2. **前端类型检查、打包与测试**：
@@ -243,7 +242,8 @@
    node --experimental-strip-types --test tests/*.test.ts
    Pop-Location
    ```
-   `tsc` 0 错误、`vite build` 顺利更新 `src/live_ai_viewer/web_dist/`、既有 142 项加上新增测试 100% 通过。
+   类型检查与所有前端测试通过，构建成功更新 `src/live_ai_viewer/web_dist/`。
+3. 在项目根目录运行 `node .deployment/reader/watch-desk.test.mjs`，验证听声模式保存后，返回直播页无需手动刷新。
 
 ### 7.2 人工桌面验收步骤
 1. 双击 `启动工作台.cmd` 打开工作台，确认侧边栏展示：**直播陪看 / 人设工作室 / 试聊与统计 / 模型与感知 / 安全与预算 / 外部接入**（共 6 项，无旧模拟页签残留）；
