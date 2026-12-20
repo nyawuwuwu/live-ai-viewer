@@ -24,6 +24,12 @@ from .watch_sessions import SessionStore, valid_session_id
 
 NAME = "live_companion"
 MANAGED_BRIDGE_ENV = "LIVE_AI_VIEWER_BRIDGE_RUN"
+_MCP_PYTHON_ARGS = ("-I", "-B", "-X", "utf8")
+_AGY_MCP_ROW = re.compile(
+    r"([A-Za-z0-9_.-]+)[ \t]+(stdio|http|sse|streamable-http)[ \t]+(enabled|disabled)[ \t]+(.+)"
+)
+_AGY_MCP_HEADER = re.compile(r"Name[ \t]+(?:Transport|Type)[ \t]+Status[ \t]+Command", re.I)
+_AGY_ARG = re.compile(r'"([^"]+)"|([^" \t]+)')
 _LIVE_PAGE_STATES = frozenset({"playing", "chat_only"})
 _CLI_STALL_GRACE_SEC = 45.0
 _FRESH_MANAGED_INPUT_TIMEOUT_SEC = 20.0
@@ -99,6 +105,12 @@ def build_prompt(*, resume: bool, reply_cooldown_sec: int = 60, audio_mode: str 
     return text
 
 
+_AGY_PATH_PATTERN_CHARS = "*?[](){}"
+AGY_PATH_HINT = (
+    "反重力不支持仓库路径中的 * ? [ ] ( ) { } 或不可打印字符。"
+    "请改用不含这些字符的路径；普通空格和中文可以保留。"
+)
+_AGY_SETTINGS_HINT = "无法验证反重力私有单帧目录或最小权限配置，未启动客户端。"
 _AGY_REQUIRED_ALLOW = (
     "mcp(live_companion/watch_live)",
     "mcp(live_companion/reply_to_live)",
@@ -114,6 +126,18 @@ _AGY_REQUIRED_DENY = (
 def agy_frame_path(root: Path) -> Path:
     """A pure path convention; constructing a Watch must not touch disk."""
     return Path(root) / ".runtime" / "agy-frame" / ".live-frame.jpg"
+
+
+def _agy_frame_permission_literal(frame: Path) -> str:
+    literal = frame.absolute().as_posix()
+    if not literal.isprintable() or any(ch in literal for ch in _AGY_PATH_PATTERN_CHARS):
+        return ""  # Never reinterpret part of a literal as a pattern.
+    return literal
+
+
+def agy_path_issue(root: Path) -> str:
+    """Check the exact policy path without reading or preparing any local files."""
+    return "" if _agy_frame_permission_literal(agy_frame_path(root)) else "unsupported_agy_path"
 
 
 def ensure_agy_frame_directory(root: Path) -> Path:
@@ -173,6 +197,10 @@ def _agy_read_denies(root: Path, frame: Path) -> list[str]:
 def _prepare_agy_settings(root: Path, base_settings: Path) -> Path | None:
     """Issue an exact read grant; an incomplete or unwritable policy is not a usable policy."""
     try:
+        frame = agy_frame_path(root).absolute()
+        literal = _agy_frame_permission_literal(frame)
+        if not literal:
+            return None
         payload = json.loads(base_settings.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or not isinstance(perms := payload.get("permissions"), dict):
             return None
@@ -180,10 +208,6 @@ def _prepare_agy_settings(root: Path, base_settings: Path) -> Path | None:
         if not isinstance(extra_denies, list) or not all(isinstance(r, str) and r for r in extra_denies):
             return None
         frame_dir = ensure_agy_frame_directory(root)
-        frame = agy_frame_path(root).absolute()
-        literal = frame.as_posix()
-        if not literal.isprintable() or any(ch in literal for ch in "*?[](){}"):
-            return None  # don't turn an unrepresentable literal into a path pattern
         out_dir = frame_dir.parent / "data"
         ensure_private_directory(out_dir)
         # No inherited allow/ask/defaults, including deprecated tools.allowed.
@@ -413,6 +437,76 @@ def agy_args(
     return args
 
 
+def _agy_args_from_listing(command: str) -> list[str] | None:
+    """Parse complete bare/double-quoted args without treating backslashes as shell escapes."""
+    args = []
+    pos = 0
+    while pos < len(command):
+        arg = _AGY_ARG.match(command, pos)
+        if not arg or (arg.end() < len(command) and command[arg.end()] not in " \t"):
+            return None
+        args.append(arg.group(1) or arg.group(2))
+        pos = arg.end()
+        while pos < len(command) and command[pos] in " \t":
+            pos += 1
+    return args or None
+
+
+def _agy_path_key(path: str) -> str:
+    # Compare whole native paths, without following a path reported by the CLI.
+    # Windows accepts either slash; don't fold path component case on POSIX
+    # or on Windows volumes with case-sensitive directories.
+    if os.name == "nt":
+        path = path.replace("\\", "/")
+        if len(path) >= 2 and path[1] == ":":
+            path = path[0].upper() + path[1:]
+    return path
+
+
+def _agy_mcp_listing_state(listing: bytes, expected: list[str]) -> str | None:
+    # HiddenClient buffers at most 64 KiB of tail output, so a full tail
+    # could have lost part of the list (including another row with our name).
+    if len(listing) >= 64 * 1024:
+        return None
+    try:
+        text = listing.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return None
+    if any(not char.isprintable() and char not in "\n\t" for char in text):
+        return None
+    if text.strip().casefold() in ("", "no mcp servers configured", "no mcp servers configured."):
+        return "missing"
+
+    target = None
+    seen_content = False
+    for line in text.split("\n"):
+        row = line.strip(" \t")
+        if not row:
+            continue
+        if not seen_content and _AGY_MCP_HEADER.fullmatch(row):
+            seen_content = True
+            continue
+        seen_content = True
+        fields = _AGY_MCP_ROW.fullmatch(row)
+        if not fields:
+            return None
+        name, transport, status, command = fields.groups()
+        if name.casefold() != NAME:
+            continue
+        if name != NAME or target is not None or transport != "stdio":
+            return None
+        actual = _agy_args_from_listing(command)
+        if actual is None:
+            return None
+        if (len(actual) == len(expected) and actual[1:-1] == expected[1:-1]
+                and _agy_path_key(actual[0]) == _agy_path_key(expected[0])
+                and _agy_path_key(actual[-1]) == _agy_path_key(expected[-1])):
+            target = status
+        else:
+            target = "stale"
+    return target or "missing"
+
+
 class Companion:
     def __init__(self, root):
         self.root = root
@@ -451,6 +545,12 @@ class Companion:
                 or (watch.source == "page" and not watch.history_scope())):
             raise RuntimeError
         self.resumed = False
+        if kind == "agy" and agy_path_issue(self.root):
+            # Reject synchronously: a caller must not arm frame capture or
+            # create even an inactive client for this path.
+            self.kind, self.phase, self.detail = kind, "error", AGY_PATH_HINT
+            watch.authorize(False)
+            return
         self._managed_start_scope = watch.prepare_managed_client()
         watch.owner_inbox.begin()
         if kind == "api":
@@ -530,28 +630,29 @@ class Companion:
                     watch.authorize(False)
 
     async def _ensure_agy_mcp(self, exe: str, bridge: Path) -> bool:
-        code, listing = await self.process.run([exe, "mcp", "list"], 50, hide=True)
-        if code or self.phase == "stopping":
+        if self.phase == "stopping" or not Path(sys.executable).is_absolute():
             return False
-        text = listing.decode("utf-8", errors="replace")
-        bridge_norm = str(bridge).replace("\\", "/").lower()
-        matched_line = None
-        for line in text.splitlines():
-            parts = line.split()
-            if parts and parts[0] == NAME:
-                matched_line = line
-                break
-        if matched_line is None or bridge_norm not in matched_line.replace("\\", "/").lower():
-            code, _ = await self.process.run(
-                [exe, "mcp", "add", NAME, "--", sys.executable, "-I", "-B", "-X", "utf8", str(bridge)],
-                60,
-                hide=True,
-            )
-            return code == 0 and self.phase != "stopping"
-        if "disabled" in matched_line.split()[1:4]:
-            code, _ = await self.process.run([exe, "mcp", "enable", NAME], 50, hide=True)
-            return code == 0 and self.phase != "stopping"
-        return True
+        expected = [sys.executable, *_MCP_PYTHON_ARGS, str(bridge.absolute())]
+
+        async def list_state() -> str | None:
+            code, listing = await self.process.run([exe, "mcp", "list"], 50, hide=True)
+            if code or self.phase == "stopping":
+                return None
+            return _agy_mcp_listing_state(listing, expected)
+
+        state = await list_state()
+        if state == "enabled":
+            return True
+        if state == "disabled":
+            change = [exe, "mcp", "enable", NAME]
+            timeout = 50
+        elif state in {"missing", "stale"}:
+            change = [exe, "mcp", "add", NAME, "--", *expected]
+            timeout = 60
+        else:
+            return False
+        code, _ = await self.process.run(change, timeout, hide=True)
+        return code == 0 and self.phase != "stopping" and await list_state() == "enabled"
 
     @staticmethod
     def _source_scope(watch):
@@ -654,6 +755,9 @@ class Companion:
             if problem := await self._before_managed_launch(watch):
                 phase, detail = problem
                 return
+            if kind == "agy" and agy_path_issue(self.root):
+                detail = AGY_PATH_HINT
+                return
             exe = installed_cli(self.kind)
             if not exe:
                 detail = "未找到对应的 CLI，请安装并登录后重开工作台。"
@@ -662,7 +766,7 @@ class Companion:
             settings_path = self.root / ".deployment/agy-companion-settings.json"
             effective_settings = None
             if kind == "agy":
-                detail = "无法验证反重力私有单帧目录或最小权限配置，未启动客户端。"
+                detail = _AGY_SETTINGS_HINT
                 effective_settings = _prepare_agy_settings(self.root, settings_path)
                 if effective_settings is None:
                     return
@@ -738,7 +842,7 @@ class Companion:
                     # checked policy. Mint a fresh private file for THIS process.
                     effective_settings = _prepare_agy_settings(self.root, settings_path)
                     if effective_settings is None:
-                        detail = "无法验证反重力私有单帧目录或最小权限配置，未启动客户端。"
+                        detail = AGY_PATH_HINT if agy_path_issue(self.root) else _AGY_SETTINGS_HINT
                         return
                 read_before = watch.last_read
                 t0 = time.monotonic()

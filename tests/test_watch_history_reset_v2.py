@@ -232,3 +232,34 @@ async def test_explicit_cli_reset_refuses_ambiguous_file_without_touching_either
         assert not store.get("codex", _FORMAL)
         assert bool(api.load(_FORMAL, settings)) is (kind == "codex")
         await watch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [None, 1, 2])
+async def test_explicit_cli_reset_stays_in_selected_kind_and_formal_room_for_all_formats(
+    tmp_path, monkeypatch, version,
+):
+    watch, http = panel(tmp_path, monkeypatch)
+    async with http:
+        ident = (await http.post("/v1/watch/start", json={"source": "page", "room": "42"})).json()["id"]
+        proving(watch, resolvedRoomId="8401", resolvedShortId="42")
+        store = watch.runner.sessions
+        assert store.set("codex", _FORMAL, "fixture-created")
+        stamp = {} if version is None else {"schema_version": version}
+        raw = {
+            "codex": {
+                _FORMAL: {"id": "fixture-selected", **stamp},
+                _ALIAS: {"id": "fixture-other-room", **stamp},
+            },
+            "agy": {_FORMAL: {"id": "fixture-other-kind", **stamp}},
+        }
+        store.path.write_text(json.dumps(raw), encoding="utf-8")
+        assert watch.session_status() == {"codex": version == 2, "agy": version == 2, "api": False}
+
+        reply = await http.post("/v1/watch/session/reset", json={"id": ident, "kind": "codex"})
+        assert reply.status_code == 200
+        assert reply.json()["sessions"] == {"codex": False, "agy": version == 2, "api": False}
+        raw["codex"].pop(_FORMAL)
+        assert json.loads(store.path.read_text(encoding="utf-8")) == raw
+        assert store.take_for_run("agy", _FORMAL) == ("fixture-other-kind" if version == 2 else "")
+        await watch.stop()

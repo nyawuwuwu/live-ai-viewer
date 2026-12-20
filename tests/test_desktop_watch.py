@@ -549,9 +549,11 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
         rp = await client.get("/v1/watch/preflight", headers=headers)
         assert rp.status_code == 200
         assert set(rp.json().keys()) == {
-            "node", "playwright", "edge", "codex", "agy",
+            "node", "playwright", "edge", "codex", "agy", "agy_path_issue",
             "audio_mode", "audio_ready", "llm_api_ready", "llm_api_model", "probe_errors",
         }
+
+        assert rp.json()["agy_path_issue"] == ""
 
         async def fake_test_llm(_ms):
             return ("ok", "OK")

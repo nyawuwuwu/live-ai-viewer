@@ -321,8 +321,9 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
         <span className="tag">{chatOn || giftOn ? '互动已开' : pageReady ? '可开启' : info?.id ? '仅本地' : '未观看'}</span>
       </div>
 
-      <p className="muted">
-        送礼开启后会自动扣电池，不逐笔确认。
+      <p className="muted" id="watch-gift-lifecycle">
+        送礼开启后会自动扣电池，不逐笔确认。关闭工作台标签页只会停止该页的屏幕共享，不会停止后台观看，也不会关闭已开启的送礼。
+        离开前请点「停止观看」或「退出」，确认已停止再关页。
       </p>
 
       {reason && <p className="notice" id="watch-delivery-reason">{reason}</p>}
@@ -359,7 +360,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             role="switch"
             aria-checked={giftOn}
             aria-label="送礼物"
-            aria-describedby={['watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason', giftLocked && 'watch-gift-review'].filter(Boolean).join(' ')}
+            aria-describedby={['watch-gift-lifecycle', 'watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason', giftLocked && 'watch-gift-review'].filter(Boolean).join(' ')}
             className={giftOn ? 'button compact' : 'button secondary compact'}
             disabled={giftBusy || !canToggleGift || (!giftOn && (chatBusy || reviewBusy || limitsDirty || limitsBusy))}
             onClick={() => {

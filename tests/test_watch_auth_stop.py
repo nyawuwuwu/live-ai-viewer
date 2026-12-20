@@ -47,6 +47,8 @@ async def test_grants_bind_before_first_read_and_after_lease_expiry(tmp_path, mo
 
     async with panel:
         ident = (await panel.post("/v1/watch/start", json={"source": "share"})).json()["id"]
+        if kind == "api":
+            watch.media.update({"llm_api_vision": True})
         watch.ingest({"status": "playing", "lines": ["synthetic input"]})
         monkeypatch.setattr(watch.runner, "launch", launch)
 
@@ -117,6 +119,7 @@ async def test_failed_launch_rolls_back_grant(tmp_path, monkeypatch):
     async with panel:
         ident = (await panel.post("/v1/watch/start", json={"source": "share"})).json()["id"]
         w = desk.watch
+        w.media.update({"llm_api_vision": True})
         w.ingest({"status": "playing", "lines": ["synthetic input"]})
 
         def fail(kind, watch):

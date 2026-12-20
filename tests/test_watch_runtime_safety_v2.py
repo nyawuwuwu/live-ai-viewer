@@ -1,6 +1,7 @@
 """Privacy and decision-policy regressions. All paths and processes below are synthetic."""
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -37,7 +38,9 @@ def base(root):
 def test_shared_decision_policy_never_changes_quantity(quantity, single_only, cap, ok):
     gift = {"name": "测试票", "unit": 1, "quantity": quantity}
     menu = [{"name": "测试票", "unit": 1, "single_only": single_only}]
-    turn = SandboxTurn.model_validate({"persona_source": "active", "auto_gift": True, "max_batteries": cap})
+    turn = SandboxTurn.model_validate({
+        "persona_source": "active", "auto_gift": True, "max_batteries": cap, "llm_config_version": "0" * 32,
+    })
     result, reason = validate_gift_decision(gift, menu, cap)
     reviewed, warnings = _review(json.dumps({"action": "gift", "gift": gift}), turn, menu)
     assert result == _match_gift(gift, menu, cap) == reviewed["gift"] == (gift if ok else None)
@@ -207,7 +210,7 @@ async def test_no_reusable_cli_id_while_in_flight_or_after_a_private_handoff(tmp
 
     async def run(proc, argv, timeout, *, on_line=None, hide=True):
         if argv[1] == "mcp":
-            return 0, f"live_companion stdio enabled {bridge}".encode()
+            return 0, f'live_companion stdio enabled "{sys.executable}" -I -B -X utf8 "{bridge}"\n'.encode()
         assert timeout is None
         events.append(("prior_used", "synthetic-prior" in argv))
         events.append(("generation", w.runner._cli_stream_end_count == w.stream_end_count))
@@ -256,7 +259,7 @@ async def test_agy_never_launches_from_stale_workspace_or_policy(tmp_path, monke
     async def fake(proc, argv, timeout, **kw):
         if argv[1] == "mcp":
             setups.append(True)
-            return 0, f"live_companion stdio enabled {bridge}".encode()
+            return 0, f'live_companion stdio enabled "{sys.executable}" -I -B -X utf8 "{bridge}"\n'.encode()
         launches.append(True)
         w.last_read = time.monotonic()
         # The next owned child cannot reuse the old file when its policy

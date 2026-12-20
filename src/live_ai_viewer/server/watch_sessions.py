@@ -14,6 +14,7 @@ from .private_state import PrivateStateError, assert_local_state_location, asser
 
 KINDS = ("codex", "agy", "api")
 MAX_SCOPES_PER_KIND = 64
+_SCHEMA_VERSION = 2
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$")
 _SCOPE_RE = re.compile(r"^(?:room:[1-9][0-9]{0,18}|share)$")
 
@@ -47,18 +48,37 @@ def _unique_fields(pairs):
 
 
 def _validate_reset_payload(raw: dict) -> None:
-    """Don't clear ambiguous/corrupt files by silently discarding bad records."""
+    """Recognize legacy and current rows without silently repairing either."""
     for kind, entries in raw.items():
         if kind not in KINDS or not isinstance(entries, dict):
             raise ValueError
         for scope, entry in entries.items():
             if (not _SCOPE_RE.fullmatch(scope) or not isinstance(entry, dict)
-                    or not set(entry) <= {"id", "updated_at"} or not valid_session_id(entry.get("id"))):
+                    or not set(entry) <= {"id", "updated_at", "schema_version"}
+                    or not valid_session_id(entry.get("id"))):
+                raise ValueError
+            version = entry.get("schema_version", 1)
+            if type(version) is not int or not 0 <= version <= _SCHEMA_VERSION:
                 raise ValueError
             if "updated_at" in entry:
                 ts = entry["updated_at"]
                 if type(ts) not in (float, int) or not 0 <= ts <= 2**53:
                     raise ValueError
+
+
+_Records = dict[str, dict[str, dict[str, object]]]
+
+
+def _is_current(entry: dict[str, object]) -> bool:
+    version = entry.get("schema_version")
+    return type(version) is int and version == _SCHEMA_VERSION
+
+
+def _reusable(records: _Records) -> _Records:
+    return {
+        kind: {scope: entry for scope, entry in records.get(kind, {}).items() if _is_current(entry)}
+        for kind in KINDS
+    }
 
 
 class SessionStore:
@@ -67,7 +87,8 @@ class SessionStore:
     def __init__(self, root: Path) -> None:
         self.path = Path(root) / ".runtime/data/watch-sessions.json"
         self._lock = threading.Lock()
-        self._memory: dict[str, dict[str, dict[str, object]]] = {kind: {} for kind in KINDS}
+        self._disk_backed = False
+        self._memory: _Records = {kind: {} for kind in KINDS}
 
     def _can_access_disk(self, *, create: bool = False) -> bool:
         parent = self.path.parent
@@ -89,66 +110,52 @@ class SessionStore:
 
     def _write_available_locked(self) -> bool:
         if self._can_access_disk(create=True):
+            self._disk_backed = True
             return True
         # A deliberately volatile instance has no runtime directory at all.
-        # An existing but inaccessible store is never a successful memory-only reset.
+        # Never fall back to stale memory if an existing store disappears.
         try:
             self.path.parent.parent.lstat()
         except FileNotFoundError:
-            return False
+            if not self._disk_backed:
+                return False
         raise OSError("history storage unavailable")
 
-    def _load_locked(self, *, strict: bool = False, reset: bool = False) -> None:
-        if strict or reset:
-            if not self._write_available_locked():
-                return
-            try:
-                self.path.lstat()
-            except FileNotFoundError:
-                return
-        elif not self._can_access_disk(create=False):
-            return
+    def _load_locked(self, *, strict: bool = False) -> _Records | None:
+        # Return the original rows for scoped writes. Legacy rows can be
+        # deleted explicitly, but are never copied into the reusable cache.
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"),
-                             object_pairs_hook=_unique_fields if reset else None)
+            if not self._write_available_locked():
+                return {kind: entries.copy() for kind, entries in self._memory.items()}
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+            except FileNotFoundError:
+                return {kind: {} for kind in KINDS}
             if not isinstance(raw, dict):
                 raise ValueError
-            if reset:
-                _validate_reset_payload(raw)
+            _validate_reset_payload(raw)
         except (OSError, ValueError, RecursionError):
-            if strict or reset:
+            if strict:
                 raise OSError("history storage unavailable") from None
-            return
-        loaded: dict[str, dict[str, dict[str, object]]] = {kind: {} for kind in KINDS}
-        for kind in KINDS:
-            entries = raw.get(kind)
-            if not isinstance(entries, dict):
-                continue
-            for scope, entry in entries.items():
-                if not isinstance(scope, str) or not _SCOPE_RE.fullmatch(scope) or not isinstance(entry, dict):
-                    continue
-                sid = valid_session_id(entry.get("id"))
-                if not sid:
-                    continue
-                ts = session_timestamp(entry.get("updated_at"))
-                loaded[kind][scope] = {"id": sid, "updated_at": ts}
-        self._memory = loaded
+            return None
+        return raw
 
-    def _trim_locked(self) -> None:
-        for kind in KINDS:
-            entries = self._memory[kind]
-            if len(entries) <= MAX_SCOPES_PER_KIND:
-                continue
-            ordered = sorted(
-                entries.items(),
-                key=lambda item: float(item[1].get("updated_at", 0.0)),
-                reverse=True,
-            )
-            self._memory[kind] = dict(ordered[:MAX_SCOPES_PER_KIND])
+    @staticmethod
+    def _trim_new_entries(entries: dict[str, dict[str, object]]) -> None:
+        # Enforce the reuse cap only on new entries, when adding history.
+        # Detached/cleared scopes must not modify other old or new entries.
+        ordered = sorted(
+            (scope for scope, entry in entries.items() if _is_current(entry)),
+            key=lambda scope: session_timestamp(entries[scope].get("updated_at")),
+            reverse=True,
+        )
+        for scope in ordered[MAX_SCOPES_PER_KIND:]:
+            del entries[scope]
 
-    def _save_locked(self) -> None:
-        self._trim_locked()
+    def _save_locked(self, records: _Records) -> None:
+        reusable = _reusable(records)
         if not self._write_available_locked():
+            self._memory = reusable
             return
         temp = self.path.parent / f"watch-sessions-{secrets.token_hex(8)}.new"
         owned = False
@@ -156,12 +163,13 @@ class SessionStore:
             with open(temp, "x", encoding="ascii", opener=lambda p, flags: os.open(p, flags, 0o600)) as handle:
                 owned = True
                 assert_private_state_path(temp, directory=False)
-                json.dump(self._memory, handle, ensure_ascii=True, separators=(",", ":"))
+                json.dump(records, handle, ensure_ascii=True, separators=(",", ":"))
             # The verified inode moves within the same directory. Nothing
             # fallible follows the replace: it is the transaction commit point.
             assert_private_state_path(temp, directory=False)
             temp.replace(self.path)
             owned = False
+            self._memory = reusable
         except (OSError, ValueError):
             raise OSError("history storage unavailable") from None
         finally:
@@ -173,7 +181,10 @@ class SessionStore:
         if kind not in KINDS or not _SCOPE_RE.fullmatch(scope):
             return ""
         with self._lock:
-            self._load_locked()
+            records = self._load_locked()
+            if records is None:
+                return ""
+            self._memory = _reusable(records)
             entry = self._memory[kind].get(scope)
             return str(entry["id"]) if entry else ""
 
@@ -182,28 +193,28 @@ class SessionStore:
         if kind not in KINDS or not _SCOPE_RE.fullmatch(scope) or not sid:
             return False
         with self._lock:
-            self._load_locked(strict=True)
-            previous = {k: entries.copy() for k, entries in self._memory.items()}
-            self._memory[kind][scope] = {"id": sid, "updated_at": time.time()}
-            try:
-                self._save_locked()
-            except OSError:
-                self._memory = previous
-                raise
+            records = self._load_locked(strict=True)
+            assert records is not None
+            entries = records.setdefault(kind, {})
+            entries[scope] = {"id": sid, "updated_at": time.time(), "schema_version": _SCHEMA_VERSION}
+            self._trim_new_entries(entries)
+            self._save_locked(records)
             return True
 
     def _remove_locked(
-        self, scope: str, targets: tuple[str, ...], *, reset: bool = False,
+        self, scope: str, targets: tuple[str, ...], *, reusable_only: bool = False,
     ) -> dict[str, dict[str, object]]:
-        self._load_locked(strict=True, reset=reset)
-        previous = {k: entries.copy() for k, entries in self._memory.items()}
-        removed = {k: self._memory[k].pop(scope) for k in targets if scope in self._memory[k]}
+        records = self._load_locked(strict=True)
+        assert records is not None
+        removed = {}
+        for kind in targets:
+            entry = records.get(kind, {}).get(scope)
+            if entry is not None and (not reusable_only or _is_current(entry)):
+                removed[kind] = records[kind].pop(scope)
         if removed:
-            try:
-                self._save_locked()
-            except OSError:
-                self._memory = previous
-                raise
+            self._save_locked(records)
+        else:
+            self._memory = _reusable(records)
         return removed
 
     def take_for_run(self, kind: str, scope: str) -> str:
@@ -211,7 +222,7 @@ class SessionStore:
         if kind not in ("codex", "agy") or not _SCOPE_RE.fullmatch(scope):
             return ""
         with self._lock:
-            removed = self._remove_locked(scope, (kind,))
+            removed = self._remove_locked(scope, (kind,), reusable_only=True)
             return str(removed[kind]["id"]) if kind in removed else ""
 
     def clear(self, scope: str, kind: str | None = None) -> bool:
@@ -221,11 +232,14 @@ class SessionStore:
         if not targets:
             return False
         with self._lock:
-            return bool(self._remove_locked(scope, targets, reset=True))
+            return bool(self._remove_locked(scope, targets))
 
     def status(self, scope: str) -> dict[str, bool]:
         if not _SCOPE_RE.fullmatch(scope):
             return {kind: False for kind in KINDS}
         with self._lock:
-            self._load_locked()
+            records = self._load_locked()
+            if records is None:
+                return {kind: False for kind in KINDS}
+            self._memory = _reusable(records)
             return {kind: scope in self._memory[kind] for kind in KINDS}

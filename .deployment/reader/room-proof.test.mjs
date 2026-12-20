@@ -18,10 +18,12 @@ async function runReader(caseData, expectedCode = 0) {
     for (const file of ['reader.mjs', 'outputs.mjs', 'battery-balance.mjs']) {
       await writeFile(join(folder, file), await readFile(new URL(file, import.meta.url)));
     }
-    if (caseData.afterDelivery || caseData.scanProbe) {
-      // Stub only the output boundary: this runs the actual Reader polling,
-      // proof and receipt code. No browser, platform or live action is used.
+    if (caseData.afterDelivery || caseData.scanProbe || caseData.accountProbe) {
+      // Stub only click/scan effects. The actual browser account binder and
+      // verifier still execute against the synthetic renderer objects.
+      await writeFile(join(folder, 'account-proof.mjs'), await readFile(join(folder, 'outputs.mjs')));
       await writeFile(join(folder, 'outputs.mjs'),
+        "export { lockPageAccount, samePageAccount } from './account-proof.mjs';\n" +
         'export const deliver = frame => frame.syntheticDelivery();\n' +
         'export const scan = (frame, active) => frame.syntheticScan(active);\n');
     }
@@ -31,13 +33,19 @@ async function runReader(caseData, expectedCode = 0) {
     });
     const closed = once(child, 'close');
     const rows = [], events = [];
-    let navigated = false, triedWrite = false, triedScan = false;
+    let navigated = false, triedWrite = false, triedScan = false, triedAccountWrite = false, retriedAfterLoss = false;
+    const command = payload => child.stdin.write(JSON.stringify(payload) + '\n');
     createInterface({ input: child.stderr }).on('line', line => {
       const e = JSON.parse(line);
       events.push(e);
       if (caseData.closeDuringLaunch && e.type === 'launch-pending') child.stdin.end();
       if (caseData.revokeScan && e.type === 'scan-start')
         child.stdin.write(JSON.stringify({kind:'permissions', revision:38, scan:false}) + '\n');
+      if (caseData.mediaEpochDuringScan && e.type === 'scan-start' && e.number === 1) {
+        // Same ordering as the service for an audio-only observation change.
+        command({kind:'media', audioEpoch:3, observationEpoch:1, audio:true});
+        command({kind:'permissions', revision:38, scan:true});
+      }
     });
     createInterface({ input: child.stdout }).on('line', line => {
       const row = JSON.parse(line);
@@ -54,15 +62,33 @@ async function runReader(caseData, expectedCode = 0) {
         child.stdin.write(JSON.stringify({kind:'chat', revision:37, id:'dry-write', text:'synthetic'}) + '\n');
       }
       if (row.receipt === 'dry-write') child.stdin.end();
+      if (caseData.accountProbe) {
+        if (row.status === 'playing' && !triedScan) {
+          triedScan = true;
+          command({kind:'permissions', revision:37, scan:true});
+          if (caseData.accountProbe === 'guest')
+            command({kind:'gift', id:'guest-probe', revision:37});
+        }
+        if (row.menu && !triedAccountWrite && ['same', 'after-click'].includes(caseData.accountProbe)) {
+          triedAccountWrite = true;
+          command({kind:'gift', id:'account-probe', revision:37});
+        }
+        if (row.status === 'playing' && !retriedAfterLoss && rows.some(r => r.roomRejection === 'account_changed')) {
+          retriedAfterLoss = true;
+          // The fixture has restored its original account in the meantime.
+          command({kind:'permissions', revision:38, scan:true});
+          command({kind:'gift', id:'after-loss-probe', revision:38});
+        }
+      }
       if (row.status === 'room_unverified' && rows.some(r => r.status === 'chat_only')) {
         navigated = true;
         return;
       }
-      if (!caseData.next && (row.status === 'room_unverified' || row.localPreview)) child.stdin.end();
+      if (!caseData.next && !caseData.accountProbe && (row.status === 'room_unverified' || row.localPreview)) child.stdin.end();
       if (caseData.next && navigated && (row.status === 'chat_only' || row.roomRejection === 'room_mismatch')) child.stdin.end();
     });
     // Give a denial time to survive the next poll; close only this synthetic process.
-    const limit = setTimeout(() => child.stdin.end(), caseData.scanProbe ? 1700 : (caseData.next ? 950 : 900));
+    const limit = setTimeout(() => child.stdin.end(), caseData.scanProbe || caseData.accountProbe ? 1700 : (caseData.next ? 950 : 900));
     const hard = setTimeout(() => child.kill(), caseData.closeMode || caseData.closeDuringLaunch ? 6500 : 3800);
     try {
       const [code] = await closed;
@@ -402,6 +428,50 @@ test('revocation during an in-flight read-only scan suppresses late menu publica
   const {rows,events} = await runReader({preview:true, scanProbe:true, revokeScan:true});
   assert.ok(events.some(e => e.type === 'scan-end' && !e.current));
   assert.ok(!rows.some(r => r.menu));
+});
+
+test('an audio observation epoch drops the old scan and publishes only the rescan revision', async () => {
+  const {rows,events} = await runReader({preview:true, scanProbe:true, mediaEpochDuringScan:true});
+  assert.deepEqual(events.filter(e => e.type === 'scan-end').map(e => [e.number,e.current]), [[1,false],[2,true]]);
+  assert.ok(rows.some(row => row.status === 'playing' && row.observationEpoch === 0));
+  assert.ok(rows.some(row => row.status === 'playing' && row.observationEpoch === 1));
+  assert.deepEqual(rows.filter(row => row.menu).map(row => [row.revision,row.menu.map(item => item.name)]),
+    [[38,['synthetic menu item 2']]]);
+  assert.equal(events.filter(e => e.type === 'synthetic-account-binding').length, 1);
+});
+
+test('same renderer account permits a scan and synthetic action across polls', async () => {
+  const {rows,events} = await runReader({preview:true, accountProbe:'same'});
+  assert.ok(rows.filter(row => row.status === 'playing' && row.loggedIn).length >= 2);
+  assert.deepEqual(rows.filter(row => row.menu).map(row => row.revision), [37]);
+  assert.deepEqual(rows.filter(row => row.receipt).map(row => [row.receipt,row.outcome]), [['account-probe','submitted']]);
+  assert.equal(events.filter(e => e.type === 'synthetic-account-binding').length, 1);
+  assert.equal(events.filter(e => e.type === 'synthetic-delivery').length, 1);
+  assert.ok(!rows.some(row => row.roomRejection === 'account_changed'));
+  assert.doesNotMatch(JSON.stringify(rows), /741005[23]|space\.bilibili\.com|"uid"/);
+});
+for (const accountProbe of ['between-ticks','without-profile','before-scan-completion','before-menu','new-document','after-click']) {
+  test('Reader revokes once and never adopts another/restored account: ' + accountProbe, async () => {
+    const {rows,events} = await runReader({preview:true, accountProbe});
+    const revokes = rows.filter(row => row.roomRejection === 'account_changed');
+    assert.deepEqual(revokes, [{status:'room_unverified',exactRoom:false,roomRejection:'account_changed'}]);
+    const later = rows.slice(rows.indexOf(revokes[0]) + 1);
+    assert.ok(later.some(row => row.status === 'playing' && row.exactRoom && row.loggedIn === false && row.readOnlyVideo === true));
+    assert.ok(!later.some(row => row.loggedIn || row.menu || row.walletReadId || row.kind === 'wallet_sighting'));
+    assert.ok(later.some(row => row.receipt === 'after-loss-probe' && row.outcome === 'blocked'));
+    assert.equal(events.filter(e => e.type === 'synthetic-account-binding').length, 1);
+    assert.equal(events.filter(e => e.type === 'synthetic-delivery').length, accountProbe === 'after-click' ? 1 : 0);
+    if (accountProbe === 'after-click') assert.deepEqual(rows.filter(row => row.receipt === 'account-probe').map(row => row.outcome), ['unknown']);
+    if (accountProbe === 'before-menu' || accountProbe === 'before-scan-completion') assert.ok(!rows.some(row => row.menu));
+    assert.doesNotMatch(JSON.stringify({rows,events}), /741005[23]|space\.bilibili\.com|"uid"/);
+  });
+}
+test('a never-bound guest can watch without account-change warnings or outputs', async () => {
+  const {rows,events} = await runReader({preview:true, accountProbe:'guest'});
+  assert.ok(rows.some(row => row.status === 'playing' && row.exactRoom && row.loggedIn === false));
+  assert.ok(rows.some(row => row.receipt === 'guest-probe' && row.outcome === 'blocked'));
+  assert.ok(!rows.some(row => row.roomRejection === 'account_changed' || row.menu));
+  assert.ok(!events.some(e => ['synthetic-account-binding','synthetic-delivery','scan-start'].includes(e.type)));
 });
 
 const terminalRows = rows => rows.filter(r =>

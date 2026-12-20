@@ -1,21 +1,35 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-import { scan, deliver as deliverFromReader } from './outputs.mjs';
+import { scan as scanInReader, deliver as deliverFromReader, lockPageAccount, samePageAccount } from './outputs.mjs';
 
 const TARGET_URL = 'https://live.bilibili.com/12345';
 
 // No live origin is permitted: intercepted fixture documents only; block
 // service workers, browser background networking and external DNS resolution.
-const offlineArgs = ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'];
+const offlineArgs = ['--disable-background-networking', '--proxy-server=http://127.0.0.1:9', '--host-resolver-rules=MAP * ~NOTFOUND'];
 const profile = '<header><a class="header-entry-avatar" href="https://space.bilibili.com/700001">合成账号</a></header>';
 const fixtureRooms = new Map([[TARGET_URL, '12345'], ['https://live.bilibili.com/998877', '998877'],
   ['https://live.bilibili.com/900000000000000123', '900000000000000123']]);
 const roomEvidence = id => '<script>window.BilibiliLive={ROOMID:' + JSON.stringify(id) + '}</script>';
-function deliver(target, action, current, offers, mousePage = target, proof = null) {
+function fixtureProof(mousePage) {
   // Synthetic producers supply the same positive canonical-room contract as Reader.
   const topUrl = mousePage.url(), roomId = fixtureRooms.get(topUrl);
   assert.ok(roomId, 'only intercepted fixture documents may be used');
-  return deliverFromReader(target, action, current, offers, mousePage, proof || {topUrl, target: roomId, roomId});
+  return {topUrl, target: roomId, roomId};
+}
+async function withFixtureAccount(target, proof, run) {
+  const account = await lockPageAccount(target, proof);
+  assert.ok(account, 'fixture has a positive account binding');
+  try { return await run(account); } finally { await account.dispose(); }
+}
+function scan(target, active, mousePage = target) {
+  const proof = fixtureProof(mousePage);
+  return withFixtureAccount(target, proof, account => scanInReader(target, active, mousePage, proof, account, () => {}));
+}
+function deliver(target, action, current, offers, mousePage = target, proof = fixtureProof(mousePage)) {
+  proof ||= fixtureProof(mousePage);
+  return withFixtureAccount(target, proof,
+    account => deliverFromReader(target, action, current, offers, mousePage, proof, account, () => {}));
 }
 const SYNTHETIC_HTML = `<!doctype html>
 <html lang="zh-CN">
@@ -344,10 +358,13 @@ try {
 
   // Simulate a DOM change on the last IPC hop, after all Node-side checks.
   // Only the fixture changes: scan/deliver themselves run unmodified.
-  const mutateBeforeCommit = (page, mutate) => new Proxy(page, {
+  const mutateBeforeCommit = (page, mutate, argument, observed) => new Proxy(page, {
     get(target, key) {
       if (key === 'evaluate') return async (fn, arg) => {
-        if (arg?.commit || arg?.op === 'chat') await target.evaluate(mutate);
+        if (arg?.commit || arg?.op === 'chat') {
+          await target.evaluate(mutate, argument);
+          observed?.();
+        }
         return target.evaluate(fn, arg);
       };
       const v = target[key];
@@ -424,6 +441,276 @@ try {
   assert.equal(uncertain.chatClicks, finalState.chatClicks + 2);
   assert.equal(uncertain.giftClicks, finalState.giftClicks + 2);
   assert.equal(uncertain.rechargeClicks, 0);
+
+  // Count actual click events in the fixture, not only submissions accepted by
+  // its mock handler (a wrong target could have no handler at all).
+  let p0Blocked = 0, p0Positive = 0;
+  async function clickCounter(p) {
+    await p.evaluate(() => {
+      window.__p0Clicks = 0;
+      document.addEventListener('click', () => ++window.__p0Clicks, true);
+    });
+    return () => p.evaluate(() => window.__p0Clicks);
+  }
+  async function blockedWithoutClick(label, send, clicks) {
+    const before = await clicks();
+    assert.equal(await send(), 'blocked', label);
+    assert.equal(await clicks(), before, label + ': zero clicks');
+    ++p0Blocked;
+  }
+  async function blockedAtCommit(label, p, send, clicks, mutate, arg) {
+    let ran = 0;
+    await blockedWithoutClick(label, () => send(mutateBeforeCommit(p, mutate, arg, () => ++ran)), clicks);
+    assert.equal(ran, 1, label + ': reached final guard');
+  }
+  async function acceptedOnce(label, send, clicks) {
+    const before = await clicks();
+    assert.equal(await send(), 'submitted', label);
+    assert.equal(await clicks(), before + 1, label + ': exactly one fixture click');
+    ++p0Positive;
+  }
+
+  // Reuse the intercepted legacy document, but start with fresh mock state.
+  await page.goto(TARGET_URL);
+  const legacyClicks = await clickCounter(page);
+  await page.evaluate(() => {
+    window.__p0Card = 'editable';
+    const card = document.querySelector('.gift-card');
+    card.querySelector('input').addEventListener('input', () => {
+      if (window.__p0Card === 'id-after-fill') card.dataset.giftId = '511';
+    });
+    for (const [i, tile] of [...document.querySelectorAll('.gift-item')].entries()) {
+      tile.addEventListener('mouseenter', () => {
+        const mode = window.__p0Card;
+        card.querySelector('input').hidden = mode === 'fixed' || mode === 'no-input';
+        if (mode === 'fixed') card.querySelector('button').textContent = '赠送1个';
+        if (mode === 'with-id') card.dataset.giftId = String(510 + i);
+        else delete card.dataset.giftId;
+      });
+    }
+  });
+  const cardCase = val => page.evaluate(v => { window.__p0Card = v; }, val);
+  const legacy = await scan(page, () => true);
+  const legacyOne = (target = page, list = legacy, quantity = 1) => deliver(target, {
+    kind: 'gift', name: '辣条', unit: 10, quantity, deadline: Date.now() + 5000,
+  }, () => true, list, page);
+  const cardInput = page.locator('.gift-card input');
+  for (const fixed of [false, true]) {
+    await blockedAtCommit('legacy input disappears; button fixed=' + fixed, page, legacyOne, legacyClicks, fixed => {
+      const card = document.querySelector('.gift-card');
+      card.querySelector('input').hidden = true;
+      if (fixed) card.querySelector('button').textContent = '赠送1个';
+    }, fixed);
+    assert.equal(await cardInput.inputValue(), '1', 'the hidden DOM value was retained');
+    await cardInput.evaluate(el => { el.hidden = false; });
+  }
+  await blockedAtCommit('visible legacy input plus fixed-one button', page, legacyOne, legacyClicks, () => {
+    document.querySelector('.gift-card button').textContent = '赠送1个';
+  });
+  const appendCardTotal = html => document.querySelector('.gift-card').insertAdjacentHTML('beforeend', html);
+  for (const html of [
+    '<div class="p0 gift-total">总价：20电池</div>',
+    '<div class="p0">总额：暂不可用</div>',
+    '<div class="p0" data-gift-total="">10电池</div>',
+    '<div class="p0" data-gift-total="20">10电池</div>',
+    '<div class="p0 gift-total"></div>',
+    '<svg class="p0 gift-total"><text>总额：暂不可用</text></svg>',
+    '<div class="p0" data-gift-total="10">未知</div>',
+    '<div class="p0 gift-info-panel"><span data-gift-total="20"></span></div>',
+    '<div class="p0 gift-info-panel"><span class="gift-total">11电池</span></div>',
+  ]) {
+    await blockedAtCommit('legacy total ' + html, page, legacyOne, legacyClicks, appendCardTotal, html);
+    await page.locator('.gift-card .p0').evaluate(e => e.remove());
+  }
+  await acceptedOnce('valid attribute-only total on a child', () => legacyOne(mutateBeforeCommit(page,
+    appendCardTotal, '<div class="p0" data-gift-total="10"></div>')), legacyClicks);
+  await page.locator('.gift-card .p0').evaluate(e => e.remove());
+  await acceptedOnce('matching total inside presentation-only legacy wrapper', () => legacyOne(mutateBeforeCommit(
+    page, appendCardTotal, '<div class="p0 gift-info-panel"><span data-gift-total="10"></span></div>')), legacyClicks);
+  await page.locator('.gift-card .p0').evaluate(e => e.remove());
+  await acceptedOnce('valid attribute-only total on owner', () => legacyOne(mutateBeforeCommit(page, () => {
+    document.querySelector('.gift-card').dataset.giftTotal = '10';
+  })), legacyClicks);
+  await page.locator('.gift-card').evaluate(e => { delete e.dataset.giftTotal; });
+  const ownerUnit = n => {
+    const card = document.querySelector('.gift-card');
+    card.dataset.giftTotal = '20';
+    window.__p0Unit = document.createTextNode('单价：' + n + '电池'); card.append(window.__p0Unit);
+  };
+  const resetUnit = () => page.evaluate(() => {
+    delete document.querySelector('.gift-card').dataset.giftTotal;
+    window.__p0Unit.remove(); delete window.__p0Unit;
+  });
+  await acceptedOnce('owner total and separately labeled direct unit both agree',
+    () => legacyOne(mutateBeforeCommit(page, ownerUnit, 10), legacy, 2), legacyClicks);
+  await resetUnit();
+  await blockedAtCommit('conflicting direct unit next to owner total', page, t => legacyOne(t, legacy, 2),
+    legacyClicks, ownerUnit, 11);
+  await resetUnit();
+  await blockedAtCommit('owner attribute and second total conflict', page, legacyOne, legacyClicks, () => {
+    const card = document.querySelector('.gift-card');
+    card.dataset.giftTotal = '10';
+    card.insertAdjacentHTML('beforeend', '<div class="p0 gift-total">11电池</div>');
+  });
+  await page.locator('.gift-card').evaluate(e => { delete e.dataset.giftTotal; e.querySelector('.p0').remove(); });
+  await acceptedOnce('legacy quantity and total both equal two at commit', () => legacyOne(
+    mutateBeforeCommit(page, appendCardTotal, '<div class="p0 gift-total">总价：20电池</div>'), legacy, 2), legacyClicks);
+  await page.locator('.gift-card .p0').evaluate(e => e.remove());
+
+  await cardCase('fixed');
+  const fixedCard = await scan(page, () => true);
+  assert.equal(fixedCard.find(x => x.name === '辣条')?.supportsQty, false);
+  await acceptedOnce('unique explicitly fixed-one legacy button', () => legacyOne(page, fixedCard), legacyClicks);
+  await cardCase('no-input');
+  await blockedWithoutClick('generic legacy button without count', () => legacyOne(page, fixedCard), legacyClicks);
+  assert.deepEqual(await scan(page, () => true), []);
+  await cardCase('fixed');
+  await blockedWithoutClick('scan had a count; pre-fill quote is now fixed-one', () => legacyOne(page, legacy), legacyClicks);
+
+  await cardCase('with-id');
+  const cardIdOnly = await scan(page, () => true);
+  assert.equal(cardIdOnly.find(x => x.name === '辣条')?.giftId, '511', 'retain the ID from the card itself');
+  const onlyId = target => legacyOne(target, cardIdOnly);
+  await acceptedOnce('card-only ID remains verified', () => onlyId(page), legacyClicks);
+  const changeCardId = value => {
+    const card = document.querySelector('.gift-card');
+    if (card.dataset.giftId !== '511') throw new Error('fixture did not acquire the expected ID');
+    if (value) card.dataset.giftId = value;
+    else delete card.dataset.giftId;
+  };
+  await blockedAtCommit('ID first seen at pre-fill disappears at commit', page, legacyOne, legacyClicks, changeCardId, '');
+  for (const newId of ['', '512']) {
+    await blockedAtCommit('card-only ID lost/changed: ' + newId, page, onlyId, legacyClicks, changeCardId, newId);
+  }
+  await cardCase('id-after-fill');
+  const afterFillOnly = target => legacyOne(target, legacy, 2);
+  for (const newId of ['', '512']) {
+    await blockedAtCommit('ID first seen after filling count is lost/changed: ' + newId,
+      page, afterFillOnly, legacyClicks, changeCardId, newId);
+  }
+  await acceptedOnce('ID first seen after filling count remains stable', () => afterFillOnly(page), legacyClicks);
+  await cardCase('editable');
+  await blockedWithoutClick('scanned card-only ID missing already at pre-fill', () => onlyId(page), legacyClicks);
+  await cardCase('with-id');
+  await page.locator('.gift-item').nth(1).evaluate(el => { el.dataset.giftId = '511'; });
+  const bothIds = await scan(page, () => true);
+  assert.equal(bothIds.find(x => x.name === '辣条')?.giftId, '511');
+  await cardCase('id-after-fill');
+  const tileIdOnly = await scan(page, () => true);
+  await blockedAtCommit('ID on tile cannot mask the new card ID source lost after fill',
+    page, t => legacyOne(t, tileIdOnly, 2), legacyClicks, changeCardId, '');
+  await cardCase('with-id');
+  for (const selector of ['.gift-card', '.gift-item[data-index="1"]']) {
+    await blockedAtCommit('one ID source may not mask another: ' + selector,
+      page, t => legacyOne(t, bothIds), legacyClicks, sel => { delete document.querySelector(sel).dataset.giftId; }, selector);
+  }
+
+  // Reuse exactly one opaque account binding across several real output
+  // calls. Change only the synthetic DOM; intercepted documents have no I/O.
+  for (const scenario of ['replaces-at-commit', 'vanishes-at-commit', 'changes-after-click']) {
+    await page.goto(TARGET_URL);
+    const accountClicks = await clickCounter(page);
+    const proof = fixtureProof(page);
+    const offers = await scan(page, () => true);
+    await withFixtureAccount(page, proof, async account => {
+      assert.doesNotMatch(JSON.stringify(await account.jsonValue()), /700001|700002|account|doc/i);
+      const outcomes = [];
+      let revoked = false, changes = 0;
+      const lost = () => { revoked = true; ++changes; };
+      const active = () => !revoked;
+      const runGift = target => deliverFromReader(target, {
+        kind: 'gift', name: '辣条', unit: 10, quantity: 1, deadline: Date.now() + 5000,
+      }, active, offers, page, proof, account, lost);
+      assert.equal(await samePageAccount(page, account), true);
+      assert.deepEqual(await scanInReader(page, active, page, proof, account, lost), offers);
+      outcomes.push(await runGift(page));
+      assert.equal(outcomes[0], 'submitted', scenario);
+      assert.equal(await accountClicks(), 1);
+      if (scenario === 'changes-after-click') {
+        await page.evaluate(() => {
+          document.querySelector('.gift-card button').addEventListener('click', () => {
+            document.querySelector('header a').href = 'https://space.bilibili.com/700002';
+          }, {once: true});
+        });
+        outcomes.push(await runGift(page));
+        assert.equal(outcomes.at(-1), 'unknown', scenario);
+        assert.equal(await accountClicks(), 2, 'do not retry after the fixture click');
+      } else {
+        let commits = 0;
+        const transient = new Proxy(page, {
+          get(target, key) {
+            if (key === 'evaluate') return async (fn, args) => {
+              if (!args?.commit) return target.evaluate(fn, args);
+              ++commits;
+              await target.evaluate(v => {
+                const link = document.querySelector('header a');
+                if (v === 'replaces-at-commit') link.href = 'https://space.bilibili.com/700002';
+                else link.hidden = true;
+              }, scenario);
+              // Restore before the outer caller sees the refused result.
+              try { return await target.evaluate(fn, args); }
+              finally { await target.evaluate(() => {
+                const link = document.querySelector('header a');
+                link.hidden = false; link.href = 'https://space.bilibili.com/700001';
+              }); }
+            };
+            const v = target[key];
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+        outcomes.push(await runGift(transient));
+        assert.equal(commits, 1, 'the same-call account guard was reached');
+        assert.equal(outcomes.at(-1), 'blocked', scenario);
+        assert.equal(await accountClicks(), 1, 'zero extra clicks after the refusal');
+        assert.equal(await samePageAccount(page, account), true, 'old ID returned before a subsequent poll');
+      }
+      assert.equal(changes, 1, 'the account-loss event is not swallowed by the output guard');
+      assert.equal(await runGift(page), 'blocked');
+      assert.deepEqual(await scanInReader(page, active, page, proof, account, lost), []);
+      assert.equal(await accountClicks(), scenario === 'changes-after-click' ? 2 : 1);
+    });
+  }
+  await page.goto(TARGET_URL);
+  const deadlineClicks = await clickCounter(page);
+  const deadlineProof = fixtureProof(page);
+  const deadlineOffers = await scan(page, () => true);
+  await withFixtureAccount(page, deadlineProof, async account => {
+    for (const kind of ['chat', 'gift']) {
+      let reached = 0;
+      const late = new Proxy(page, {
+        get(target, key) {
+          if (key === 'evaluate') return async (fn, args) => {
+            if (!args?.commit && args?.op !== 'chat') return target.evaluate(fn, args);
+            await target.evaluate(deadline => {
+              const avatar = document.querySelector('header a');
+              const measure = avatar.getBoundingClientRect, now = Date.now;
+              let reads = 0;
+              avatar.getBoundingClientRect = function () { ++reads; return measure.call(this); };
+              Date.now = () => reads >= 2 ? deadline : deadline - 1;
+              window.__restoreDeadlineClock = () => {
+                Date.now = now;
+                delete avatar.getBoundingClientRect;
+                delete window.__restoreDeadlineClock;
+                return reads;
+              };
+            }, args.expected.deadline);
+            try { return await target.evaluate(fn, args); }
+            finally { reached = await target.evaluate(() => window.__restoreDeadlineClock()); }
+          };
+          const v = target[key];
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      const payload = kind === 'chat' ? {text:'合成截止时间'} : {name:'辣条',unit:10,quantity:1};
+      let lost = 0;
+      assert.equal(await deliverFromReader(late, {kind, ...payload, deadline:Date.now() + 5000},
+        () => true, deadlineOffers, page, deadlineProof, account, () => ++lost), 'blocked', kind);
+      assert.equal(reached, 2, 'time expired during the last account check in the renderer');
+      assert.equal(lost, 0, 'an expired command is not an account change');
+      assert.equal(await deadlineClicks(), 0, 'the final deadline does not authorize a click');
+    }
+  });
+  console.log('P1 output fixtures: two final account refusals and two expired actions made zero clicks; one synthetic click retained as unknown.');
 
   // Also verify same-origin /blanc/<room> iframe rendering (activity rooms)
   const BLANC_URL = 'https://live.bilibili.com/blanc/12345';
@@ -644,6 +931,60 @@ try {
     const mState = await modernPage.evaluate(() => window.__modernState);
     assert.deepEqual(mState.chats, ['这波好帅']);
     assert.deepEqual(mState.gifts, ['人气票']);
+
+    await modernPage.evaluate(() => {
+      window.__modernState.failGiftToast = false;
+      document.getElementById('toast').style.display = 'none';
+      document.querySelector('#g-blind .panel-price').textContent = '1电池';
+    });
+    const tileClicks = await clickCounter(modernPage);
+    const noIds = await scan(modernPage, () => true);
+    assert.equal(noIds.length, 2);
+    assert.ok(noIds.every(o => !o.giftId && o.unit === 1), 'same-priced tiles have no ID');
+    const tileOne = target => deliver(target, {
+      kind: 'gift', name: '人气票', unit: 1, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, noIds, modernPage);
+    const appendTileTotal = html => document.querySelector('#g-pop').insertAdjacentHTML('beforeend', html);
+    for (const html of ['<div class="p0 total-price">2电池</div>', '<div class="p0">总计：未知</div>']) {
+      await blockedAtCommit('tile total ' + html, modernPage, tileOne, tileClicks, appendTileTotal, html);
+      await modernPage.locator('#g-pop .p0').evaluate(el => el.remove());
+    }
+    await acceptedOnce('visible tile name and matching total', () => tileOne(mutateBeforeCommit(modernPage,
+      appendTileTotal, '<div class="p0 total-price">合计：1电池</div>')), tileClicks);
+    await modernPage.locator('#g-pop .p0').evaluate(el => el.remove());
+    for (const kind of ['attribute-only', 'label-opacity', 'ancestor-opacity', 'child-opacity', 'transparent-ink']) {
+      await blockedAtCommit('no ID: unpainted live name (' + kind + ')', modernPage, tileOne, tileClicks, kind => {
+        const tile = document.getElementById('g-pop'), label = tile.querySelector('.gift-label');
+        if (kind === 'attribute-only') { tile.dataset.giftName = '人气票'; label.hidden = true; }
+        if (kind === 'label-opacity') label.style.opacity = '0';
+        if (kind === 'ancestor-opacity') {
+          const wrap = document.createElement('div');
+          wrap.className = 'p0-noink'; wrap.style.opacity = '0'; label.before(wrap); wrap.append(label);
+        }
+        if (kind === 'child-opacity') label.innerHTML = '<span style="opacity:0">人气票</span>';
+        if (kind === 'transparent-ink') label.style.color = 'transparent';
+      }, kind);
+      await modernPage.locator('#g-pop').evaluate(tile => {
+        const label = tile.querySelector('.gift-label'), wrap = tile.querySelector('.p0-noink');
+        if (wrap) wrap.replaceWith(label);
+        delete tile.dataset.giftName; label.hidden = false;
+        label.style.opacity = ''; label.style.color = ''; label.textContent = '人气票';
+      });
+    }
+    await acceptedOnce('no ID: visible name split between two painted spans', () => tileOne(mutateBeforeCommit(
+      modernPage, () => { document.querySelector('#g-pop .gift-label').innerHTML = '<span>人气</span><span>票</span>'; })), tileClicks);
+    await blockedAtCommit('reordered equal-price tile with hidden name and no stable ID', modernPage,
+      tileOne, tileClicks, () => {
+        const old = document.getElementById('g-pop'), replacement = document.getElementById('g-blind');
+        replacement.before(old);
+        old.classList.remove('hovered', 'mouse-in');
+        replacement.classList.add('hovered', 'mouse-in');
+        replacement.querySelector('.gift-label').hidden = true;
+      });
+    assert.deepEqual(await modernPage.evaluate(() => {
+      const atIndex = document.querySelectorAll('#gift-control-vm .gift-item')[1];
+      return [atIndex.id, atIndex.querySelector('.gift-label').hidden, atIndex.querySelector('.panel-price').innerText];
+    }), ['g-blind', true, '1电池']);
   } finally {
     await modernPage.close().catch(() => {});
   }
@@ -854,6 +1195,41 @@ try {
     assert.deepEqual((await b2026Page.evaluate(() => window.__b2026.sent)).slice(bState.sent.length),
       [{ via: 'panel', name: '人气票', qty: 3 }], 'only the fully bound batch was clicked once');
 
+    const panelClicks = await clickCounter(b2026Page);
+    const stableOne = target => deliver(target, {
+      kind: 'gift', name: '粉丝团灯牌', unit: 1, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, b2026Offers, b2026Page);
+    const markUnpainted = mode => {
+      const tile = document.querySelector('.gift-id-31164');
+      tile.dataset.giftName = mode === 'conflict' ? '另一件' : '粉丝团灯牌';
+      tile.querySelector('.gift-label').style.opacity = '0';
+      if (mode === 'none') {
+        tile.classList.remove('mouse-in');
+        tile.querySelector('.bottom-btn-section').style.display = 'block';
+      }
+      if (mode === 'two') document.querySelector('.gift-id-33988').classList.add('mouse-in');
+      const selected = document.querySelectorAll('.gift-item.mouse-in').length;
+      if (selected !== ({none: 0, two: 2, conflict: 1, unique: 1})[mode]) throw new Error('bad selection fixture');
+    };
+    const resetMark = () => b2026Page.evaluate(() => {
+      for (const el of document.querySelectorAll('.gift-item.mouse-in')) el.classList.remove('mouse-in');
+      const tile = document.querySelector('.gift-id-31164');
+      delete tile.dataset.giftName; tile.querySelector('.gift-label').style.opacity = '';
+      tile.querySelector('.bottom-btn-section').style.display = '';
+    });
+    for (const mode of ['none', 'two', 'conflict']) {
+      await blockedAtCommit('stable ID + unpainted name: ' + mode, b2026Page, stableOne, panelClicks, markUnpainted, mode);
+      await resetMark();
+    }
+    await acceptedOnce('stable ID + unique hovering tile can use the matching pre-hover name', () => stableOne(
+      mutateBeforeCommit(b2026Page, markUnpainted, 'unique')), panelClicks);
+    await resetMark();
+    for (const selector of ['.gift-id-33988', '.gift-sender-panel']) {
+      await blockedAtCommit('bound panel rejects malformed total on ' + selector, b2026Page, sendPanel, panelClicks,
+        sel => document.querySelector(sel).insertAdjacentHTML('beforeend', '<div class="p0">合计：未知</div>'), selector);
+      await b2026Page.locator(selector + ' .p0').evaluate(el => el.remove());
+    }
+
     // A generic tile control beside editable panel quantity is not an
     // independently fixed single. It must not be clicked with a stale count.
     const oneTile = b2026Page.locator('.gift-id-33988 .user-click-send-area');
@@ -919,7 +1295,11 @@ try {
 
     await b2026Page.evaluate(() => { window.__panelStartValue = '7'; });
     await oneTile.evaluate(el => { el.querySelector('div').textContent = '投喂1个'; });
-    assert.equal(await sendPanel(b2026Page, 1), 'submitted', 'independently fixed one-item button');
+    await blockedWithoutClick('fixed-one panel shortcut cannot overrule visible total of seven',
+      () => sendPanel(b2026Page, 1), panelClicks);
+    await b2026Page.evaluate(() => { window.__panelStartValue = '1'; });
+    await acceptedOnce('fixed-one shortcut with matching bound panel total',
+      () => sendPanel(b2026Page, 1), panelClicks);
     assert.deepEqual(await b2026Page.evaluate(() => window.__b2026.sent.at(-1)),
       { via: 'tile', name: '人气票', qty: 1 });
 
@@ -994,6 +1374,7 @@ try {
     await b2026Page.close().catch(() => {});
   }
 
+  console.log('P0 synthetic matrix: ' + p0Blocked + ' blocked with zero clicks; ' + p0Positive + ' valid with exactly one fixture click.');
   console.log('outputs.test.mjs 测试成功');
 } finally {
   if (page) {

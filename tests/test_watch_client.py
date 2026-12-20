@@ -14,6 +14,10 @@ from live_ai_viewer.server.watch import Watch
 from live_ai_viewer.server.watch_sessions import SessionStore
 
 
+def _agy_listing(bridge, *, status="enabled"):
+    return f'live_companion stdio {status} "{sys.executable}" -I -B -X utf8 "{bridge}"\n'.encode("utf-8")
+
+
 def _cli_workspace_fixture(root):
     # Match the desktop's legitimate setup, without launching it or a CLI.
     ensure_private_directory(root / ".runtime")
@@ -60,10 +64,15 @@ async def test_launch_revoke_and_filter_secrets(tmp_path, monkeypatch, kind):
     commands = []
     started = asyncio.Event()
     stopped = asyncio.Event()
+    agy_added = False
 
     async def run(self, argv, timeout, *, on_line=None, hide=True):
+        nonlocal agy_added
         commands.append(argv)
-        if argv[1] == "mcp":
+        if argv[1:3] == ["mcp", "list"]:
+            return 0, _agy_listing(tmp_path / ".deployment/watch-mcp.py") if agy_added else b""
+        if argv[1:3] == ["mcp", "add"]:
+            agy_added = True
             return 0, b""
         started.set()
         await stopped.wait()
@@ -90,12 +99,13 @@ async def test_launch_revoke_and_filter_secrets(tmp_path, monkeypatch, kind):
     else:
         assert commands[0][1:] == ["mcp", "list"]
         assert commands[1][1:4] == ["mcp", "add", "live_companion"]
-        assert "--print" in commands[2] and "--no-server" in commands[2]
-        assert "--print-timeout" in commands[2] and "0s" in commands[2]
-        assert "--output-format" in commands[2] and "stream-json" in commands[2]
-        assert "--disable-slash-commands" in commands[2]
-        assert "--settings" in commands[2]
-        assert any("agy-companion-settings.json" in arg for arg in commands[2])
+        assert commands[2][1:] == ["mcp", "list"]
+        assert "--print" in commands[3] and "--no-server" in commands[3]
+        assert "--print-timeout" in commands[3] and "0s" in commands[3]
+        assert "--output-format" in commands[3] and "stream-json" in commands[3]
+        assert "--disable-slash-commands" in commands[3]
+        assert "--settings" in commands[3]
+        assert any("agy-companion-settings.json" in arg for arg in commands[3])
     assert "20轮" not in companion.PROMPT and "20轮" not in companion.RESUME_PROMPT
     assert "reply_to_live" in companion.PROMPT and "reply_to_live" in companion.RESUME_PROMPT
     assert "frame_path" in companion.PROMPT and "frame_path" in companion.RESUME_PROMPT
@@ -252,7 +262,7 @@ async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path,
 
     async def run(self, argv, timeout, *, on_line=None, hide=True):
         if argv[1] == "mcp":
-            return 0, f"live_companion stdio enabled {bridge_path}\n".encode("utf-8")
+            return 0, _agy_listing(bridge_path)
         runs.append(argv)
         reader_epochs.append(w._reader_observation_epoch)
         if on_line is not None:
@@ -321,7 +331,7 @@ async def test_stale_session_auto_falls_back_to_fresh_run(tmp_path, monkeypatch,
 
     async def run(self, argv, timeout, *, on_line=None, hide=True):
         if argv[1] == "mcp":
-            return 0, f"live_companion stdio enabled {bridge_path}\n".encode("utf-8")
+            return 0, _agy_listing(bridge_path)
         main_calls.append(argv)
         if len(main_calls) == 2:
             return 1, b"session not found"
@@ -353,7 +363,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     async def run_disabled(self, argv, timeout, *, on_line=None, hide=True):
         calls_1.append(argv)
         if argv[1:3] == ["mcp", "list"]:
-            return 0, f"live_companion stdio disabled {bridge_path}\n".encode("utf-8")
+            return 0, _agy_listing(bridge_path, status="disabled" if len(calls_1) == 1 else "enabled")
         if argv[1:3] == ["mcp", "enable"]:
             return 0, b""
         return 0, b""
@@ -365,6 +375,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     w1.runner.launch("agy", w1)
     await w1.runner.task
     assert calls_1[1][1:] == ["mcp", "enable", "live_companion"]
+    assert calls_1[2][1:] == ["mcp", "list"] and "--print" in calls_1[3]
     assert not any(c[1:3] == ["mcp", "add"] for c in calls_1)
 
     # Case 2: stale bridge path triggers mcp add
@@ -373,7 +384,8 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     async def run_stale(self, argv, timeout, *, on_line=None, hide=True):
         calls_2.append(argv)
         if argv[1:3] == ["mcp", "list"]:
-            return 0, b"live_companion stdio enabled C:/other/watch-mcp.py\n"
+            stale = tmp_path / "other workspace" / "watch-mcp.py"
+            return 0, _agy_listing(stale if len(calls_2) == 1 else bridge_path)
         return 0, b""
 
     monkeypatch.setattr(HiddenClient, "run", run_stale)
@@ -383,6 +395,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     w2.runner.launch("agy", w2)
     await w2.runner.task
     assert calls_2[1][1:4] == ["mcp", "add", "live_companion"]
+    assert calls_2[2][1:] == ["mcp", "list"] and "--print" in calls_2[3]
 
 
 @pytest.mark.asyncio
@@ -409,7 +422,7 @@ async def test_unlimited_auto_continue_circuit_breaker_and_hide_cli_option(tmp_p
     async def run(self, argv, timeout, *, on_line=None, hide=True):
         seen_calls.append((argv, timeout, hide))
         if argv[1] == "mcp":
-            return 0, f"live_companion stdio enabled {tmp_path / '.deployment/watch-mcp.py'}\n".encode("utf-8")
+            return 0, _agy_listing(tmp_path / ".deployment/watch-mcp.py")
         if on_line is not None:
             on_line(f'{{"event":"init","conversation_id":"{sid}"}}'.encode("utf-8"))
         # First call reads live; subsequent 3 calls exit immediately without reading -> circuit breaker stops cleanly.

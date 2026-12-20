@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -90,7 +91,8 @@ async def test_reaped_owned_process_hands_off_only_its_bridge(tmp_path, monkeypa
     runs, views = [], []
     async def fake_run(proc, argv, timeout, *, on_line=None, hide=True):
         if argv[1] == "mcp":
-            return 0, f"live_companion stdio enabled {deploy / 'watch-mcp.py'}".encode()
+            bridge = deploy / "watch-mcp.py"
+            return 0, f'live_companion stdio enabled "{sys.executable}" -I -B -X utf8 "{bridge}"\n'.encode()
         tag = proc.env[companion.MANAGED_BRIDGE_ENV]
         assert tag and all(tag not in arg for arg in argv)
         if kind == "codex":

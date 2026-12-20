@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
-import { scan, deliver } from './outputs.mjs';
+import { scan, deliver, lockPageAccount, samePageAccount } from './outputs.mjs';
 import { walletValue } from './battery-balance.mjs';
 
 const TICK_MS = 3000;
@@ -88,7 +88,7 @@ const chatKey = row => typeof row === 'string' ? 'line:' + row : 'own:' + row.li
 const isRoomId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
 // Capture and authority are evaluated in the actual document, not inferred
 // from a matching URL or an earlier asynchronous metadata lookup.
-const inspectFrame = (frame, options) => frame.evaluate(async ({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl, walletDeadline }) => {
+const inspectFrame = (frame, options) => frame.evaluate(async ({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl, walletDeadline, accountBinding }) => {
   const numericId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
   const topRouteId = href => /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
   const blancRouteId = href => /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
@@ -208,12 +208,16 @@ const inspectFrame = (frame, options) => frame.evaluate(async ({ mode, captureAu
     if (window !== window.top || location.href !== expectedUrl) return {};
     if (roomIdentity(window).reason !== 'metadata_missing') return {};
   } else if (!verified) return { verified: false };
+  if (accountBinding && !accountBinding.matches()) {
+    return mode === 'wallet' ? undefined : { verified: true, accountChanged: true };
+  }
   const { verify, login } = checkChallenges();
   if (verify || login) return localOnly ? { verify, login, previewJpeg: '' } : { verified: true, verify, login, lines: [] };
   if (mode === 'wallet') {
     if (writerMode || !Number.isSafeInteger(walletDeadline) || Date.now() >= walletDeadline) return undefined;
     const {editor, ownId: account = ''} = accountProof();
-    return editor && account ? await readWalletTexts(account) : undefined;
+    return editor && account && (!accountBinding || accountBinding.matches(account))
+      ? await readWalletTexts(account) : undefined;
   }
   const video = [...document.querySelectorAll('video')].filter(onScreen).sort((a,b) => b.clientWidth*b.clientHeight - a.clientWidth*a.clientHeight)[0];
   const playing = !!video && !video.paused && !video.ended && video.readyState >= 2;
@@ -388,6 +392,9 @@ const inspectFrame = (frame, options) => frame.evaluate(async ({ mode, captureAu
   );
 
   const { editor: chatTa, ownId = '' } = accountProof();
+  if (accountBinding && !accountBinding.matches(ownId || undefined)) {
+    return { verified: true, accountChanged: true };
+  }
   const chatMaxLength = chatTa && Number.isFinite(chatTa.maxLength) && chatTa.maxLength > 0 ? chatTa.maxLength : 0;
   const hasControls = writerMode
     ? visible('#chat-control-panel-vm textarea, .chat-control-panel textarea, .chat-input-ctnr textarea, .chat-input-container textarea, .chat-input-panel textarea, #gift-control-vm .gift-item, .gift-control-panel .gift-item, .gift-panel .gift-item, .gift-list .gift-item')
@@ -613,12 +620,12 @@ const proveFrame = (frame, proof, expectedUrl) =>
 // waiting for a balance. Allow only one outstanding read; its own elapsed
 // time guard prevents stale text reads if the browser eventually resumes.
 let walletInFlight = false;
-async function pageBatteryBalance(frame, proof, expectedUrl) {
+async function pageBatteryBalance(frame, proof, expectedUrl, accountBinding) {
   if (isWriter || walletInFlight) return null;
   walletInFlight = true;
   const walletDeadline = Date.now() + 300;
   const observation = Promise.resolve().then(() =>
-    inspectFrame(frame, { mode: 'wallet', proof, expectedUrl, walletDeadline }),
+    inspectFrame(frame, { mode: 'wallet', proof, expectedUrl, walletDeadline, accountBinding }),
   ).catch(() => undefined).finally(() => { walletInFlight = false; });
   let deadline;
   try {
@@ -695,20 +702,21 @@ async function revealActivityFrame(frame) {
 }
 
 const resolveLiveState = async (
-  page, captureAudio, writerMode, audioEpoch, proof, frameGeneration, activityChild = null,
+  page, captureAudio, writerMode, audioEpoch, proof, frameGeneration, activityChild, account,
 ) => {
   const options = { mode: 'sample', captureAudio, writerMode, audioEpoch, proof };
+  const bindingFor = frame => frame === account?.frame ? account.handle : null;
   if (proof.activityShell && activityChild) {
     const { frame, url: sourceUrl, current: candidateCurrent } = activityChild;
     const generation = frameGeneration(frame);
-    const state = await inspectFrame(frame, { ...options, expectedUrl: sourceUrl });
+    const state = await inspectFrame(frame, { ...options, expectedUrl: sourceUrl, accountBinding: bindingFor(frame) });
     return { frame, sourceUrl, frameGeneration: generation, candidateCurrent, state };
   }
   const mainFrame = page.mainFrame();
   const mainGeneration = frameGeneration(mainFrame);
-  const mainState = await inspectFrame(mainFrame, { ...options, expectedUrl: proof.topUrl });
+  const mainState = await inspectFrame(mainFrame, { ...options, expectedUrl: proof.topUrl, accountBinding: bindingFor(mainFrame) });
   const primary = { frame: mainFrame, sourceUrl: proof.topUrl, frameGeneration: mainGeneration, state: mainState };
-  if (!mainState.verified || mainState.verify || mainState.login) return primary;
+  if (!mainState.verified || mainState.verify || mainState.login || mainState.accountChanged) return primary;
 
   // The room shell can contain verified chat even when the player sits in
   // the room's existing verified iframe. Supplement pixels/audio only: the
@@ -724,7 +732,7 @@ const resolveLiveState = async (
   // The URL is merely an allowlist for inspection. The document and its
   // parent both prove the same canonical room inside the sampling call.
   const state = await inspectFrame(child, {
-    ...options, mode: supplement ? 'media-only' : options.mode, expectedUrl: childUrl,
+    ...options, mode: supplement ? 'media-only' : options.mode, expectedUrl: childUrl, accountBinding: bindingFor(child),
   });
   const childBinding = { frame: child, sourceUrl: childUrl, frameGeneration: childGeneration };
   if (!supplement) {
@@ -807,6 +815,9 @@ async function run() {
     let activeFrame = page.mainFrame();
     let activeMediaFrame = null;
     let activeProof = null;
+    // Deliberately independent of per-tick proof and output permissions.
+    // Once lost, no command or same-room tick may bind a different account.
+    let account = null, accountRevoked = false;
     let hasLocalPreview = false;
     let pageGeneration = 0;
     const frameGenerations = new WeakMap();
@@ -836,6 +847,7 @@ async function run() {
         return;
       }
       if (cmd.kind === 'permissions') {
+        if (accountRevoked) return;
         invalidateScan();
         revision = cmd.revision;
         scanRequested = cmd.scan === true;
@@ -845,9 +857,9 @@ async function run() {
         }
         return;
       }
-      const binding = activeProof;
-      const active = () => !isWriter && !closed && canWrite && binding && activeProof === binding &&
-        cmd.revision === revision && sameRoom() && !binding.frame.isDetached();
+      const binding = activeProof, locked = account;
+      const active = () => !isWriter && !closed && canWrite && !accountRevoked && locked && account === locked &&
+        binding && activeProof === binding && cmd.revision === revision && sameRoom() && !binding.frame.isDetached();
       if (!active() || sending || scanning) {
         emit({receipt:cmd.id, outcome:'blocked'});
         return;
@@ -856,19 +868,23 @@ async function run() {
       try {
         const checkRoom = async () => binding.current() &&
           await proveFrame(binding.frame, binding.proof, binding.sourceUrl) && binding.current();
-        if (!await checkRoom()) {
-          unverified();
+        if (!await verifyAccount(binding.frame) || !active()) {
           emit({receipt:cmd.id, outcome:'blocked'});
-        } else {
-          let outcome = await deliver(binding.frame, cmd, active, offers, page, binding.proof);
-          // After delivery a lost document/generation cannot confirm whether a
-          // click landed, even when a navigation already revoked activeProof.
-          if (!await checkRoom()) {
-            unverified();
-            outcome = 'unknown';
-          } else if (outcome === 'submitted' && !active()) outcome = 'unknown';
-          emit({receipt:cmd.id, outcome});
+          return;
         }
+        if (!await checkRoom()) {
+          if (!accountRevoked) unverified();
+          emit({receipt:cmd.id, outcome:'blocked'});
+          return;
+        }
+        let outcome = await deliver(binding.frame, cmd, active, offers, page, binding.proof, locked.handle, accountChanged);
+        const sameAccount = await verifyAccount(binding.frame);
+        const roomOk = sameAccount && await checkRoom();
+        if (sameAccount && !roomOk && !accountRevoked) unverified();
+        // A definite refusal before clicking stays blocked, even if a guard
+        // revoked the room proof. A possible click is never made retryable.
+        if (outcome !== 'blocked' && (!roomOk || !active())) outcome = 'unknown';
+        emit({receipt:cmd.id, outcome});
       } finally { sending=false; }
     });
     page.on('framenavigated', frame => {
@@ -884,10 +900,11 @@ async function run() {
     page.on('framedetached', frame => {
       if (closed) return;
       frameGenerations.set(frame, frameGeneration(frame) + 1);
+      if (frame === account?.frame) accountChanged();
       if (frame === activeFrame || frame === activeMediaFrame) {
         pageGeneration++;
         activeMediaFrame = null;
-        unverified('navigation_changed');
+        if (!accountRevoked) unverified('navigation_changed');
       }
     });
 
@@ -907,8 +924,8 @@ async function run() {
       const readId = randomUUID();
       const { observationEpoch, resolvedRoomId, resolvedShortId = '' } = out;
       emit({ ...out, walletReadId: readId });
-      void pageBatteryBalance(frame, proof, sourceUrl).then(batteryBalance => {
-        if (batteryBalance === null || activeProof !== boundProof || !stillCurrent() || !sameRoom()) return;
+      void pageBatteryBalance(frame, proof, sourceUrl, account?.handle).then(batteryBalance => {
+        if (batteryBalance === null || accountRevoked || activeProof !== boundProof || !stillCurrent() || !sameRoom()) return;
         emit({ kind: 'wallet_sighting', readId, observationEpoch, resolvedRoomId, resolvedShortId, batteryBalance });
       });
     }
@@ -940,33 +957,45 @@ async function run() {
       else if (preview) emit({ observationEpoch, localPreview: { room: target, jpeg: preview } });
       else emit({ status: 'room_unverified', exactRoom: false, roomRejection: reason });
     }
+    function accountChanged() {
+      if (accountRevoked || closed) return;
+      accountRevoked = true;
+      unverified('account_changed');
+    }
+    async function verifyAccount(frame) {
+      if (accountRevoked || closed || !account) return false;
+      const ok = frame === account.frame && !frame.isDetached() && await samePageAccount(frame, account.handle);
+      if (!ok) accountChanged();
+      return ok && !accountRevoked && !closed;
+    }
     // Scanning can hover 24 tiles for several seconds. It owns only the mouse,
     // never the sampling lock. Re-attest and publish on a fresh writable tick.
     function invalidateScan() {
       scanGeneration++;
       completedScan = null;
     }
-    function progressScan(frame, proof, sourceUrl, stillCurrent) {
-      if (!canWrite || closed || sending) return;
+    async function progressScan(frame, proof, sourceUrl, stillCurrent) {
+      if (!canWrite || accountRevoked || !account || closed || sending) return;
       if (completedScan) {
         const ready = completedScan;
         completedScan = null;
-        if (ready.current()) {
+        if (ready.current() && await verifyAccount(frame) && ready.current() && !sending) {
           offers = ready.items;
           emit({menu: offers.map(({ name, unit, supportsQty }) => ({name, unit, singleOnly: supportsQty === false})), revision});
         }
       }
-      if (!scanRequested || scanning) return;
+      if (!canWrite || accountRevoked || !stillCurrent() || !scanRequested || scanning || sending) return;
       scanning = true;
       scanRequested = false;
-      const token = scanGeneration, before = revision;
-      const current = () => !closed && token === scanGeneration && before === revision &&
-        activeProof?.frame === frame && activeProof.sourceUrl === sourceUrl && sameRoom() && stillCurrent();
+      const token = scanGeneration, before = revision, locked = account;
+      const current = () => !closed && !accountRevoked && account === locked && token === scanGeneration &&
+        before === revision && activeProof?.frame === frame && activeProof.sourceUrl === sourceUrl && sameRoom() && stillCurrent();
       void (async () => {
-        const items = await scan(frame, current, page, proof).catch(() => []);
+        if (!await verifyAccount(frame) || !current()) return;
+        const items = await scan(frame, current, page, proof, locked.handle, accountChanged).catch(() => []);
         if (!current()) return;
         const proved = await proveFrame(frame, proof, sourceUrl);
-        if (!current()) return;
+        if (!await verifyAccount(frame) || !current()) return;
         if (!proved) { unverified(); return; }
         completedScan = { items, current };
       })().catch(() => {
@@ -983,6 +1012,8 @@ async function run() {
         const url = page.url();
         const navigation = pageGeneration;
         canWrite = false;
+        if (account && !accountRevoked && !await verifyAccount(account.frame)) return;
+        if (closed || url !== page.url() || navigation !== pageGeneration) return;
         if (url.startsWith('https://passport.bilibili.com/')) {
           revokeProof();
           if (isWriter) emitWriter('login');
@@ -1077,7 +1108,7 @@ async function run() {
         const sampleObservation = observationEpoch;
         const sampleEpoch = audioEpoch;
         const resolved = await resolveLiveState(
-          page, audioEnabled, isWriter, sampleEpoch, proof, frameGeneration, activityChild,
+          page, audioEnabled, isWriter, sampleEpoch, proof, frameGeneration, activityChild, accountRevoked ? null : account,
         );
         const { frame, sourceUrl, state, supplementalVideo } = resolved;
         const stillCurrent = () => !closed && page.url() === url && navigation === pageGeneration &&
@@ -1085,6 +1116,7 @@ async function run() {
           (!resolved.candidateCurrent || resolved.candidateCurrent()) &&
           (!supplementalVideo || frameCurrent(supplementalVideo));
         if (!stillCurrent()) return;
+        if (state.accountChanged) { accountChanged(); return; }
         const verified = state.verified && await proveFrame(frame, proof, sourceUrl) &&
           (!supplementalVideo || await proveFrame(supplementalVideo.frame, proof, supplementalVideo.sourceUrl));
         if (!stillCurrent()) return;
@@ -1092,6 +1124,8 @@ async function run() {
           unverified();
           return;
         }
+        if (account && !accountRevoked && !await verifyAccount(frame)) return;
+        if (!stillCurrent()) return;
         resolvedRoomId = effectiveMeta.roomId;
         resolvedShortId = effectiveMeta.shortId || '';
         hasLocalPreview = false;
@@ -1106,7 +1140,8 @@ async function run() {
           else emit({ status: st, loggedIn: false });
           return;
         }
-        const lines = state.lines.slice(-20).filter(x => !previous.has(chatKey(x)));
+        const sourceLines = accountRevoked ? state.lines.map(row => typeof row === 'string' ? row : row.line) : state.lines;
+        const lines = sourceLines.slice(-20).filter(x => !previous.has(chatKey(x)));
         if (isWriter) {
           if (state.offline) {
             previous.clear();
@@ -1135,12 +1170,22 @@ async function run() {
             lastReloadAt = Date.now();
             stallCount = 0;
             lastTime = -1;
-            emit({ status: 'stalled', loggedIn: state.loggedIn });
+            emit({ status: 'stalled', loggedIn: state.loggedIn && !accountRevoked });
             await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {});
             return;
           }
           const status = stallCount >= 2 ? 'stalled' : 'playing';
-          const out = { status, lines, exactRoom: sameRoom(), ...roomFields(), loggedIn: state.loggedIn,
+          const writable = status === 'playing' && !supplementalVideo && sameRoom() && state.loggedIn === true && !accountRevoked;
+          if (writable && !account) {
+            const handle = await lockPageAccount(frame, proof, sourceUrl).catch(() => null);
+            if (!stillCurrent()) {
+              if (handle) await handle.dispose().catch(() => {});
+              return;
+            }
+            if (handle) account = { frame, handle };
+          }
+          const out = { status, lines, exactRoom: sameRoom(), ...roomFields(),
+            loggedIn: !accountRevoked && state.loggedIn && (!writable || !!account),
             chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation };
           boundRoom = pathId;
           if (status === 'playing') {
@@ -1148,7 +1193,7 @@ async function run() {
               out.jpeg = state.jpeg;
               if (state.thumb) out.thumb = state.thumb;
             } else out.videoFrameUnavailable = true;
-            if (supplementalVideo) out.readOnlyVideo = true;
+            if (supplementalVideo || accountRevoked) out.readOnlyVideo = true;
           }
           if (status === 'playing' && audioEnabled && sampleEpoch === audioEpoch && state.wav) {
             out.wav = state.wav;
@@ -1156,10 +1201,10 @@ async function run() {
             if (state.audioOverflowSamples > 0) out.audioOverflowSamples = state.audioOverflowSamples;
           }
           if (stillCurrent() && sameRoom()) {
-            if (status === 'playing') previous = new Set(state.lines.map(chatKey));
-            canWrite = status === 'playing' && !supplementalVideo && sameRoom() && state.loggedIn === true;
+            if (status === 'playing') previous = new Set(sourceLines.map(chatKey));
+            canWrite = writable && !!account && !accountRevoked;
             emitPageObservation(out, frame, proof, sourceUrl, stillCurrent);
-            if (canWrite) progressScan(frame, proof, sourceUrl, stillCurrent);
+            if (canWrite) await progressScan(frame, proof, sourceUrl, stillCurrent);
             else invalidateScan();
           }
         } else {
@@ -1170,12 +1215,13 @@ async function run() {
           if (url !== page.url()) return;
           if (!state.offline && state.lines.length && sameRoom() && stillCurrent()) {
             boundRoom = pathId;
-            previous = new Set(state.lines.map(chatKey));
-            emitPageObservation({ status: 'chat_only', lines, exactRoom: true, ...roomFields(), loggedIn: state.loggedIn,
+            previous = new Set(sourceLines.map(chatKey));
+            emitPageObservation({ status: 'chat_only', lines, exactRoom: true, ...roomFields(),
+              loggedIn: state.loggedIn && !accountRevoked,
               chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation }, frame, proof, sourceUrl, stillCurrent);
           } else {
             previous.clear();
-            emit({ status: state.offline ? 'offline' : 'waiting', loggedIn: state.loggedIn });
+            emit({ status: state.offline ? 'offline' : 'waiting', loggedIn: state.loggedIn && !accountRevoked });
           }
         }
       } catch {

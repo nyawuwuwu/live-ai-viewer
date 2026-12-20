@@ -6,7 +6,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ApiError, type OperatorApi } from './api'
 import { captureTab } from './share'
 import { releaseWatchHandles } from './watchLogout'
-import { watchTask } from './watchShared'
+import { isApiInputUnavailable, sessionResetOption, watchAccountChangedHint, watchAgyPathHint,
+  watchApiReady, watchLaunchErrorHint, watchTask } from './watchShared'
 import { createWalletVisibility } from './watchWalletVisibility'
 import { beginQuickWatch, companionModes, quickStages, watchRoomNumber, QuickStartError, unconfirmedStopHint,
   type CompanionMode, type QuickStage } from './watchQuickStart'
@@ -22,7 +23,8 @@ interface State {
   auth_mode: '' | 'managed_cli' | 'managed_api' | 'external'
   runner: {kind:string, phase:string, detail:string, resumed?:boolean}
   sessions?: SessionFlags
-  media?: MediaSettingsPublic
+  resolved_room?: string
+  media?: MediaSettingsPublic & { llm_api_ready?: boolean }
   id: string, status: string, source: Source | 'login' | '', allowed: boolean, room: string
   cloud_audio_allowed?: boolean
   capture_epoch?: string
@@ -43,6 +45,7 @@ interface Preflight {
   edge: boolean
   codex: boolean
   agy: boolean
+  agy_path_issue?: string
   audio_mode: string
   audio_ready: boolean
   llm_api_ready?: boolean
@@ -128,7 +131,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   const [shareRoom, setShareRoom] = useState('')
   const [audio, setAudio] = useState(false)
   const [error, setError] = useState('')
-  const [failedReset, setFailedReset] = useState<{id: string; kind: CompanionMode}>()
+  const [lastReset, setLastReset] = useState<{id: string; kind: CompanionMode; result: 'cleared' | 'failed'}>()
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState('')
   const [unavailable, setUnavailable] = useState(false)
@@ -153,6 +156,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   const [lateShareId, setLateShareId] = useState('')
   const manualBusy = useRef(false)
   const sourceForm = useId()
+  const agyPathHintId = useId()
   const form = useRef<HTMLFormElement>(null)
   const serial = useRef(0)
   const walletView = useRef(createWalletVisibility())
@@ -164,6 +168,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   const externalGranted = info?.auth_mode === 'external'
   const managedGranted = info?.auth_mode === 'managed_cli' || info?.auth_mode === 'managed_api'
   const finished = ['closed', 'error', 'denied', 'cleanup_unknown'].includes(info?.status || '')
+  const accountWarning = active && !finished && !paused && !unavailable ? watchAccountChangedHint(info) : ''
   const showRoomInput = effective !== 'page' || Boolean(info?.exact_room)
   const fresh = showRoomInput && info?.agent_age != null && info.agent_age < 90
   const running = ['starting','waiting','running','stopping'].includes(info?.runner?.phase ?? '')
@@ -181,13 +186,16 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
     : !active ? (source === 'page' ? '输入直播间号后，可以一键启动观众，也可以先仅预览。'
       : '先选择标签页，等预览就绪即可启动本地回复。')
     : login ? (finished ? '登录窗口已关闭，请返回并开始观看。' : '登录页不会共享。完成登录后请关闭窗口，再开始观看。')
-    : info.status === 'room_unverified' ? roomUnverifiedText(info.room_rejection_reason)
+    : info.status === 'room_unverified' ? accountWarning || roomUnverifiedText(info.room_rejection_reason)
     : ready ? '' : ['playing','chat_only'].includes(info.status) ? '未读到近期画面或弹幕，请等直播更新或切换观看方式。'
     : messages[info.status] || '请检查直播预览。'
   const launchReason = externalGranted ? '已授权外部 MCP。启动内置客户端前请先撤销外部授权。' : reason
+  const apiInputUnavailable = active && !finished && isApiInputUnavailable(engine, info)
+  const sessionReset = !paused && !unavailable ? sessionResetOption(engine, info) : ''
+  const resetResult = lastReset && lastReset.id === info?.id && lastReset.kind === engine ? lastReset.result : undefined
   const interactionReason = effective === 'share' && !login
       ? '共享标签页无法确认画面和弹幕来自同一房间，只在本地显示 AI 回复，不发弹幕或送礼。需要真实互动时，请用「后台看直播」。'
-      : reason || (info?.status !== 'playing' ? '等后台视频播放后才能实发。'
+      : accountWarning || reason || (info?.status !== 'playing' ? '等后台视频播放后才能实发。'
         : !info.exact_room ? '网页跳转到了其他房间号，请用跳转后的完整房间号重新观看。'
         : info.logged_in === false ? '后台独立浏览器当前为游客状态，请先停止观看并点「登录 B 站」完成登录后再开启互动。'
         : info.read_only_video ? '当前内嵌播放器仅供陪看。'
@@ -337,7 +345,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
     setError('')
     try { await action() } catch (e) {
       setError(e instanceof ApiError
-        ? (e.status === 503 && e.code === 'stop_unconfirmed' ? unconfirmedStopHint
+        ? watchLaunchErrorHint(e) || (e.status === 503 && e.code === 'stop_unconfirmed' ? unconfirmedStopHint
           : e.status === 400 ? '请检查 B 站房间号格式。' : '操作未完成，请检查连接、暂停状态和当前观看会话。')
         : '共享未开始。请使用 Edge 或 Chrome，选择一个浏览器标签页。')
     } finally { await refresh(); manualBusy.current = false; setBusy(false) }
@@ -356,6 +364,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   }
   function launch(kind: 'codex'|'agy'|'api'|'stop') {
     void run(async () => {
+      if (kind !== 'stop') setLastReset(undefined)
       await api.post('/v1/watch/client', {id:info?.id, kind})
     })
   }
@@ -363,12 +372,13 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
     const id = info?.id
     if (!id) return
     void run(async () => {
-      setFailedReset(undefined)
+      setLastReset(undefined)
       try {
         await api.post('/v1/watch/session/reset', {id, kind})
+        setLastReset({id, kind, result: 'cleared'})
       } catch (issue) {
         if (!(issue instanceof ApiError && issue.status === 503 && issue.code === 'history_storage_unavailable')) throw issue
-        setFailedReset({id, kind})
+        setLastReset({id, kind, result: 'failed'})
       }
     })
   }
@@ -440,14 +450,10 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
     : maySendAudio ? (audioApiStatusLabels[info?.audio_api_status || 'idle'] || '已允许听声 API')
     : '未授权听声 API，不发送音频'
   const audioReady = (audioMode === 'api' || audioMode === 'local') && Boolean(info?.media?.audio_ready ?? preflight?.audio_ready)
-  const apiReady = info?.media
-    ? Boolean(
-        info.media.llm_api_model
-        && (info.media.llm_api_has_key || /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(info.media.llm_api_base_url))
-      )
-    : Boolean(preflight?.llm_api_ready)
+  const apiReady = watchApiReady(info?.media, preflight)
+  const agyPathWarning = watchAgyPathHint(preflight?.agy_path_issue)
   const engineLabel = companionModes.find(([kind]) => kind === engine)?.[1] ?? engine
-  const engineAvailable = engine === 'api' ? apiReady : Boolean(preflight?.[engine])
+  const engineAvailable = engine === 'api' ? apiReady : Boolean(preflight?.[engine]) && (engine !== 'agy' || !agyPathWarning)
 
   function rememberRoom(number: string) {
     if (!number) return
@@ -470,8 +476,8 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
     })
     quick.current = job
     void job.done.catch(error => {
-      if (alive.current && quick.current === job) setError(error instanceof QuickStartError
-        ? error.message : '未能启动观众，请检查直播状态、所选模型与本机服务连接。')
+      if (alive.current && quick.current === job) setError(watchLaunchErrorHint(error) || (error instanceof QuickStartError
+        ? error.message : '未能启动观众，请检查直播状态、所选模型与本机服务连接。'))
     }).finally(async () => {
       if (alive.current && quick.current === job) await refresh()
       if (quick.current === job) {
@@ -516,9 +522,10 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
       <span className={'tag ' + (preflight.codex ? 'positive' : '')}>
         Codex：{probeFailed('codex') ? '检测失败' : preflight.codex ? '可用' : '未检测到'}
       </span>
-      <span className={'tag ' + (preflight.agy ? 'positive' : '')}>
-        反重力：{probeFailed('agy') ? '检测失败' : preflight.agy ? '可用' : '未检测到'}
+      <span className={'tag ' + (preflight.agy && !agyPathWarning ? 'positive' : '')}>
+        反重力：{agyPathWarning ? '目录不支持' : probeFailed('agy') ? '检测失败' : preflight.agy ? '可用' : '未检测到'}
       </span>
+      {agyPathWarning && <span id={agyPathHintId} className="notice error" role="status">{agyPathWarning}</span>}
       <span className={'tag ' + (apiReady ? 'positive' : '')}>
         对话 API：{!info?.media && probeFailed('media','llm_api_ready') ? '检测失败' : apiReady ? (info?.media?.llm_api_model || preflight.llm_api_model || '已配置') : '未配置'}
       </span>
@@ -526,8 +533,9 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
         听声：{!info?.media && probeFailed('media','audio_ready') ? '检测失败' : audioReady ? (audioMode === 'local' ? '本地就绪' : '已配置') : audioMode === 'off' ? '已关闭' : audioMode === 'local' ? '本地待配置' : '未配转写'}
       </span>
       {active && !login && effective === 'page' && (
-        <span className={'tag ' + (info?.logged_in && info.exact_room && info.status === 'playing' ? 'positive' : '')}>
-          B站账号：{info?.logged_in === false ? '未登录或仅看播' : info?.exact_room && info.status === 'playing' ? '已登录' : '检查中'}
+        <span className={'tag ' + (!accountWarning && info?.logged_in && info.exact_room && info.status === 'playing' ? 'positive' : '')}>
+          B站账号：{accountWarning ? '已关闭发送' : info?.logged_in === false ? '未登录或仅看播'
+            : info?.exact_room && info.status === 'playing' ? '已登录' : '检查中'}
         </span>
       )}</>}
     </div>}
@@ -568,7 +576,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
             </div>
             {source === 'page' && <>
               <p>已选 {engineLabel}。一键启动会先确认指定房间，再让模型开始陪看；不会开启发弹幕或送礼物。</p>
-              {!engineAvailable && <p className="muted">请先配置所选模型或安装并登录对应 CLI，也可先仅预览。</p>}
+              {!engineAvailable && !(engine === 'agy' && agyPathWarning) && <p className="muted">请先配置所选模型或安装并登录对应 CLI，也可先仅预览。</p>}
             </>}
             <p className="muted" id={sourceForm + '-preview-audio'}>
               仅预览不会向听声 API 发送音频。{audioMode === 'api'
@@ -589,7 +597,9 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
                 {finished ? '返回' : login ? '关闭登录窗口' : '停止观看'}</button>}
             </div>
             <p className={finished && info?.status !== 'closed' ? 'notice error' : 'muted'}>
-              {login && !finished ? '请在登录窗口操作。' : localPreview ? '本地预览 · 无声'
+              {login && !finished ? '请在登录窗口操作。'
+                : accountWarning && ['room_unverified', 'playing', 'chat_only'].includes(info?.status ?? '') ? accountWarning
+                : localPreview ? '本地预览 · 无声'
                 : info?.status === 'room_unverified' ? roomUnverifiedText(info.room_rejection_reason)
                 : messages[info?.status || '']}
             </p>
@@ -640,9 +650,9 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
           {!running && <p>选择启动方式后，可从左侧一键启动，或在预览确认后单独启动。允许后内容可能发往所选模型。{audioMode === 'api' && '启动内置观众还会允许把直播音频发往所配听声 API。'}</p>}
           <AgentButtons activeWatch={active && !login && !finished} ready={ready && !externalGranted} busy={controlsBusy} allowed={managedGranted} launch={launch}
             selectedKind={engine} chooseKind={chooseEngine} selectionOnly={!active || quickStage !== null}
-            runner={info?.runner ?? {kind:'',phase:'idle',detail:''}} sessions={info?.sessions}
-            apiReady={apiReady} onSettings={onSettings}
-            resetFailed={Boolean(failedReset && failedReset.id === info?.id && failedReset.kind === engine)}
+            runner={info?.runner ?? {kind:'',phase:'idle',detail:''}} sessionReset={sessionReset}
+            apiReady={apiReady} apiInputUnavailable={apiInputUnavailable} agyPathHintId={agyPathWarning ? agyPathHintId : undefined} onSettings={onSettings}
+            resetResult={resetResult}
             onResetSession={() => resetSession(engine)} reason={launchReason} />
           {!running && !managedGranted && !quickStage && (ready || externalGranted) && <div className="actions"><button type="button" className={'button compact ' + (externalGranted ? 'danger' : 'secondary')}
             disabled={busy}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator, Mapping
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -14,7 +15,8 @@ from .watch_api_runner import (
     normalize_decision,
     validate_gift_decision,
 )
-from .watch_media import MediaSettings, llm_api_configured
+from .watch_chat_limits import SANDBOX_CHAT_LIMIT, limit_chat_text
+from .watch_media import MediaSettings, checked_output, llm_api_configured
 from .watch_personas import MAX_INSTRUCTIONS_BYTES, MAX_NAME_CHARS
 
 _ERRORS = {
@@ -73,6 +75,7 @@ class _Message(_Input):
 
 
 class SandboxTurn(_Input):
+    llm_config_version: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     persona_source: Literal["active", "preset", "custom"]
     preset_id: str | None = None
     persona: _Persona | None = None
@@ -99,6 +102,21 @@ class SandboxTurn(_Input):
                 return item
         raise LookupError
 
+    def secret_texts(self, resolved_persona: Mapping[str, object]) -> Iterator[str]:
+        """Enumerate text inputs, including legacy selected presets and unused draft fields."""
+        if self.persona is not None:
+            yield self.persona.name
+            yield self.persona.instructions
+        for field in ("label", "name", "instructions"):
+            value = resolved_persona.get(field)
+            if isinstance(value, str):
+                yield value
+        yield self.note
+        yield from self.lines
+        yield from self.speech
+        yield from (gift.name for gift in self.available_gifts)
+        yield from (message.content for message in self.history)
+
     def menu(self):
         if not self.auto_gift:
             return []
@@ -120,10 +138,6 @@ def _review(raw: str, turn: SandboxTurn, menu: list[dict]):
     gift = decision["gift"] if wants_gift else None
     if wants_text and not text:
         warnings.append("回复内容为空，已忽略发言。")
-    if len(text) > 40:
-        warnings.append("弹幕超过 40 字，实发会被拦截。")
-    elif len(text) > 20:
-        warnings.append("弹幕超过 20 字，请核对房间长度限制。")
     if wants_gift or obj.get("gift") is not None:
         warning = ""
         if not turn.auto_gift:
@@ -134,7 +148,7 @@ def _review(raw: str, turn: SandboxTurn, menu: list[dict]):
             warnings.append("已拦截送礼意图。" + warning)
             gift = None
     action = ("reply_and_gift" if text else "gift") if gift else ("reply" if text else "silence")
-    return {"action": action, "text": text[:400], "gift": gift}, warnings
+    return {"action": action, "text": text, "gift": gift}, warnings
 
 
 async def run_sandbox_turn(turn: SandboxTurn, persona: dict, settings: MediaSettings) -> dict:
@@ -147,14 +161,17 @@ async def run_sandbox_turn(turn: SandboxTurn, persona: dict, settings: MediaSett
         "auto_gift": turn.auto_gift,
         "max_batteries": turn.max_batteries,
         "available_gifts": menu,
-        "chat_max_length": 20,
+        "chat_max_length": SANDBOX_CHAT_LIMIT,
     }
     started = time.monotonic()
     status, raw = "config_incomplete", ""
     if llm_api_configured(settings):
         try:
             status, raw = await call_llm_api(
-                settings, build_api_system_prompt(persona, turn.note, settings, 20),
+                settings,
+                build_api_system_prompt(
+                    persona, turn.note, settings, SANDBOX_CHAT_LIMIT, auto_chat=turn.auto_chat,
+                ),
                 [msg.model_dump() for msg in turn.history],
                 build_turn_user_text(view, has_image=False),
             )
@@ -170,14 +187,20 @@ async def run_sandbox_turn(turn: SandboxTurn, persona: dict, settings: MediaSett
     summary = " · ".join(label + " / ".join(values) for label, values in (
         ("弹幕 ", turn.lines), ("语音 ", turn.speech), ("留言 ", [turn.note] if turn.note else [])
     ) if values)
-    result = dict(ok=True, status="ok", model=settings.llm_api_model,
-                  provider=settings.llm_api_provider, latency_ms=latency,
-                  user_summary=("[试聊] " + (summary or "安静观察"))[:400],
-                  decision=decision, warnings=warnings)
-    # A provider could echo a key inside a syntactically valid reply.
-    fields = (result["model"], result["user_summary"], decision["text"],
+    user_summary = ("[试聊] " + (summary or "安静观察"))[:400]
+    fields = (settings.llm_api_model, user_summary, decision["text"],
               (decision["gift"] or {}).get("name", ""))
-    if any(key and any(key in text for text in fields)
-           for key in (settings.llm_api_key, settings.audio_api_key)):
+    try:
+        # Check the full decoded reply before taking any visible prefix.
+        for field in fields:
+            checked_output(field, settings)
+    except ValueError:
         return dict(ok=False, status="http_error", message="本轮包含敏感信息，已隐藏。", latency_ms=latency)
-    return result
+    decision["text"], limit_warning = limit_chat_text(
+        decision["text"], SANDBOX_CHAT_LIMIT, turn.auto_chat,
+    )
+    if limit_warning:
+        warnings.insert(0, limit_warning)
+    return dict(ok=True, status="ok", model=settings.llm_api_model,
+                provider=settings.llm_api_provider, latency_ms=latency,
+                user_summary=user_summary, decision=decision, warnings=warnings)

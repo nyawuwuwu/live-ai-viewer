@@ -88,7 +88,7 @@ try {
         return stream
       }})
     }, {token:saved, scenario})
-    const media = {audio_mode:scenario === 'capture' ? 'local' : 'off', llm_api_model:'fixture', llm_api_base_url:'http://127.0.0.1:8321'}
+    const media = {audio_mode:scenario === 'capture' ? 'local' : 'off', llm_api_ready:true, llm_api_model:'fixture', llm_api_base_url:'http://127.0.0.1:8321'}
     const outputs = {chat:false, gift:false, once:0, daily:0, used:0, day:'2026-01-01', revision:1,
       menu:[], whitelist:[], notice:'', gift_history:[]}
     let mode = '', reading = false, id = '', source = '', clients = 0, stops = 0, frames = 0

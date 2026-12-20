@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import math
 import re
@@ -336,6 +337,7 @@ class MediaSettingsStore:
         self._lock = threading.Lock()
         self._memory = MediaSettings()
         self._loaded = False
+        self._llm_version_key = secrets.token_bytes(32)
 
     def _can_access_disk(self, *, create: bool = False) -> bool:
         parent = self.path.parent
@@ -409,8 +411,29 @@ class MediaSettingsStore:
                 self._load_locked()
             return replace(self._memory)
 
-    def public_dict(self) -> dict[str, object]:
-        return self.get().public_dict()
+    def llm_config_version(self, settings: MediaSettings) -> str:
+        # Match inference's normalized wire endpoint; changes of provider, model,
+        # or credential must not carry a client's previous sandbox history over.
+        provider = settings.llm_api_provider
+        model = settings.llm_api_model.strip()
+        try:
+            endpoint = ("wire", str(service_url(llm_api_endpoint(provider, settings.llm_api_base_url, model))))
+        except ValueError:
+            # Older cleartext settings can still be displayed for correction.
+            # Never substitute a working/default destination for them.
+            endpoint = ("inactive", settings.llm_api_base_url)
+        binding = json.dumps(
+            (provider, endpoint, model, settings.llm_api_key.strip()),
+            ensure_ascii=True, separators=(",", ":"),
+        ).encode("ascii")
+        # Expose only an opaque, process-local comparison tag, not a credential
+        # hash that can be checked against guesses offline.
+        return hmac.digest(self._llm_version_key, binding, "sha256")[:16].hex()
+
+    def public_dict(self, settings: MediaSettings | None = None) -> dict[str, object]:
+        snapshot = self.get() if settings is None else settings
+        return dict(snapshot.public_dict(), llm_api_ready=llm_api_configured(snapshot),
+                    llm_config_version=self.llm_config_version(snapshot))
 
     def update(self, patch: dict[str, object]) -> MediaSettings:
         if not isinstance(patch, dict) or not patch.keys() <= _ALLOWED_PATCH_KEYS:

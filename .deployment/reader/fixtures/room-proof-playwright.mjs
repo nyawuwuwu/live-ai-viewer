@@ -4,11 +4,26 @@ import vm from 'node:vm';
 const scenario = JSON.parse(process.env.SYNTHETIC_ROOM);
 const note = message => process.stderr.write(JSON.stringify(message) + '\n');
 let observedPrimary = false;
+let syntheticProfile = 'original', scanFinished = false;
+let accountMutation = null;
+function switchSyntheticProfile(next) {
+  syntheticProfile = next;
+  note({type:'synthetic-profile-change', state:next});
+}
 const writePrimary = process.stdout.write;
 process.stdout.write = function (chunk, ...rest) {
   try {
     const row = JSON.parse(String(chunk));
     if (row.exactRoom && (row.status === 'playing' || row.status === 'chat_only')) observedPrimary = true;
+    if (row.menu && scenario.accountProbe === 'between-ticks') switchSyntheticProfile('other');
+    if (row.menu && scenario.accountProbe === 'without-profile') switchSyntheticProfile('absent');
+    if (row.menu && scenario.accountProbe === 'new-document') accountMutation?.();
+    if (row.status === 'playing' && scanFinished && scenario.accountProbe === 'before-menu' &&
+        syntheticProfile === 'original') {
+      scanFinished = false;
+      switchSyntheticProfile('other');
+    }
+    if (row.roomRejection === 'account_changed') switchSyntheticProfile('original');
   } catch { /* Only instrumentation for the synthetic child IPC. */ }
   return writePrimary.call(this, chunk, ...rest);
 };
@@ -40,6 +55,8 @@ export const chromium = {
     const chat = { className: 'danmaku-item', querySelector: () => null,
       get dataset() {return {danmaku: name};},
       checkVisibility: () => true,
+      get ownerDocument() { return dom.document; },
+      getClientRects: () => [{width:10,height:10}],
       getBoundingClientRect: () => ({ width: 10, height: 10, right: 10, bottom: 10, left: 0, top: 0 }) };
     // Synthetic document geometry used only for DOM balance fixtures. Browser,
     // layout and positions default to visibly owned; each test can vary them.
@@ -53,6 +70,7 @@ export const chromium = {
       doc.defaultView = view;
       paintObserver(view);
       view.getComputedStyle = el => ({
+        visibility: 'visible',
         color: el.fakeColor || 'rgb(17, 17, 17)',
         getPropertyValue: () => el.fakeFill || el.fakeColor || 'rgb(17, 17, 17)',
       });
@@ -148,21 +166,25 @@ export const chromium = {
       getBoundingClientRect: () => ({ width: 1280, height: 720, right: 1280, bottom: 720, left: 0, top: 0 }) };
     const pausedVideo = { ...video, paused:true, play: async () => {} };
     const authNodes = (selector, actor) => {
-      const editor = actor === 'child' ? scenario.childLoggedIn : scenario.writeProbe || scenario.scanProbe || scenario.wallet;
+      const editor = actor === 'child' ? scenario.childLoggedIn :
+        scenario.writeProbe || scenario.scanProbe || scenario.wallet || (scenario.accountProbe && scenario.accountProbe !== 'guest');
       if (selector.includes('#chat-control-panel-vm textarea') && editor) {
-        const field = {...chat, maxLength:40, disabled:!!scenario.disabled, readOnly:!!scenario.readOnly,
+        const field = {...chat, ownerDocument:actor === 'child' ? extra.document : dom.document,
+          maxLength:40, disabled:!!scenario.disabled, readOnly:!!scenario.readOnly,
           matches: () => false, closest: () => scenario.inert ? chat : null};
         return scenario.twoEditors ? [field, {...field}] : [field];
       }
       if (selector.includes('header-entry-avatar') && editor && !scenario.noProfile) {
-        const a = {...chat, href:'https://space.bilibili.com/123', checkVisibility:() => !scenario.hiddenProfile};
+        if (syntheticProfile === 'absent') return [];
+        const href = syntheticProfile === 'other' ? 'https://space.bilibili.com/7410053' : 'https://space.bilibili.com/7410052';
+        const a = {...chat, href, checkVisibility:() => !scenario.hiddenProfile};
         return scenario.conflictingProfiles ? [a, {...a, href:'https://space.bilibili.com/124'}] : [a];
       }
       if (selector.includes('.visitor-hint') && (scenario.visitor || (actor === 'top' && scenario.topVisitor))) return [chat];
       if (selector.includes('.pay-panel') && actor === 'top' && scenario.topPayment) return [chat];
       return null;
     };
-    let processor, pumped = false, inScan = false;
+    let processor, pumped = false, inScan = false, scanCount = 0;
     class SyntheticAudio {
       sampleRate = 16000;
       state = 'running';
@@ -195,31 +217,53 @@ export const chromium = {
       } },
     });
     w.document = dom.document;
+    dom.document.defaultView = w;
+    w.getComputedStyle = () => ({visibility:'visible'});
     w.innerWidth = 1280;
     w.innerHeight = 720;
+    // Emulate only opaque renderer handle transport for the real account guards.
+    const handles = new WeakMap();
+    const unwrap = arg => {
+      if (!arg) return arg;
+      const out = {...arg};
+      for (const [k,v] of Object.entries(out)) if (v && typeof v === 'object' && handles.has(v)) out[k] = handles.get(v);
+      return out;
+    };
+    async function getHandle(frame, fn, arg) {
+      const value = await frame.evaluate(fn, arg);
+      const handle = {async dispose() { handles.delete(handle); }};
+      handles.set(handle, value);
+      if (arg.op === 'bind') note({type:'synthetic-account-binding'});
+      return handle;
+    }
     const frame = {
       url: () => origin + path,
       isDetached: () => false,
+      evaluateHandle(fn, arg) { return getHandle(this, fn, arg); },
       async syntheticDelivery() {
         note({type:'synthetic-delivery'});
         if (scenario.afterDelivery === 'changed') w.__NEPTUNE_IS_MY_WAIFU__ = claims('43');
         if (scenario.afterDelivery === 'navigated') page.emit('framenavigated', frame);
+        if (scenario.accountProbe === 'after-click') switchSyntheticProfile('other');
         return 'submitted';
       },
       async syntheticScan(active) {
         inScan = true;
-        note({type:'scan-start'});
+        const number = ++scanCount;
+        note({type:'scan-start', number});
         await new Promise(r => setTimeout(r, 420));
-        note({type:'scan-end', current:!!active()});
+        scanFinished = true;
+        if (scenario.accountProbe === 'before-scan-completion') switchSyntheticProfile('other');
+        note({type:'scan-end', number, current:!!active()});
         inScan = false;
-        return [{name:'synthetic menu item', unit:2, index:0}];
+        return [{name:'synthetic menu item' + (scenario.mediaEpochDuringScan ? ' ' + number : ''), unit:2, index:0}];
       },
       async evaluate(fn, arg) {
         if (arg.mode === 'wallet') note({type:'wallet-probe-entered', observedPrimary});
         if (arg.mode === 'wallet' && scenario.walletEvaluateStalls) return new Promise(() => {});
         if (arg.mode === 'wallet' && scenario.walletEvaluationArrivesLate)
           await new Promise(r => setTimeout(r, 360));
-        if (arg.mode === 'sample' && scenario.scanProbe) {
+        if (arg.mode === 'sample' && (scenario.scanProbe || scenario.accountProbe)) {
           video.currentTime += 1;
           if (processor?.onaudioprocess && arg.captureAudio) {
             const blocks = pumped ? 1 : 20;
@@ -228,8 +272,8 @@ export const chromium = {
               processor.onaudioprocess({inputBuffer:{getChannelData:() => new Float32Array(4096)}});
           }
         }
-        dom.arg = arg;
-        mode = arg.mode;
+        dom.arg = unwrap(arg);
+        mode = arg.mode || arg.op;
         const result = await vm.runInContext('(' + fn.toString() + ')(arg)', dom);
         if (mode === 'sample' && inScan && result.wav) note({type:'audio-drained-during-scan'});
         if (mode === 'local-preview' && scenario.duringPreview && !moved) {
@@ -251,6 +295,12 @@ export const chromium = {
         }
         return result;
       },
+    };
+    accountMutation = () => {
+      dom.document = {...dom.document};
+      w.document = dom.document;
+      page.emit('framenavigated', frame);
+      note({type:'synthetic-document-replaced'});
     };
     const childBlancId = scenario.childWrongPath ? '43' : (scenario.childBlancId || playerId);
     const embed = { location: new URL(origin + 'blanc/' + childBlancId),
@@ -285,6 +335,10 @@ export const chromium = {
       } },
     });
     embed.document = extra.document;
+    extra.document.defaultView = embed;
+    embed.getComputedStyle = () => ({visibility:'visible'});
+    embed.innerWidth = 1280;
+    embed.innerHeight = 720;
     if (scenario.childWallet) {
       const parentFrame = embed.frameElement;
       Object.assign(parentFrame,{ownerDocument:dom.document, clientWidth:1280,clientHeight:720,
@@ -297,6 +351,7 @@ export const chromium = {
     const childFrame = {
       url: () => embed.location.href,
       isDetached: () => false,
+      evaluateHandle(fn, arg) { return getHandle(this, fn, arg); },
       async frameElement() {
         note({type:'frame-handle', event:'acquired', actor:'child'});
         return {
@@ -305,9 +360,9 @@ export const chromium = {
         };
       },
       async evaluate(fn, arg) {
-        mode = arg.mode;
+        mode = arg.mode || arg.op;
         if (mode === 'identity') note({type:'identity', actor:'child'});
-        extra.arg = arg;
+        extra.arg = unwrap(arg);
         const out = await vm.runInContext('(' + fn.toString() + ')(arg)', extra);
         if (mode === 'media-only' && scenario.reloadChild) {
           // Same URL, so only the navigation generation can reject this sample.

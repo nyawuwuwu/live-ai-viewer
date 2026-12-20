@@ -53,14 +53,20 @@ def configure(watch):
                         "llm_api_base_url": "https://example.invalid/v1"})
 
 
+async def trial_body(client, **fields):
+    response = await client.get("/v1/watch/media")
+    assert response.status_code == 200
+    return {**BASE, "llm_config_version": response.json()["llm_config_version"], **fields}
+
+
 @pytest.mark.parametrize("source", ["active", "preset", "custom"])
 async def test_trial_persona_and_no_live_effects(desk, monkeypatch, source):
     client, desktop = desk
     watch = desktop.watch
     configure(watch)
     persona = {"name": "小橘", "instructions": "认真听"}
-    data = dict(BASE, persona_source=source, auto_gift=True, max_batteries=10, note="接梗",
-                history=[{"role": "user", "content": "上一轮"}])
+    data = await trial_body(client, persona_source=source, auto_gift=True, max_batteries=10, note="接梗",
+                            history=[{"role": "user", "content": "上一轮"}])
     if source == "custom":
         data["persona"] = persona
     if source == "preset":
@@ -101,15 +107,15 @@ async def test_trial_persona_and_no_live_effects(desk, monkeypatch, source):
     {"history": [{"role": "user", "content": "a"}]*21}, {"api_key": "override"},
 ])
 async def test_reject_invalid_trial(desk, bad):
-    response = await desk[0].post(CHAT, json={**BASE, **bad})
+    response = await desk[0].post(CHAT, json=await trial_body(desk[0], **bad))
     assert response.status_code == 400 and "invalid_sandbox_request" in response.text
 
 
 async def test_missing_api_and_preset(desk):
     client, desktop = desk
     assert not (await client.get("/v1/watch/media")).json()["llm_api_ready"]
-    assert (await client.post(CHAT, json=BASE)).json()["status"] == "config_incomplete"
-    missing = await client.post(CHAT, json=dict(BASE, persona_source="preset", preset_id="missing"))
+    assert (await client.post(CHAT, json=await trial_body(client))).json()["status"] == "config_incomplete"
+    missing = await client.post(CHAT, json=await trial_body(client, persona_source="preset", preset_id="missing"))
     assert missing.status_code == 404
     assert (await client.post(CHAT, json={"lines": ["a"*33000]})).status_code == 413
     configure(desktop.watch)
@@ -125,7 +131,7 @@ async def test_no_upstream_errors_or_keys(desk, monkeypatch, status):
         return status, "sk-only-a-fixture upstream body"
 
     monkeypatch.setattr(sandbox, "call_llm_api", failure)
-    response = await client.post(CHAT, json=BASE)
+    response = await client.post(CHAT, json=await trial_body(client))
     assert not response.json()["ok"] and response.json()["message"]
     assert "sk-only" not in response.text and "upstream" not in response.text
 
@@ -148,7 +154,7 @@ async def test_review(desk, monkeypatch, payload, change, expected):
         return "ok", json.dumps(payload) if payload else "not json"
 
     monkeypatch.setattr(sandbox, "call_llm_api", fake)
-    body = {**BASE, "auto_gift": True, "max_batteries": 20, **change}
+    body = await trial_body(client, **{"auto_gift": True, "max_batteries": 20, **change})
     result = (await client.post(CHAT, json=body)).json()
     assert result["decision"]["action"] == expected
     assert bool(result["warnings"]) == (expected != "gift")
@@ -173,7 +179,7 @@ async def test_trial_uses_live_decision_format(desk, monkeypatch, raw, expected,
         return "ok", raw
 
     monkeypatch.setattr(sandbox, "call_llm_api", fake)
-    body = dict(BASE, auto_gift=True, max_batteries=20)
+    body = await trial_body(client, auto_gift=True, max_batteries=20)
     result = (await client.post(CHAT, json=body)).json()
     assert result["decision"]["action"] == expected
     assert result["decision"] == parse_decision(raw, live=True)
@@ -181,6 +187,42 @@ async def test_trial_uses_live_decision_format(desk, monkeypatch, raw, expected,
         assert len(result["warnings"]) == 1 and warning in result["warnings"][0]
     else:
         assert not result["warnings"]
+    assert not desktop.watch.outputs.path.exists() and not desktop.watch.replies
+
+
+@pytest.mark.parametrize(("length", "auto_chat", "with_gift"), [
+    (20, True, False), (21, True, False), (41, True, False),
+    (41, True, True), (21, False, False),
+])
+async def test_trial_matches_live_reply_limit_and_explains_truncation(
+    desk, monkeypatch, length, auto_chat, with_gift,
+):
+    client, desktop = desk
+    configure(desktop.watch)
+    text = ("合成弹幕🙂" * 10)[:length]
+    model_decision = {
+        "action": "reply_and_gift" if with_gift else "reply",
+        "text": text,
+        **({"gift": GIFT} if with_gift else {}),
+    }
+
+    async def fake(_settings, system, _history, user):
+        assert "严格不超过20字" in system
+        encoded = user.split("<live_data>", 1)[1].split("</live_data>", 1)[0]
+        model_view = json.loads(encoded)
+        assert model_view["chat_max_length"] == 20
+        assert model_view["auto_chat"] is auto_chat
+        return "ok", json.dumps(model_decision)
+
+    monkeypatch.setattr(sandbox, "call_llm_api", fake)
+    body = await trial_body(client, auto_chat=auto_chat, auto_gift=with_gift, max_batteries=20)
+    response = await client.post(CHAT, json=body)
+    assert response.status_code == 200 and response.json()["ok"]
+    result = response.json()
+    assert result["decision"] == {
+        "action": model_decision["action"], "text": text[:20], "gift": GIFT if with_gift else None,
+    }
+    assert result["warnings"] == (["弹幕超过 20 字，已按 20 字上限截断。"] if length > 20 else [])
     assert not desktop.watch.outputs.path.exists() and not desktop.watch.replies
 
 
@@ -282,16 +324,19 @@ async def test_only_operator(desk, method, path):
         assert response.status_code == 401
 
 
-async def test_secret_in_valid_decision(desk, monkeypatch):
+@pytest.mark.parametrize("prefix_size", [0, 19, 41, 401])
+async def test_secret_in_valid_decision_is_blocked_before_truncation(desk, monkeypatch, prefix_size):
     client, desktop = desk
     configure(desktop.watch)
 
     async def echo(settings, *args):
-        return "ok", json.dumps({"action": "reply", "text": settings.llm_api_key})
+        return "ok", json.dumps({"action": "reply", "text": "中" * prefix_size + settings.llm_api_key})
 
     monkeypatch.setattr(sandbox, "call_llm_api", echo)
-    response = await client.post(CHAT, json=BASE)
-    assert not response.json()["ok"] and "sk-only-a-fixture" not in response.text
+    response = await client.post(CHAT, json=await trial_body(client))
+    body = response.json()
+    assert body["ok"] is False and body["status"] == "http_error"
+    assert "decision" not in body and "sk-only-a-fixture" not in response.text
 
 
 async def test_counts_outlive_recent_replies(tmp_path):

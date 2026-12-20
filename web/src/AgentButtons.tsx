@@ -1,4 +1,6 @@
+import { useId } from "react";
 import { companionModes, type CompanionMode } from "./watchQuickStart";
+import { API_INPUT_UNAVAILABLE_HINT, type SessionResetOption } from "./watchShared";
 
 type LaunchKind = CompanionMode | "stop";
 
@@ -25,11 +27,13 @@ export interface AgentButtonsProps {
   selectedKind: CompanionMode;
   chooseKind: (kind: CompanionMode) => void;
   reason: string;
-  sessions?: SessionFlags;
+  sessionReset: SessionResetOption;
   apiReady?: boolean;
+  apiInputUnavailable: boolean;
+  agyPathHintId?: string;
   onSettings?: () => void;
   onResetSession?: () => void;
-  resetFailed?: boolean;
+  resetResult?: "cleared" | "failed";
   launch: (kind: LaunchKind) => void;
 }
 
@@ -62,11 +66,13 @@ export default function AgentButtons(props: AgentButtonsProps) {
     selectedKind,
     chooseKind,
     reason,
-    sessions,
+    sessionReset,
     apiReady,
+    apiInputUnavailable,
+    agyPathHintId,
     onSettings,
     onResetSession,
-    resetFailed,
+    resetResult,
     launch,
   } = props;
   const { kind, phase, detail, resumed } = runner;
@@ -80,13 +86,15 @@ export default function AgentButtons(props: AgentButtonsProps) {
     : "";
   const statusText = (kindLabel ? `${kindLabel} · ${phaseLabel}` : phaseLabel) + sessionLabel;
 
-  const hasSavedSession = Boolean(sessions?.[selectedKind]);
   const canResetSession = Boolean(
-    activeWatch && !isActive && hasSavedSession && onResetSession,
+    activeWatch && !selectionOnly && !isActive && sessionReset && onResetSession,
   );
   const hasApiReady = Boolean(apiReady);
   const selectedLabel = companionModes.find(([id]) => id === selectedKind)?.[1] ?? "Codex CLI";
-  const launchBlocked = disabled || (selectedKind === "api" && !hasApiReady);
+  const inputHintId = useId();
+  const inputBlocked = selectedKind === "api" && apiInputUnavailable;
+  const agyPathBlocked = selectedKind === "agy" && Boolean(agyPathHintId);
+  const launchBlocked = disabled || inputBlocked || agyPathBlocked || (selectedKind === "api" && !hasApiReady);
 
   return (
     <div className="watch-agent-body">
@@ -127,6 +135,7 @@ export default function AgentButtons(props: AgentButtonsProps) {
             type="button"
             className="button"
             disabled={launchBlocked}
+            aria-describedby={inputBlocked ? inputHintId : agyPathBlocked ? agyPathHintId : undefined}
             title={
               selectedKind === "api" && !hasApiReady
                 ? "请先前往「模型与感知」配置自定义 API 的模型名称与密钥"
@@ -137,6 +146,10 @@ export default function AgentButtons(props: AgentButtonsProps) {
             {allowed ? `启动 ${selectedLabel}` : `允许并启动 ${selectedLabel}`}
           </button>
         </div>
+      )}
+
+      {!selectionOnly && !isActive && inputBlocked && (
+        <p id={inputHintId} className="notice" role="status">{API_INPUT_UNAVAILABLE_HINT}</p>
       )}
 
       {!isActive && selectedKind === "api" && !hasApiReady && (
@@ -164,25 +177,29 @@ export default function AgentButtons(props: AgentButtonsProps) {
 
       {canResetSession && (
         <div className="actions">
-          <small>
+          {sessionReset === "saved" && <small>
             {selectedKind === "api"
               ? "该房间已有直连 API 对话记忆，下次将自动续接。"
               : `该房间已有 ${selectedLabel} 上次会话，下次启动将默认复用。`}
-          </small>
+          </small>}
           <button
             type="button"
             className="button compact secondary"
             disabled={busy}
             onClick={onResetSession}
           >
-            清除并新开会话
+            {sessionReset === "saved" ? "清除并新开会话" : "清除该房间会话"}
           </button>
         </div>
       )}
 
-      {resetFailed && !selectionOnly && !isActive && (
+      {resetResult === "cleared" && !selectionOnly && !isActive && (
+        <p className="muted" role="status">已清除该房间的 {selectedLabel} 会话记录。</p>
+      )}
+
+      {resetResult === "failed" && !selectionOnly && !isActive && (
         <p className="notice error" role="alert">
-          清除会话失败：本机历史记录未能写入，旧会话可能仍会续用。请检查磁盘空间和目录写入权限后重试。
+          未能从本机清除会话记录。请检查磁盘空间和目录写入权限后重试。
         </p>
       )}
 

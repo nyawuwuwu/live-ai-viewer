@@ -7,6 +7,7 @@ const senderPanelSel = '#gift-control-vm .gift-sender-panel, .gift-sender-panel'
 const toastErrors = '.link-toast.error:visible, .live-toast.error:visible, .bili-toast:visible, .link-toast:visible'
 const toastErrorRe = /不足|充值|失败|登录|频繁|上限|禁言|敏感|屏蔽|验证|异常|限制|请先/
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+const ACCOUNT_CHANGED = 'account_changed'
 
 async function hasErrorToast(target) {
   const texts = await target.locator(toastErrors).allInnerTexts()
@@ -28,7 +29,11 @@ const domOptions = { rawGiftTiles, cards, senderPanelSel, chatAreas, challenges,
 // One serializable browser function: pre-hover read, quote and commit use the very
 // same DOM evidence and price parser. Nothing is injected into a page global.
 function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, challenges, profiles, blockedControl,
-  targetUrl, proof, binding, tileIndex = -1, preTile, expected, button: chatButton, mode, commit = false }) {
+  targetUrl, proof, binding, tileIndex = -1, preTile, expected, button: chatButton, previousQuote, commit = false }) {
+  // The same renderer-only account proof is used for polling and for the last
+  // click guard. In particular, no UID or comparable fingerprint is serialized.
+  if (op === 'account') return binding?.matches() === true
+  if (binding && !binding.matches()) return 'account_changed'
   if (location.href !== targetUrl || !/^https:\/\/live\.bilibili\.com\/(?:blanc\/)?[1-9]\d{0,18}\/?(?:[?#]|$)/.test(targetUrl)) return null
   if (proof) {
     try {
@@ -87,21 +92,22 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
   if (op === 'proof') return true
   if (op === 'bind' || op === 'ready' || op === 'chat' || binding || expected) {
     if (docs.some(doc => [...doc.querySelectorAll(challenges)].some(visible))) return null
-    const editors = [...document.querySelectorAll('textarea')].filter(el => el.closest(chatAreas) && onScreen(el))
+    const editorSel = chatAreas.split(', ').map(area => area + ' textarea').join(', ')
+    const editors = [...document.querySelectorAll(editorSel)].filter(onScreen)
     if (editors.length !== 1 || !enabled(editors[0])) return null
-    const accounts = new Set()
-    for (const doc of docs) {
-      for (const link of [...doc.querySelectorAll(profiles)].filter(onScreen)) {
-        const u = new URL(link.href)
-        const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1]
-        if (u.origin === 'https://space.bilibili.com' && id) accounts.add(id)
-      }
+    if (op === 'bind') {
+      // Only this closure retains an account identifier. The object sent as
+      // an opaque handle cannot serialize either the identity or the documents.
+      const source = document, host = docs.at(-1), account = uniqueAccount(docs)
+      if (!account) return null
+      return { matches(observed = account) {
+        try {
+          if (observed !== account || source !== document || host !== window.top.document) return false
+          return uniqueAccount(docs) === account
+        } catch { return false }
+      } }
     }
-    if (accounts.size !== 1) return null
-    const account = [...accounts][0]
-    // This object never leaves the renderer; the caller retains an opaque JSHandle.
-    if (op === 'bind') return { doc: document, topDoc: docs.at(-1), account }
-    if (!binding || document !== binding.doc || docs.at(-1) !== binding.topDoc || account !== binding.account) return null
+    if (!binding) return null
     if (op === 'ready') return true
     if (op === 'chat') {
       const editor = editors[0]
@@ -113,9 +119,24 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
       const aria = chatButton.getAttribute('aria-label')?.trim()
       if ((text !== '发送' && !(chatButton.classList.contains('send-btn-wrapper') && text === '')) ||
           (aria && aria !== '发送')) return null
+      if (!binding.matches()) return 'account_changed'
+      if (Date.now() >= expected.deadline) return null
       chatButton.click()
       return true
     }
+  }
+  function uniqueAccount(documents) {
+    const accounts = new Set()
+    for (const doc of documents) {
+      for (const link of [...doc.querySelectorAll(profiles)].filter(onScreen)) {
+        try {
+          const u = new URL(link.href)
+          const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1]
+          if (u.origin === 'https://space.bilibili.com' && id && !u.username && !u.password) accounts.add(id)
+        } catch { /* A malformed profile link isn't account evidence. */ }
+      }
+    }
+    return accounts.size === 1 ? [...accounts][0] : ''
   }
   const giftOwner = cards + ',.gift-item,.gift-sender-panel'
   const owned = (root, sel) => [...root.querySelectorAll(sel)].filter(el => visible(el) && el.closest(giftOwner) === root)
@@ -125,7 +146,7 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
   const unique = xs => xs.length && xs[0] && xs.every(x => x === xs[0]) ? xs[0] : null
   function identity(root, panel = false) {
     const names = owned(root, nameSel + (panel ? ',.panel-title' : '')).flatMap(el =>
-      [el.innerText.trim(), el.getAttribute('data-gift-name')?.trim()].filter(Boolean))
+      [typeof el.innerText === 'string' ? el.innerText.trim() : '', el.getAttribute('data-gift-name')?.trim()].filter(Boolean))
     if (root.hasAttribute('data-gift-name')) names.push(root.getAttribute('data-gift-name').trim())
     const ids = [...root.classList].filter(c => c.startsWith('gift-id-')).map(c => c.slice(8))
     if (root.hasAttribute('data-gift-id')) ids.push(root.getAttribute('data-gift-id'))
@@ -144,11 +165,62 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
     const value = Number(m[1] + fraction.padEnd(places, '0'))
     return Number.isSafeInteger(value) && value > 0 && value < 100000000 ? value : null
   }
+  // Every declared total and every displayed total line must agree. A malformed
+  // field is contradictory evidence, not a missing field. Keep count and cost
+  // bounded just as for the original detached-panel check.
+  function checkTotalPriceConsistency(root, unit, quantity) {
+    const strip = s => s.trim().replace(/^(?:合计|总价|总计|总额)\s*[:：]?\s*/, '')
+    const totals = []
+    const addAttribute = el => {
+      if (!el.hasAttribute('data-gift-total')) return
+      const raw = el.getAttribute('data-gift-total').trim()
+      totals.push(/^\d+$/.test(raw) ? raw + '电池' : strip(raw))
+    }
+    addAttribute(root)
+    if (root.hasAttribute('data-gift-total')) {
+      // At the owner, names, unit prices and buttons live in their own nodes.
+      // Do not discard additional direct text on the total-bearing element.
+      for (const node of root.childNodes) if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) {
+        const raw = node.textContent.trim()
+        if (/^单价\s*[:：]?\s*/.test(raw)) {
+          if (parseBattery(raw.replace(/^单价\s*[:：]?\s*/, '')) !== unit) return false
+        } else totals.push(strip(raw))
+      }
+    }
+    // Some presentation-only wrappers match a legacy card selector. No total
+    // anywhere inside the quoted root may disappear behind such a wrapper.
+    const fields = root.querySelectorAll(totalSel)
+    if (fields.length > 32) return false
+    for (const el of fields) {
+      const raw = el.textContent, rendered = el.innerText
+      // A selector can also identify SVG, which has textContent but no innerText.
+      if (typeof raw !== 'string' || (rendered != null && typeof rendered !== 'string')) return false
+      const texts = new Set([raw.trim(), rendered?.trim()].filter(Boolean))
+      if (!texts.size && !el.hasAttribute('data-gift-total')) return false
+      for (const text of texts) totals.push(strip(text))
+      addAttribute(el)
+    }
+    const text = root.innerText || ''
+    if (text.length > 2048) return false
+    for (const line of text.split(/\r?\n/)) {
+      const pos = line.search(/合计|总价|总计|总额/)
+      if (pos !== -1) totals.push(strip(line.slice(pos)))
+    }
+    if (!totals.length) return true
+    if (!/^[1-9]\d{0,8}$/.test(String(quantity))) return false
+    const total = unit * Number(quantity)
+    return Number.isSafeInteger(total) && totals.every(t => parseBattery(t) === total)
+  }
   function extractUnit(root) {
     // Only declared prices, direct price-bearing text/leaf lines and leaf lines
     // in the nearest info section qualify. Never parse an entire card, wallet,
     // preset, description or sibling panel as a number.
-    const values = owned(root, unitSel).filter(el => !el.closest(totalSel)).map(el => el.innerText)
+    const values = owned(root, unitSel).filter(el => {
+      const total = el.closest(totalSel)
+      // An owner's explicit total attribute is independent of its own marked
+      // unit-price child; a unit field inside a different total is not.
+      return !total || (total === root && root.hasAttribute('data-gift-total'))
+    }).map(el => el.innerText)
     const parents = [root, ...owned(root, ':scope > .info,:scope > .gift-info,:scope > .price-info')]
     const skip = [unitSel, totalSel, nameSel, 'button,[role=button],a,input,.gift-description,.gift-desc,.gift-wallet,.recharge-btn'].join(',')
     for (const parent of parents) for (const node of parent.childNodes) {
@@ -223,10 +295,28 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
     }
     return true
   }
-  function verifyAndClick(route, name, unit, qty, buttons, supportsQty = qty.length === 1) {
-    if ((mode && mode !== route) || !name || name.length > 32 || /[\r\n]/.test(name) ||
-        !Number.isSafeInteger(unit) || unit <= 0 || qty.length > 1 || buttons.length !== 1 ||
-        qty.some(el => !enabled(el)) || !controlCountMatches(buttons[0], qty.length ? expected?.quantity : 1)) return null
+  const tile = visibleTiles[tileIndex]
+  if (!preTile || !tile) return null
+  const live = identity(tile), tilePrice = extractUnit(tile)
+  if (live.invalid || tilePrice.invalid || (preTile.giftId && live.giftId !== preTile.giftId) ||
+      (preTile.name && live.name && preTile.name !== live.name) ||
+      (preTile.unit && tilePrice.unit && preTile.unit !== tilePrice.unit)) return null
+  const fixedOneLabel = /^(?:赠送|投喂|送出)1个$/
+  const genericLabel = /^(?:赠送|投喂|送出)$/
+  const sendButtons = (root, selector) => owned(root, selector).filter(b =>
+    validButton(b, root, fixedOneLabel.test(b.innerText.trim()) ? fixedOneLabel : genericLabel))
+  const fixedOnly = buttons => buttons.length === 1 && fixedOneLabel.test(buttons[0].innerText.trim())
+  function verifyAndClick(route, name, unit, qty, buttons, roots, detailId = '', supportsQty = qty.length === 1) {
+    const giftId = detailId || live.giftId
+    const quantity = expected?.quantity ?? (qty.length ? qty[0].value : 1)
+    if ((detailId && live.giftId && detailId !== live.giftId) ||
+        (previousQuote && (route !== previousQuote.mode || supportsQty !== previousQuote.supportsQty ||
+          (previousQuote.giftId && previousQuote.giftId !== giftId) ||
+          (previousQuote.detailHasId && !detailId) || (previousQuote.tileHasId && !live.giftId))) ||
+        !name || name.length > 32 || /[\r\n]/.test(name) || !Number.isSafeInteger(unit) || unit <= 0 ||
+        qty.length > 1 || buttons.length !== 1 || qty.some(el => !enabled(el)) ||
+        !controlCountMatches(buttons[0], qty.length ? expected?.quantity : 1) ||
+        !roots.every(root => checkTotalPriceConsistency(root, unit, quantity))) return null
     if (expected) {
       if (name !== expected.name || unit !== expected.unit ||
           (qty.length ? qty[0].value !== String(expected.quantity) : expected.quantity !== 1)) return null
@@ -234,10 +324,15 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
       if (!enabled(button) || !onTop(button)) return null
       if (commit) {
         if (Date.now() >= expected.deadline || docs.some(doc => [...doc.querySelectorAll(challenges)].some(visible))) return null
+        if (!binding.matches()) return 'account_changed'
+        if (Date.now() >= expected.deadline) return null
         button.click()
       }
     }
-    return { name, unit, supportsQty, mode: route }
+    // Keep proof local to the Reader. An ID on one node must not mask a lost
+    // ID on the other node after scan or while the quantity is being filled.
+    return { name, unit, supportsQty, mode: route, ...(giftId ? {giftId} : {}),
+      ...(route !== 'tile' && giftId ? {detailHasId: !!detailId, tileHasId: !!live.giftId} : {}) }
   }
   // The global sender (or a wrapper/descendant of it) cannot opt into the
   // weaker legacy-card route merely by also matching a card CSS class.
@@ -250,94 +345,112 @@ function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, cha
     const card = innerCards[0]
     const { name, giftId, invalid } = identity(card)
     const price = extractUnit(card)
-    if (invalid || price.invalid || (preTile?.giftId && giftId && preTile.giftId !== giftId) ||
-        (preTile?.name && preTile.name !== name) || (preTile?.unit && preTile.unit !== price.unit)) return null
-    const buttons = owned(card, 'button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
-      .filter(b => validButton(b, card, /^(赠送|投喂|送出)$/))
-    return verifyAndClick('card', name, price.unit, owned(card, qtySel), buttons)
+    if (invalid || price.invalid || (preTile.name && preTile.name !== name) ||
+        (live.name && live.name !== name) || (preTile.unit && preTile.unit !== price.unit) ||
+        (tilePrice.unit && tilePrice.unit !== price.unit)) return null
+    const qty = owned(card, qtySel)
+    const buttons = sendButtons(card, 'button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
+    if (qty.length ? buttons.some(b => fixedOneLabel.test(b.innerText.trim())) : !fixedOnly(buttons)) return null
+    return verifyAndClick('card', name, price.unit, qty, buttons, [card, tile], giftId)
   }
-  const tile = visibleTiles[tileIndex]
-  if (!tile || !preTile) return null
-  const live = identity(tile)
-  const unit = extractUnit(tile).unit
-  if (live.invalid || !unit || (preTile.giftId && live.giftId !== preTile.giftId) ||
-      (preTile.name && live.name && live.name !== preTile.name) || (preTile.unit && preTile.unit !== unit)) return null
+  const unit = tilePrice.unit
+  if (!unit) return null
   const activeTiles = visibleTiles.filter(t => t.classList.contains('mouse-in'))
   const selected = activeTiles.length === 1 && activeTiles[0] === tile
-  const name = live.name || (selected ? preTile.name : '')
-  const fixedOneLabel = /^(?:赠送|投喂|送出)1个$/
-  const tileButtons = owned(tile, '.bottom-btn-section .user-click-send-area,button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button]')
-    .filter(b => fixedOneLabel.test(b.innerText.trim())
-      ? validButton(b, tile, fixedOneLabel)
-      : validButton(b, tile, /^(?:赠送|投喂|送出)$/))
-  const fixedTileButtons = tileButtons.length === 1 && fixedOneLabel.test(tileButtons[0].innerText.trim()) ? tileButtons : []
+  const stableTileId = Boolean(preTile.giftId) && live.giftId === preTile.giftId
+  // An attribute or transparent text is not a painted live name. Check the
+  // actual text-bearing nodes, not just a label wrapper, before considering
+  // the tightly bound fallback for the unique selected tile.
+  function paintedName(root) {
+    const names = [], view = root.ownerDocument.defaultView
+    const transparent = css => css === 'transparent' || (/^rgba\(/i.test(css) && /,\s*0(?:\.0+)?%?\s*\)$/.test(css)) ||
+      /\/\s*0(?:\.0+)?%?\s*\)$/.test(css)
+    let budget = 64
+    for (const el of owned(root, nameSel)) {
+      let text = ''
+      const nodes = root.ownerDocument.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+      for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+        if (--budget < 0) return null
+        const host = node.parentElement
+        if (!host || host.closest(giftOwner) !== root || !onScreen(host)) continue
+        const style = view.getComputedStyle(host)
+        if (transparent(style.color) || transparent(style.webkitTextFillColor)) continue
+        const r = root.ownerDocument.createRange()
+        r.selectNodeContents(node)
+        if ([...r.getClientRects()].some(b => b.width > 0 && b.height > 0 && b.right > 0 && b.bottom > 0 &&
+            b.left < view.innerWidth && b.top < view.innerHeight)) text += node.data
+      }
+      if (text.trim()) names.push(text.trim())
+    }
+    return names.length ? unique(names) : ''
+  }
+  const painted = paintedName(tile)
+  if (painted === null || (painted && painted !== live.name)) return null
+  const name = painted || (selected && stableTileId && (!live.name || live.name === preTile.name) ? preTile.name : '')
+  if (!name) return null
+  const tileButtons = sendButtons(tile, '.bottom-btn-section .user-click-send-area,button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button]')
+  const fixedTileButtons = fixedOnly(tileButtons) ? tileButtons : []
   const tileQty = owned(tile, qtySel)
 
-  function panelMatches(panel, input) {
-    const p = identity(panel, true)
-    if (p.invalid || !p.name || p.name !== name || !unit || extractUnit(panel).unit !== unit ||
-        ((preTile.giftId || live.giftId) && p.giftId !== (preTile.giftId || live.giftId))) return false
-    const stripTotal = s => s.trim().replace(/^(?:合计|总价|总计|总额)\s*[:：]?\s*/, '')
-    const totals = owned(panel, totalSel).flatMap(el => {
-      const value = el.getAttribute('data-gift-total')
-      return value ? [stripTotal(el.innerText), /^\d+$/.test(value) ? value + '电池' : stripTotal(value)] : [stripTotal(el.innerText)]
-    })
-    // A visible (but unmarked) total is evidence too. Unknown formats never
-    // silently turn into a missing total.
-    const text = panel.innerText || ''
-    if (text.length > 2048) return false
-    for (const line of text.split(/\r?\n/)) {
-      const pos = line.search(/合计|总价|总计|总额/)
-      if (pos !== -1) totals.push(stripTotal(line.slice(pos)))
-    }
-    if (totals.length) {
-      if (!/^[1-9]\d{0,8}$/.test(input.value)) return false
-      const total = unit * Number(input.value)
-      if (!Number.isSafeInteger(total) || totals.some(t => parseBattery(t) !== total)) return false
-    }
-    return true
-  }
   const panels = [...document.querySelectorAll(senderPanelSel)].filter(visible)
   if (selected && panels.length === 1 && tileQty.length === 0) {
     const panel = panels[0]
     const inputs = owned(panel, 'input.custom-feed-input')
-    const buttons = owned(panel, '.custom-feed-button').filter(b => validButton(b, panel, /^(赠送|投喂|送出)$/))
-    if (inputs.length === 1 && enabled(inputs[0]) && buttons.length === 1 && panelMatches(panel, inputs[0])) {
+    const buttons = owned(panel, '.custom-feed-button').filter(b => validButton(b, panel, genericLabel))
+    const p = identity(panel, true)
+    if (!p.invalid && p.name && p.name === name && extractUnit(panel).unit === unit &&
+        (!live.giftId || p.giftId === live.giftId) && inputs.length === 1 && enabled(inputs[0]) && buttons.length === 1) {
+      // An independent fixed-one shortcut still cannot contradict a displayed
+      // total, or turn an invalid panel count/total into valid evidence.
+      if (!checkTotalPriceConsistency(panel, unit, inputs[0].value)) return null
       if (expected?.quantity === 1 && fixedTileButtons.length === 1) {
-        return verifyAndClick('tile-panel', name, unit, [], fixedTileButtons, true)
+        return verifyAndClick('tile-panel', name, unit, [], fixedTileButtons, [tile, panel], p.giftId, true)
       }
       // A generic button never proves a fixed one. The verified panel input
       // must already equal the requested count, including for a quantity of 1.
-      return verifyAndClick('tile-panel', name, unit, inputs, buttons)
+      return verifyAndClick('tile-panel', name, unit, inputs, buttons, [tile, panel], p.giftId)
     }
   }
   // No independent panel binding (including after focus/hover changes).
   // The tile can offer only what its own explicit controls actually prove.
   if (tileQty.length && tileButtons.some(b => fixedOneLabel.test(b.innerText.trim()))) return null
-  return verifyAndClick('tile', name, unit, tileQty, tileQty.length ? tileButtons : fixedTileButtons)
+  return verifyAndClick('tile', name, unit, tileQty, tileQty.length ? tileButtons : fixedTileButtons, [tile])
 }
 
 const inspect = (target, op, targetUrl, proof, args = {}) =>
   target.evaluate(inspectOutput, { ...domOptions, op, targetUrl, proof, ...args })
 
-async function readPreTiles(target, targetUrl, proof, binding) {
-  return await inspect(target, 'tiles', targetUrl, proof, {binding}) || []
+export async function samePageAccount(target, binding) {
+  try { return !!binding && (await inspect(target, 'account', '', null, {binding})) === true }
+  catch { return false }
 }
 
-async function quote(target, expected, commit, targetUrl, tileIndex, proof, preTile, binding, mode) {
-  return inspect(target, 'gift', targetUrl, proof, { expected, commit, tileIndex, preTile, binding, mode })
+export async function lockPageAccount(target, proof, targetUrl = target.url()) {
+  if (!proof) return null
+  const binding = await target.evaluateHandle(inspectOutput, { ...domOptions, op: 'bind', targetUrl, proof })
+  if (await samePageAccount(target, binding)) return binding
+  await binding.dispose().catch(() => {})
+  return null
 }
 
-export async function scan(target, active, mousePage = target, proof = null) {
+async function inspectBound(target, op, targetUrl, proof, binding, onAccountChanged, args = {}) {
+  const value = await inspect(target, op, targetUrl, proof, { ...args, binding })
+  if (value !== ACCOUNT_CHANGED) return value
+  onAccountChanged()
+  return null
+}
+
+export async function scan(target, active, mousePage, proof, binding, onAccountChanged) {
   const result = []
   const url = target.url()
-  if (!active() || !await inspect(target, 'proof', url, proof)) return result
+  if (!proof || !binding || !active() ||
+      !await inspectBound(target, 'ready', url, proof, binding, onAccountChanged) || !active()) return result
   try {
     await mousePage.mouse.move(2, 2)
     await wait(120)
     if (!active()) return []
     await target.locator('#gift-control-vm').first().scrollIntoViewIfNeeded({timeout: 800}).catch(() => {})
-    const preTiles = await readPreTiles(target, url, proof)
+    const preTiles = await inspectBound(target, 'tiles', url, proof, binding, onAccountChanged) || []
     const items = target.locator(giftTiles)
     const count = Math.min(await items.count(), preTiles.length, 24)
     for (let index = 0; index < count && active(); index++) {
@@ -347,28 +460,34 @@ export async function scan(target, active, mousePage = target, proof = null) {
         await items.nth(index).hover({timeout:1500})
         await wait(380)
         if (!active()) return []
-        const detail = await quote(target, null, false, url, index, proof, pre)
+        const detail = await inspectBound(target, 'gift', url, proof, binding, onAccountChanged,
+          {tileIndex: index, preTile: pre})
         if (detail && !result.some(r => r.name === detail.name)) {
-          result.push({...detail, index, ...(pre.giftId ? {giftId: pre.giftId} : {})})
+          result.push({...detail, index})
         }
       } catch { /* transient or unsupported tiles cannot be offered */ }
     }
+    if (!active() || !await inspectBound(target, 'ready', url, proof, binding, onAccountChanged)) return []
     return active() ? result : []
   } finally {
     await mousePage.mouse.move(2, 2).catch(() => {})
   }
 }
 
-export async function deliver(target, action, current, offers, mousePage = target, proof = null) {
-  let attempted = false, binding = null
+export async function deliver(target, action, current, offers, mousePage, proof, binding, onAccountChanged) {
+  let attempted = false, accountLost = false
+  const loseAccount = () => {
+    accountLost = true
+    onAccountChanged()
+  }
   try {
     const url = target.url()
-    const stillCurrent = () => current() && url === target.url()
+    const stillCurrent = () => !accountLost && current() && url === target.url()
     const allowed = () => stillCurrent() && Number.isSafeInteger(action.deadline) && Date.now() < action.deadline
-    // Production must never treat a matching URL alone as room authority.
-    if (!proof || !allowed()) return 'blocked'
-    binding = await target.evaluateHandle(inspectOutput, { ...domOptions, op: 'bind', targetUrl: url, proof })
-    const ready = async () => stillCurrent() && !!await inspect(target, 'ready', url, proof, {binding}) && stillCurrent()
+    // The Reader owns the binding across actions. No operation may rebind it.
+    if (!proof || !binding || !allowed()) return 'blocked'
+    const read = (op, args) => inspectBound(target, op, url, proof, binding, loseAccount, args)
+    const ready = async () => stillCurrent() && !!await read('ready') && stillCurrent()
     const postflight = async () => {
       if (!await ready()) return false
       if (await hasErrorToast(target) || (mousePage !== target && await hasErrorToast(mousePage))) return false
@@ -398,7 +517,7 @@ export async function deliver(target, action, current, offers, mousePage = targe
         try {
           if (!button || !allowed()) return 'blocked'
           attempted = true // An exception during the commit RPC cannot prove no click.
-          if (!await inspect(target, 'chat', url, proof, { binding, expected: action, button })) {
+          if (!await read('chat', { expected: action, button })) {
             attempted = false // A completed guard explicitly refused before clicking.
             return 'blocked'
           }
@@ -418,16 +537,16 @@ export async function deliver(target, action, current, offers, mousePage = targe
     if (!item || (!item.supportsQty && action.quantity !== 1)) return 'blocked'
     await mousePage.mouse.move(2, 2)
     await wait(120)
-    const pre = (await readPreTiles(target, url, proof, binding))[item.index]
+    const pre = (await read('tiles') || [])[item.index]
     if (!pre || pre.invalid || (pre.name && pre.name !== action.name) ||
-        (pre.unit && pre.unit !== action.unit) || (item.giftId && pre.giftId !== item.giftId)) return 'blocked'
+        (pre.unit && pre.unit !== action.unit) ||
+        (item.giftId && (pre.giftId || item.mode === 'tile' || item.tileHasId) && pre.giftId !== item.giftId)) return 'blocked'
     await target.locator(giftTiles).nth(item.index).hover({timeout:1500})
     await wait(380)
-    const getQuote = (expected, commit = false, mode = undefined) =>
-      quote(target, expected, commit, url, item.index, proof, pre, binding, mode)
-    const price = await getQuote(null)
+    const getQuote = (expected, commit, previousQuote) =>
+      read('gift', {expected, commit, tileIndex: item.index, preTile: pre, previousQuote})
+    const price = await getQuote(null, false, item)
     if (price?.name !== action.name || price.unit !== action.unit || !allowed()) return 'blocked'
-    if (price.mode !== item.mode && !(item.mode === 'tile-panel' && price.mode === 'tile' && action.quantity === 1)) return 'blocked'
     // Never reset a global panel's existing count to manufacture proof for
     // a single. The browser callback chooses a fixed one or reads the bound 1.
     if (price.supportsQty && !(price.mode === 'tile-panel' && action.quantity === 1)) {
@@ -439,15 +558,17 @@ export async function deliver(target, action, current, offers, mousePage = targe
       await input.fill(String(action.quantity), {timeout:900})
       await wait(320)
     }
-    if (!await getQuote(action, false, price.mode) || !allowed()) return 'blocked'
+    // A new ID or a second confirming source can first appear after a fill.
+    // This quote has already checked the earlier evidence; do not discard it.
+    const confirmed = await getQuote(action, false, price)
+    if (!confirmed || !allowed()) return 'blocked'
     attempted = true
-    if (!await getQuote(action, true, price.mode)) { attempted = false; return 'blocked' }
+    if (!await getQuote(action, true, confirmed)) { attempted = false; return 'blocked' }
     await wait(700)
     return await postflight() ? 'submitted' : 'unknown'
   } catch {
     return attempted ? 'unknown' : 'blocked'
   } finally {
-    if (binding) await binding.dispose().catch(() => {})
-    if (action.kind === 'gift') await mousePage.mouse.move(2, 2).catch(() => {})
+    if (action.kind === 'gift') await mousePage?.mouse.move(2, 2).catch(() => {})
   }
 }

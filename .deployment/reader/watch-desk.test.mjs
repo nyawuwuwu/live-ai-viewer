@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
 import {chromium} from 'playwright-core'
 import {checkPersonaSwitch} from '../../web/tests/persona-switch.browser.mjs'
+import {checkSandboxModelCutover} from '../../web/tests/watch-sandbox.browser.mjs'
 import {checkSharedAudio, checkCatalogScope} from '../../web/tests/stage4-desk.browser.mjs'
 
 // Exercise the built desktop UI without a running server, account or model.
@@ -14,13 +15,15 @@ const media = {
   audio_interval_sec: 6, audio_silence_rms: 0.008, reply_cooldown_sec: 60,
   image_fast_sec: 5, image_slow_sec: 30, frame_diff_threshold: 0.06, hide_cli: true,
   llm_api_model: 'fixture', llm_api_base_url: 'http://127.0.0.1:8000/v1',
+  llm_api_provider: 'openai_chat', llm_api_ready: true, llm_api_vision: false,
+  llm_api_has_key: false, llm_config_version: '0'.repeat(32),
 }
 const state = {
   id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}, battery_balance: null,
   outputs: {chat: false, gift: false, once: 10, daily: 20, used: 0, day: '2026-12-19', revision: 3,
     menu: [], all_menu: [], notice: '', whitelist: [], scanned: false, scan_pending: false,
     gift_history: [], receipt_in_flight: false},
-  lines: [], replies: [], media, sessions: {api: true}, externalAccess: false,
+  lines: [], replies: [], media, sessions: {api: true, codex: false, agy: false}, externalAccess: false,
 }
 const alternateChromium = process.env.WATCH_TEST_CHROMIUM
 const browser = await chromium.launch({
@@ -95,7 +98,10 @@ try {
     if (path === '/v1/watch/state') {
       const ready = Boolean(state.id && allowReady)
       const running = state.runner.phase === 'running'
-      const snapshot = {...state, media:{...media}, outputs: reviewOptions(), audio_mode: media.audio_mode, ready, exact_room: ready,
+      const exact = ready && state.source === 'page'
+      const snapshot = {...state, media:{...media}, outputs: reviewOptions(), audio_mode: media.audio_mode, ready,
+        exact_room: exact, resolved_room: exact ? state.room : '',
+        sessions: exact ? {...state.sessions} : {api:false,codex:false,agy:false},
         capture_epoch: state.source === 'share' ? state.id + '-epoch' : '',
         delivery_room_epoch: ready ? 1 : 0, logged_in: true, allowed: running || state.externalAccess,
         auth_mode: running ? 'managed_api' : state.externalAccess ? 'external' : '',
@@ -137,8 +143,10 @@ try {
       return send({})
     }
     if (path === '/v1/watch/session/reset') {
-      actions.push([path, route.request().postDataJSON()])
-      return route.fulfill({status: 503, json: {error: 'history_storage_unavailable'}})
+      const body = route.request().postDataJSON()
+      actions.push([path, body])
+      if (body.kind === 'api') return route.fulfill({status: 503, json: {error: 'history_storage_unavailable'}})
+      return send({sessions: {...state.sessions}})
     }
     if (['/v1/watch/permissions', '/v1/watch/permissions/revoke', '/v1/watch/rescan',
       '/v1/watch/gift-whitelist', '/v1/watch/gift-review/ack'].includes(path)) {
@@ -303,10 +311,20 @@ try {
   await page.getByRole('button', {name: '撤销外部授权'}).click()
   const reset = page.getByRole('button', {name: '清除并新开会话'})
   await reset.click()
-  await page.getByRole('alert').filter({hasText: '清除会话失败'}).waitFor()
+  await page.getByRole('alert').filter({hasText: '未能从本机清除会话记录'}).waitFor()
   assert.deepEqual(actions.at(-1), ['/v1/watch/session/reset', {id: 'fake-session-1', kind: 'api'}])
   assert.equal(await reset.isVisible(), true)
   console.log('PASS local preview and external MCP do not imply cloud audio; reset 503 is visible')
+  const engines = page.getByRole('group', {name: '选择启动方式', exact: true})
+  for (const [kind, label] of [['codex', 'Codex CLI'], ['agy', '反重力 CLI']]) {
+    await engines.getByRole('button', {name: label, exact: true}).click()
+    assert.equal(await reset.count(), 0)
+    await page.getByRole('button', {name: '清除该房间会话', exact: true}).click()
+    await page.getByRole('status').filter({hasText: '已清除该房间的 ' + label + ' 会话记录。'}).waitFor()
+    assert.deepEqual(actions.at(-1), ['/v1/watch/session/reset', {id: 'fake-session-1', kind}])
+  }
+  console.log('PASS canonically verified CLI rooms allow a scoped reset without an advertised reusable session')
+  await engines.getByRole('button', {name: '自定义 API', exact: true}).click()
   await page.getByRole('button', {name: '允许并启动 自定义 API'}).click()
   await page.getByText('自定义 API · 运行中').waitFor()
   assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 0)
@@ -334,6 +352,10 @@ try {
   await page.getByRole('switch', {name: '送礼物', checked: true}).waitFor()
   assert.equal(await giftSwitch.getAttribute('aria-checked'), 'true')
   assert.ok((await giftSwitch.getAttribute('aria-describedby')).includes('watch-gift-scope'))
+  const tabWarning = page.getByText(/关闭工作台标签页.*屏幕共享/)
+  await tabWarning.waitFor()
+  assert.match(await tabWarning.innerText(), /不会停止后台观看.*不会关闭已开启的送礼[\s\S]*停止观看.*退出/)
+  assert.ok((await giftSwitch.getAttribute('aria-describedby')).split(' ').includes(await tabWarning.getAttribute('id')))
   assert.deepEqual(actions.at(-1), ['/v1/watch/permissions', {
     id: watchId, revision: giftRevision, chat: true, gift: true,
   }])
@@ -455,6 +477,7 @@ try {
   await checkSharedAudio(page, media, navigate, holdState, () => {failNextMediaSave = true})
   await checkCatalogScope(page, origin, navigate)
   await checkPersonaSwitch(page, origin, navigate)
+  await checkSandboxModelCutover(page, origin, navigate)
   assert.deepEqual(errors, [])
   console.log('PASS direct interaction switches and launch cancellation (mock HTTP only)')
 } finally {

@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from .private_state import assert_local_state_location, assert_private_state_path
+from .watch_chat_limits import effective_chat_limit, limit_chat_text
 from .watch_media import (
     MediaSettings,
     _extract_chat_content,
@@ -29,6 +30,9 @@ from .watch_media import (
 from .watch_service_url import is_loopback_url, service_url
 from .watch_sessions import session_timestamp
 
+API_INPUT_UNAVAILABLE_HINT = (
+    "共享标签页没有可供直连 API 使用的直播输入。请启用视觉、绑定弹幕房间或开启语音转写。"
+)
 MAX_HISTORY_MESSAGES = 20
 _MAX_MSG_CHARS = 400
 _MAX_SCOPES = 64
@@ -222,6 +226,11 @@ def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
     return provider, str(service_url(endpoint)), model
 
 
+def api_input_unavailable(source: str, room: str, settings: MediaSettings) -> bool:
+    """A text-only unbound share needs transcription to have live input."""
+    return source == "share" and not room and not settings.llm_api_vision and settings.audio_mode == "off"
+
+
 def same_llm_settings(left: MediaSettings, right: MediaSettings) -> bool:
     try:
         return (
@@ -394,11 +403,14 @@ def build_api_system_prompt(
     chat_max_length: int,
     *,
     has_owner_message: bool = False,
+    auto_chat: bool = False,
 ) -> str:
     """Build the system instruction for Direct LLM API live companion turns."""
     name = str(persona.get("name") or "陪看小助手").strip()
     instructions = str(persona.get("instructions") or "").strip()
-    limit_hint = f"4-{chat_max_length}字（严格不超过{chat_max_length}字）" if chat_max_length > 0 else "4-20字"
+    limit = effective_chat_limit(chat_max_length, auto_chat)
+    preferred = limit if chat_max_length > 0 else 20
+    limit_hint = f"4-{preferred}字（严格不超过{limit}字）" if preferred >= 4 else f"不超过{limit}字"
     parts = [
         f"你是直播间里的AI观众「{name}」，不是助手。按人设语气自然陪看互动。",
         "遇到有梗、好笑、翻车、新话题或可吐槽处时像真人水友一样自然接一句短评；无趣、刚发过言或确实没话时保持沉默。",
@@ -609,6 +621,8 @@ async def run_api_companion(
 ) -> tuple[str, str]:
     """Run Direct LLM API live-companion loop through Watch.agent()."""
     ms = watch.media.get()
+    if api_input_unavailable(watch.source, watch.room, ms):
+        return "error", API_INPUT_UNAVAILABLE_HINT
     if not llm_api_configured(ms):
         return "error", "请先在「模型与感知」中配置主对话 API（模型名称与密钥）后再启动。"
 
@@ -625,7 +639,10 @@ async def run_api_companion(
             return "idle", ""
         if (watch.ident, watch.source, watch.room, watch.stream_end_count) != identity or not watch.allowed:
             return "done", "本轮已结束。"
-        if not same_llm_settings(launch_settings, watch.media.get()):
+        settings = watch.media.get()
+        if api_input_unavailable(watch.source, watch.room, settings):
+            return "error", API_INPUT_UNAVAILABLE_HINT
+        if not same_llm_settings(launch_settings, settings):
             watch.clear_input(preserve_heartbeat=True)
             return "error", "模型配置已变化，已停止当前会话，请重新启动。"
         return None
@@ -644,6 +661,8 @@ async def run_api_companion(
     active_client = client or _new_model_client(endpoint)
     try:
         while companion.phase != "stopping":
+            if problem := context_problem():
+                return problem
             wait = 0 if first_poll else 25
             first_poll = False
             try:
@@ -712,10 +731,11 @@ async def run_api_companion(
             image_jpeg = str(view.get("jpeg") or "") if ms.llm_api_vision else ""
             raw_max = view.get("chat_max_length")
             chat_max = int(raw_max) if isinstance(raw_max, int) and raw_max > 0 else 0
+            auto_chat = bool(view.get("auto_chat"))
             owner = view.get("owner_message")
             owner_id = owner.get("id", "") if isinstance(owner, dict) else ""
             sys_prompt = build_api_system_prompt(
-                cached_persona, cached_note, ms, chat_max, has_owner_message=bool(owner_id),
+                cached_persona, cached_note, ms, chat_max, has_owner_message=bool(owner_id), auto_chat=auto_chat,
             )
             user_text = build_turn_user_text(view, has_image=bool(image_jpeg))
 
@@ -791,9 +811,9 @@ async def run_api_companion(
             acted_parts: list[str] = []
 
             if action in {"reply", "reply_and_gift"} and decision["text"]:
-                reply_text = decision["text"]
-                limit = min(40, chat_max) if (chat_max > 0 and view.get("auto_chat")) else (chat_max or 40)
-                reply_text = reply_text[:limit].strip()
+                reply_text, warning = limit_chat_text(decision["text"], chat_max, auto_chat)
+                if warning:
+                    acted_parts.append(warning)
                 if reply_text:
                     try:
                         res = await watch.agent({
