@@ -15,7 +15,7 @@ async function runReader(caseData, expectedCode = 0) {
     await mkdir(moduleDir, { recursive: true });
     await writeFile(join(moduleDir, 'package.json'), '{"type":"module","exports":"./index.js"}');
     await writeFile(join(moduleDir, 'index.js'), await readFile(new URL('./fixtures/room-proof-playwright.mjs', import.meta.url)));
-    for (const file of ['reader.mjs', 'outputs.mjs']) {
+    for (const file of ['reader.mjs', 'outputs.mjs', 'battery-balance.mjs']) {
       await writeFile(join(folder, file), await readFile(new URL(file, import.meta.url)));
     }
     if (caseData.afterDelivery || caseData.scanProbe) {
@@ -76,6 +76,128 @@ async function runReader(caseData, expectedCode = 0) {
     await rm(folder, { recursive: true, force: true });
   }
 }
+
+function walletForSample(rows, sample) {
+  assert.equal(sample.batteryBalance, null);
+  const answer = rows.find(row => row.kind === 'wallet_sighting' && row.readId === sample.walletReadId);
+  if (!answer) return null;
+  assert.ok(rows.indexOf(sample) < rows.indexOf(answer));
+  assert.equal(answer.observationEpoch, sample.observationEpoch);
+  assert.equal(answer.resolvedRoomId, sample.resolvedRoomId);
+  assert.deepEqual(Object.keys(answer).sort(), [
+    'batteryBalance','kind','observationEpoch','readId','resolvedRoomId','resolvedShortId',
+  ]);
+  return answer.batteryBalance;
+}
+
+for (const [name, entries, expected] of [
+  ['verified zero', [{text:'0'}], 0],
+  ['duplicate display format', [{text:'1,280'}, {text:'1280'}], 1280],
+  ['explicit wallet-row label', [{tag:'.wallet-balance', text:'电池余额：0.5万'}], 5000],
+  ['wallet footer with adjacent label', [{tag:'.battery',label:'电池余额：',text:'256'}], 256],
+  ['unscoped unlabelled badges are not read', [
+    {unscoped:true,tag:'.battery',text:'12'},
+    {unscoped:true,tag:'.gold-seed',text:'14'},
+    {unscoped:true,tag:'.battery-balance',text:'20'},
+  ], null],
+  ['generic badges in wallet without battery balance evidence are ignored', [
+    {tag:'.battery',text:'12'},{tag:'.gold-seed',text:'14'},
+    {tag:'.balance',text:'15 电池'},
+  ], null],
+  ['positive inline label in wallet row', [{atRoot:true,row:'.wallet-balance',text:'电池余额：356'}], 356],
+  ['font-size-zero nonblank value in visible wallet box', [{text:'777',zeroGlyph:true}], null],
+  ['font-size-zero label cannot authorize a generic value', [{tag:'.battery', label:'电池余额', zeroLabel:true, text:'772'}], null],
+  ['unpainted indentation whitespace is harmless', [{text:'720',collapsedWhitespace:true}], 720],
+  ['ambiguous rendered placeholder on positively identified value', [
+    {text:'--'}, {text:'75'},
+  ], null],
+  ['clipped or occluded numeric value unavailable', [
+    {text:'101',clipped:true}, {text:'75',overlay:true}, {text:'18',textClip:true},
+  ], null],
+  ['noninteractive cover and transparent glyphs do not qualify although hit tests succeed', [
+    {text:'501',pointerCover:true}, {text:'504',transparent:true}, {text:'507',transparentFill:true},
+  ], null],
+  ['transparent or paint-occluded label cannot authorize generic value', [
+    {tag:'.battery',label:'电池余额',text:'501',pointerCoverLabel:true},
+    {tag:'.gold-seed',label:'电池余额',text:'507',transparentLabel:true},
+  ], null],
+  ['clipped, hidden or occluded label does not authorize a generic value', [
+    {tag:'.battery',label:'电池余额',text:'101',clippedLabel:true},
+    {tag:'.gold-seed',label:'电池余额',text:'75',overlayLabel:true},
+    {tag:'.battery',label:'电池余额',text:'18',hiddenLabel:true},
+  ], null],
+  ['foreign-currency-only label', [{tag:'.wallet-bar > span',label:'银瓜子',text:'256'}], null],
+  ['conflicting values', [{text:'12'},{text:'13'}], null],
+  ['malformed decimal with another candidate', [{text:'12'},{text:'12.3'}], null],
+  ['price button popup and hidden wallet', [
+    {text:'102', ancestor:'.gift-item'}, {text:'103', ancestor:'.preset'},
+    {text:'104', ancestor:'button'}, {text:'105', ancestor:'.recharge-btn'},
+    {text:'106', ancestor:'[role="dialog"]'}, {text:'107', ancestor:'.pay-panel'},
+    {text:'108', ancestor:'.bl-dialog'}, {text:'109', ancestor:'.recharge-panel'},
+    {text:'25', hidden:true}, {text:'555', inside:'.gift-item'},
+    {tag:'.wallet-balance', text:'金瓜子 54'},
+  ], null],
+]) {
+  test('owner-only wallet: ' + name, async () => {
+    const {rows} = await runReader({wallet:true, walletEntries:entries});
+    const row = rows.find(r => r.status === 'chat_only' && r.exactRoom);
+    assert.ok(row?.loggedIn);
+    assert.equal(walletForSample(rows, row), expected);
+    assert.ok(!rows.some(r => 'walletTexts' in r));
+  });
+}
+for (const scenario of [{walletNoObserver:true}, {walletObserverV1:true}, {walletObserverStalls:true}]) {
+  test('wallet paint proof unsupported or timed out: ' + JSON.stringify(scenario), async () => {
+    const {rows, events} = await runReader({wallet:true, walletEntries:[{text:'1131'}], ...scenario});
+    assert.ok(rows.some(r => r.status === 'chat_only' && r.exactRoom && r.batteryBalance === null));
+    if (!scenario.walletNoObserver) assert.ok(events.some(e => e.type === 'wallet-observer-disconnected'));
+  });
+}
+test('wallet-only renderer timeout still publishes verified chat without a balance', async () => {
+  const {rows, events} = await runReader({wallet:true, walletEvaluateStalls:true, walletEntries:[{text:'331'}]});
+  assert.ok(rows.some(r => r.status === 'chat_only' && r.exactRoom && r.batteryBalance === null &&
+    r.lines.includes('verified before navigation')));
+  const probes = events.filter(e => e.type === 'wallet-probe-entered');
+  assert.equal(probes.length, 1);
+  assert.equal(probes[0].observedPrimary, true);
+  assert.ok(rows.filter(r => r.status === 'chat_only').length > 1);
+  assert.ok(!rows.some(r => r.kind === 'wallet_sighting'));
+});
+test('expired wallet evaluation does not start reading DOM after renderer resumes', async () => {
+  const {rows, events} = await runReader({wallet:true, walletEvaluationArrivesLate:true, walletEntries:[{text:'999'}]});
+  assert.ok(rows.some(r => r.status === 'chat_only' && r.exactRoom && r.batteryBalance === null));
+  assert.ok(!events.some(e => e.selector === '#gift-control-vm, .gift-control-panel'));
+});
+for (const scenario of [{visitor:true}, {writer:true}, {missing:true}, {conflict:true}, {loginModal:true}]) {
+  test('no wallet DOM access without reader proof: ' + JSON.stringify(scenario), async () => {
+    const {rows, events} = await runReader({wallet:true, walletEntries:[{text:'5521'}], ...scenario});
+    assert.ok(rows.length > 0);
+    assert.ok(!rows.some(r => r.batteryBalance != null || 'walletTexts' in r));
+    assert.ok(!events.some(e => e.selector === '#gift-control-vm, .gift-control-panel'));
+  });
+}
+for (const [label, visibility, expected] of [
+  ['visible', {}, 117],
+  ['hidden', {frameHidden:true}, null],
+  ['clipped', {frameClipped:true}, null],
+  ['covered', {frameOverlay:true}, null],
+  ['covered without intercepting input', {framePointerCover:true}, null],
+]) {
+  test('activity iframe wallet ancestor: ' + label, async () => {
+    const {rows} = await runReader({activity:true, childBilibiliLive:true, childLoggedIn:true,
+      childWallet:true, walletEntries:[{text:'117'}], ...visibility});
+    const row = rows.find(r => r.status === 'playing' && r.exactRoom);
+    assert.ok(row?.loggedIn);
+    assert.equal(walletForSample(rows, row), expected);
+  });
+}
+test('separately verified video publishes only the primary wallet', async () => {
+  const {rows, events} = await runReader({wallet:true, walletEntries:[{text:'321'}], child:true, topPaused:true});
+  const row = rows.find(r => r.status === 'playing' && r.readOnlyVideo);
+  assert.ok(row);
+  assert.equal(walletForSample(rows, row), 321);
+  assert.ok(!events.some(e => e.actor === 'child' && e.selector === '#gift-control-vm, .gift-control-panel'));
+});
 
 test('same numeric room with a trailing slash must re-attest and resume', async () => {
   const {rows} = await runReader({next:'42/'});

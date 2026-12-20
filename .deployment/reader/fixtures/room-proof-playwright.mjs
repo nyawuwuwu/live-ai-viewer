@@ -3,6 +3,15 @@ import vm from 'node:vm';
 
 const scenario = JSON.parse(process.env.SYNTHETIC_ROOM);
 const note = message => process.stderr.write(JSON.stringify(message) + '\n');
+let observedPrimary = false;
+const writePrimary = process.stdout.write;
+process.stdout.write = function (chunk, ...rest) {
+  try {
+    const row = JSON.parse(String(chunk));
+    if (row.exactRoom && (row.status === 'playing' || row.status === 'chat_only')) observedPrimary = true;
+  } catch { /* Only instrumentation for the synthetic child IPC. */ }
+  return writePrimary.call(this, chunk, ...rest);
+};
 const origin = 'https://live.bilibili.com/';
 const claims = (id, other, shortId = '') => ({
   roomInitRes: { data: { room_id: id, ...(shortId ? { short_id: shortId } : {}) } },
@@ -32,12 +41,114 @@ export const chromium = {
       get dataset() {return {danmaku: name};},
       checkVisibility: () => true,
       getBoundingClientRect: () => ({ width: 10, height: 10, right: 10, bottom: 10, left: 0, top: 0 }) };
+    // Synthetic document geometry used only for DOM balance fixtures. Browser,
+    // layout and positions default to visibly owned; each test can vary them.
+    const box = (x, y, width, height) => ({left:x, top:y, width,height,right:x+width,bottom:y+height});
+    const inside = (r,x,y) => x >= r.left && y >= r.top && x < r.right && y < r.bottom;
+    const matches = (sel, ...tags) => sel.split(',').some(s => tags.includes(s.trim()));
+    const layout = new Map();
+    function buildWallet(doc, view, entries) {
+      const hits = [];
+      layout.set(doc, hits);
+      doc.defaultView = view;
+      paintObserver(view);
+      view.getComputedStyle = el => ({
+        color: el.fakeColor || 'rgb(17, 17, 17)',
+        getPropertyValue: () => el.fakeFill || el.fakeColor || 'rgb(17, 17, 17)',
+      });
+      view.innerWidth = 1280;
+      view.innerHeight = 720;
+      doc.elementFromPoint = (x,y) => {
+        const h = [...(layout.get(doc) || [])].reverse().find(i => inside(i.hit,x,y));
+        return h ? (h.overlay ? foreign : h.el) : foreign;
+      };
+      doc.createRange = () => ({
+        selectNodeContents(node) {this.node = node;},
+        getClientRects() {return [this.node.rect];},
+      });
+      function value(rect, tags, row, data={}) {
+        const el = {
+          ownerDocument: doc, nodeType: 1, innerText:data.text ?? '', childNodes:[],
+          paintVisible: !data.hidden && !data.pointerCover && !(view !== w && scenario.framePointerCover),
+          fakeColor: data.transparent ? 'rgba(17, 17, 17, 0)' : undefined,
+          fakeFill: data.transparentFill ? 'rgba(17, 17, 17, 0)' : undefined,
+          getBoundingClientRect: () => rect,
+          checkVisibility: () => !data.hidden,
+          matches: s => matches(s, ...tags),
+          closest: s => data.ancestor && matches(s, data.ancestor) ? foreign
+            : row && matches(s, row.walletTag) ? row : null,
+          querySelector: s => data.inside && matches(s, data.inside) ? foreign : null,
+          contains: n => n === el || (n && n.closest?.(row?.walletTag || '.') === el),
+          previousElementSibling:null,
+        };
+        const textRect = data.zeroGlyph ? box(rect.left,rect.top,0,0)
+          : data.textClip ? box(rect.left+10,rect.top,rect.width,rect.height) : rect;
+        if (data.text) el.childNodes.push({nodeType:3, nodeValue:data.text, rect:textRect});
+        if (data.collapsedWhitespace)
+          el.childNodes.push({nodeType:3, nodeValue:' \r\n ', rect:box(rect.left,rect.top,0,0)});
+        const hit = data.clipped ? box(rect.left,rect.top,rect.width/2,rect.height) : rect;
+        if (!data.hidden) hits.push({el,hit,overlay:data.overlay});
+        return el;
+      }
+      const rows = entries.filter(entry => !entry.unscoped).map((entry,i) => {
+        const col = i % 4, line = Math.floor(i / 4), left = 120 + col*135, top = 430 + line*38;
+        const row = value(box(left,top,125,34), [], null, entry.atRoot ? entry : {});
+        row.walletTag = entry.row || '.wallet-bar';
+        row.matches = s => matches(s,row.walletTag);
+        row.closest = s => matches(s,row.walletTag) ? row
+          : entry.rowBlocked && matches(s,entry.rowBlocked) ? foreign : null;
+        const tag = entry.tag || '.wallet-battery';
+        const display = value(box(left+63,top+5,54,22),[tag,'span'],row,entry);
+        if (entry.label) {
+          display.previousElementSibling = value(box(left+3,top+5,60,22),['span'],row,{
+            text:entry.label,hidden:entry.hiddenLabel,overlay:entry.overlayLabel,clipped:entry.clippedLabel,
+            pointerCover:entry.pointerCoverLabel,transparent:entry.transparentLabel,zeroGlyph:entry.zeroLabel,
+          });
+        }
+        row.querySelectorAll = s => !entry.atRoot && display.matches(s) ? [display] : [];
+        row.contains = el => el === row || (!entry.atRoot && el === display);
+        return row;
+      });
+      const unscoped = entries.filter(e=>e.unscoped).map(e=>{
+        const el = value(box(10,380,100,35),[e.tag || '.battery','span'],null);
+        Object.defineProperty(el,'innerText',{get:()=>{throw Error('outside wallet');}});
+        return el;
+      });
+      return [{...chat, closest:() => null, matches:s=>matches(s,'#gift-control-vm'),
+        contains:el=>rows.includes(el),
+        querySelectorAll: s => [...rows.filter(row=>row.matches(s)),...unscoped.filter(el=>el.matches(s))]}];
+    }
+    const foreign = {closest: () => null};
+    function paintObserver(view) {
+      if (scenario.walletNoObserver) return;
+      view.IntersectionObserver = class {
+        constructor(callback, options) {
+          if (options.trackVisibility !== true || options.delay < 100) throw Error('unsafe observer');
+          this.callback = callback;
+          this.targets = new Set();
+          this.timer = null;
+        }
+        observe(el) {
+          this.targets.add(el);
+          if (scenario.walletObserverStalls || this.timer !== null) return;
+          this.timer = setTimeout(() => this.callback([...this.targets].map(target => ({
+            target, isIntersecting:true, intersectionRatio:1, boundingClientRect:target.getBoundingClientRect(),
+            ...(scenario.walletObserverV1 ? {} : {isVisible:target.paintVisible}),
+          }))), 5);
+        }
+        disconnect() {
+          clearTimeout(this.timer);
+          this.targets.clear();
+          note({type:'wallet-observer-disconnected'});
+        }
+      };
+    }
     const video = { paused: false, ended: false, readyState: 4, videoWidth: 1280, videoHeight: 720,
       clientWidth: 1280, clientHeight: 720, currentTime: 10, checkVisibility: () => true,
       getBoundingClientRect: () => ({ width: 1280, height: 720, right: 1280, bottom: 720, left: 0, top: 0 }) };
     const pausedVideo = { ...video, paused:true, play: async () => {} };
     const authNodes = (selector, actor) => {
-      const editor = actor === 'child' ? scenario.childLoggedIn : scenario.writeProbe || scenario.scanProbe;
+      const editor = actor === 'child' ? scenario.childLoggedIn : scenario.writeProbe || scenario.scanProbe || scenario.wallet;
       if (selector.includes('#chat-control-panel-vm textarea') && editor) {
         const field = {...chat, maxLength:40, disabled:!!scenario.disabled, readOnly:!!scenario.readOnly,
           matches: () => false, closest: () => scenario.inert ? chat : null};
@@ -62,10 +173,13 @@ export const chromium = {
     }
     const dom = vm.createContext({
       window: w, location: w.location, innerWidth: 1280, innerHeight: 720, URL, btoa, AudioContext: SyntheticAudio,
+      setTimeout, clearTimeout, performance,
       document: { body: { innerText: scenario.bodyOfflineNoise ? '推荐主播 未开播 休息中' : '' }, querySelectorAll: selector => {
         note({ type: 'capture', mode, afterNavigation: moved, selector });
         if (selector === 'video' && scenario.preview) return [video];
         if (selector === 'video' && scenario.topPaused) return [pausedVideo];
+        if (selector === '#gift-control-vm, .gift-control-panel' && scenario.wallet)
+          return buildWallet(dom.document, w, scenario.walletEntries);
         const auth = authNodes(selector, 'top');
         if (auth) return auth;
         if (selector.startsWith('.geetest_panel') && scenario.challenge) return [chat];
@@ -81,6 +195,8 @@ export const chromium = {
       } },
     });
     w.document = dom.document;
+    w.innerWidth = 1280;
+    w.innerHeight = 720;
     const frame = {
       url: () => origin + path,
       isDetached: () => false,
@@ -99,6 +215,10 @@ export const chromium = {
         return [{name:'synthetic menu item', unit:2, index:0}];
       },
       async evaluate(fn, arg) {
+        if (arg.mode === 'wallet') note({type:'wallet-probe-entered', observedPrimary});
+        if (arg.mode === 'wallet' && scenario.walletEvaluateStalls) return new Promise(() => {});
+        if (arg.mode === 'wallet' && scenario.walletEvaluationArrivesLate)
+          await new Promise(r => setTimeout(r, 360));
         if (arg.mode === 'sample' && scenario.scanProbe) {
           video.currentTime += 1;
           if (processor?.onaudioprocess && arg.captureAudio) {
@@ -110,7 +230,7 @@ export const chromium = {
         }
         dom.arg = arg;
         mode = arg.mode;
-        const result = vm.runInContext('(' + fn.toString() + ')(arg)', dom);
+        const result = await vm.runInContext('(' + fn.toString() + ')(arg)', dom);
         if (mode === 'sample' && inScan && result.wav) note({type:'audio-drained-during-scan'});
         if (mode === 'local-preview' && scenario.duringPreview && !moved) {
           moved = true;
@@ -143,9 +263,11 @@ export const chromium = {
         __NEPTUNE_IS_MY_WAIFU__: scenario.childUnproved ? undefined : claims(playerId, '', shortId),
       }) };
     const extra = vm.createContext({
-      window: embed, location: embed.location, innerWidth: 1280, innerHeight: 720, URL, btoa,
+      window: embed, location: embed.location, innerWidth: 1280, innerHeight: 720, URL, btoa, setTimeout, clearTimeout, performance,
       document: { body: { innerText: '' }, querySelectorAll: selector => {
         note({ type:'capture', actor:'child', mode, selector });
+        if (selector === '#gift-control-vm, .gift-control-panel' && scenario.childWallet)
+          return buildWallet(extra.document, embed, scenario.walletEntries);
         if (selector.startsWith('.geetest_panel') && scenario.childChallenge) return [chat];
         if (selector.startsWith('.login-panel-popover') && scenario.childLoginModal) return [chat];
         const auth = authNodes(selector, 'child');
@@ -163,6 +285,15 @@ export const chromium = {
       } },
     });
     embed.document = extra.document;
+    if (scenario.childWallet) {
+      const parentFrame = embed.frameElement;
+      Object.assign(parentFrame,{ownerDocument:dom.document, clientWidth:1280,clientHeight:720,
+        offsetWidth:1280,offsetHeight:720,clientLeft:0,clientTop:0,closest:()=>null,contains:()=>false,
+        getBoundingClientRect:()=> box(0,0,1280,720),checkVisibility:()=> !scenario.frameHidden});
+      dom.document.defaultView=w;
+      dom.document.elementFromPoint = (x,y) =>
+        scenario.frameOverlay || (scenario.frameClipped && x > 148) ? foreign : parentFrame;
+    }
     const childFrame = {
       url: () => embed.location.href,
       isDetached: () => false,
@@ -177,7 +308,7 @@ export const chromium = {
         mode = arg.mode;
         if (mode === 'identity') note({type:'identity', actor:'child'});
         extra.arg = arg;
-        const out = vm.runInContext('(' + fn.toString() + ')(arg)', extra);
+        const out = await vm.runInContext('(' + fn.toString() + ')(arg)', extra);
         if (mode === 'media-only' && scenario.reloadChild) {
           // Same URL, so only the navigation generation can reject this sample.
           page.emit('framenavigated', childFrame);
@@ -197,7 +328,7 @@ export const chromium = {
         async evaluate(fn, arg) {
           note({type:arg.mode, actor});
           peer.arg = arg;
-          return vm.runInContext('(' + fn.toString() + ')(arg)', peer);
+          return await vm.runInContext('(' + fn.toString() + ')(arg)', peer);
         }};
     });
     page.url = frame.url;

@@ -7,6 +7,7 @@ import { ApiError, type OperatorApi } from './api'
 import { captureTab } from './share'
 import { releaseWatchHandles } from './watchLogout'
 import { watchTask } from './watchShared'
+import { createWalletVisibility } from './watchWalletVisibility'
 import { beginQuickWatch, companionModes, quickStages, watchRoomNumber, QuickStartError, unconfirmedStopHint,
   type CompanionMode, type QuickStage } from './watchQuickStart'
 import './watch.css'
@@ -16,6 +17,7 @@ type Reply = { delivery: 'local'|'limited'|'blocked'|'unknown'|'pending'|'submit
 interface SpeechRow { text: string, time: string }
 interface State {
   outputs: Outputs, exact_room: boolean, logged_in?: boolean, chat_max_length?: number
+  battery_balance?: number | null
   ready: boolean, can_write: boolean, external: boolean
   auth_mode: '' | 'managed_cli' | 'managed_api' | 'external'
   runner: {kind:string, phase:string, detail:string, resumed?:boolean}
@@ -153,6 +155,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   const sourceForm = useId()
   const form = useRef<HTMLFormElement>(null)
   const serial = useRef(0)
+  const walletView = useRef(createWalletVisibility())
   const alive = useRef(true)
   const active = Boolean(info?.id)
   const login = info?.source === 'login'
@@ -194,6 +197,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
   async function refresh() {
     if (logoutHolding.current && capture.current) return
     const order = ++serial.current
+    const walletRequest = document.hidden ? undefined : walletView.current.begin()
     try {
       const data = await api.get<State>('/v1/watch/state')
       if (order !== serial.current || !alive.current) return
@@ -209,12 +213,14 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
           shared.tab.setAudioEnabled(data.audio_mode !== 'off')
         }
       }
-      setInfo(data)
+      const acceptWallet = !document.hidden && walletView.current.accepts(walletRequest)
+      setInfo(acceptWallet ? data : {...data, battery_balance: null})
       setUnavailable(false)
     } catch {
       if (order === serial.current && alive.current) {
         capture.current?.tab.setAudioEnabled(false)
         setUnavailable(true)
+        setInfo(prior => prior?.battery_balance != null ? {...prior, battery_balance: null} : prior)
       }
     }
   }
@@ -242,11 +248,13 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
       audioOffSaved() {
         ++serial.current // The save acknowledgment supersedes any already requested snapshot.
         capture.current?.tab.setAudioEnabled(false)
-        setInfo(previous => previous ? {...previous, audio_mode:'off'} : previous)
+        setInfo(previous => previous ? {...previous, audio_mode:'off', battery_balance:null} : previous)
       },
       holdForLogout() {
         logoutHolding.current = true
         ++serial.current
+        walletView.current.hide()
+        setInfo(prior => prior?.battery_balance != null ? {...prior, battery_balance:null} : prior)
         quick.current?.holdForLogout()
         capture.current?.tab.suspend()
         setCaptureHeld(true)
@@ -270,6 +278,38 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
 
   useEffect(() => { if (paused) quick.current?.cancel() }, [paused])
 
+  useLayoutEffect(() => {
+    let leftPage = false
+    const scope = walletView.current
+    const conceal = () => {
+      scope.hide()
+      setInfo(prior => prior?.battery_balance != null ? {...prior, battery_balance: null} : prior)
+    }
+    const sync = () => {
+      if (visible && !paused && !leftPage && !logoutHolding.current && !document.hidden) scope.show()
+      else conceal()
+    }
+    const leave = () => { leftPage = true; conceal() }
+    const enter = () => {
+      leftPage = false
+      sync()
+      if (scope.begin() !== undefined) void refresh()
+    }
+    // Mask before paint when switching panels/owner sessions. A fresh GET may
+    // restore the balance only after that same panel is visible again.
+    conceal()
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', enter)
+    return () => {
+      scope.hide()
+      document.removeEventListener('visibilitychange', sync)
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', enter)
+    }
+  }, [api, visible, paused, budgetOnly])
+
   useEffect(() => {
     let timer = 0
     let disposed = false
@@ -288,7 +328,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [api, visible])
+  }, [api, visible, paused, budgetOnly])
 
   async function run(action: () => Promise<void>) {
     if (manualBusy.current) return
@@ -617,7 +657,9 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
             <button type="button" className="button secondary compact" onClick={onIntegrations}>外部接入详情</button>
           </div>}
         </article>
-        <DeliveryControls api={api} info={info} refresh={refresh} reason={interactionReason} />
+        <DeliveryControls api={api}
+          info={info && (!visible || paused || document.hidden ? {...info, battery_balance: null} : info)}
+          refresh={refresh} reason={interactionReason} />
         <article className="card" hidden={budgetOnly}>
           <div className="section-header"><h2>她的回复</h2><span className="tag">{info?.outputs.chat ? '自动弹幕已开' : '仅本地'}</span></div>
           {!info?.replies.length && <p className="muted">她决定接话时，弹幕和提交状态会出现在这里。</p>}

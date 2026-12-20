@@ -26,6 +26,8 @@ type WatchInfo = {
   source: string;
   status: string;
   exact_room: boolean;
+  battery_balance?: number | null;
+  logged_in?: boolean;
   allowed: boolean;
   can_write: boolean;
   outputs: Outputs;
@@ -101,6 +103,10 @@ function toErrorMessage(err: unknown): string {
 
 export default function DeliveryControls({ api, info, refresh, reason }: DeliveryControlsProps) {
   const o = info?.outputs;
+  const backgroundWatching = Boolean(info?.id && info.source === 'page' &&
+      !['idle', 'offline', 'closed', 'error', 'stopping', 'cleanup_unknown'].includes(info.status));
+  const balance = backgroundWatching && info?.exact_room && info.logged_in === true &&
+      ['playing', 'chat_only'].includes(info.status) ? info.battery_balance : null;
   const serverOnce = o?.once;
   const serverDaily = o?.daily;
 
@@ -561,6 +567,11 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
           : '今日已用将在开始观看后显示（北京时间每日重置）'}
       </p>
       </>}
+      {typeof balance === 'number' ? (
+        <p className="muted">账号当前余额：{balance} 电池（约 {formatYuan(balance)}，仅本机可见）</p>
+      ) : backgroundWatching ? (
+        <p className="muted">账号当前余额：未读取（登录后看播可见）</p>
+      ) : null}
     </section>
   );
 }

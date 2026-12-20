@@ -16,7 +16,7 @@ const media = {
   llm_api_model: 'fixture', llm_api_base_url: 'http://127.0.0.1:8000/v1',
 }
 const state = {
-  id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'},
+  id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}, battery_balance: null,
   outputs: {chat: false, gift: false, once: 10, daily: 20, used: 0, day: '2026-12-19', revision: 3,
     menu: [], all_menu: [], notice: '', whitelist: [], scanned: false, scan_pending: false,
     gift_history: [], receipt_in_flight: false},
@@ -34,6 +34,15 @@ try {
   const errors = []
   const actions = []
   let allowReady = false
+  let delayedState
+  function holdStateReads() {
+    let notify, release
+    const arrived = new Promise(r => { notify = r })
+    const wait = new Promise(r => { release = r })
+    const hold = {notify, wait}
+    delayedState = hold
+    return {arrived, release() { if (delayedState === hold) delayedState = null; release() }}
+  }
   let allowLocalPreview = true
   let starts = 0
   let preflightMode = 'failure'
@@ -66,7 +75,7 @@ try {
   }
   page.on('pageerror', err => errors.push(err.message))
   await page.addInitScript(() => sessionStorage.setItem('live-viewer-desktop', 'x'.repeat(48)))
-  await page.route('**/*', route => {
+  await page.route('**/*', async route => {
     const url = new URL(route.request().url())
     if (url.origin !== origin) return route.abort()
     const path = url.pathname
@@ -96,6 +105,8 @@ try {
         status: ready ? 'playing' : state.id && allowLocalPreview ? 'room_unverified' : state.status}
       const gate = holdStateReply
       holdStateReply = undefined
+      const held = delayedState
+      if (held) { held.notify(); await held.wait }
       return gate ? gate(() => send(snapshot)) : send(snapshot)
     }
     if (path === '/v1/watch/start' || path === '/v1/watch/client' || path === '/v1/watch/stop') {
@@ -103,7 +114,7 @@ try {
       actions.push([path, body])
       if (path.endsWith('/start')) {
         const room = body.room.replace(/^https:\/\/live\.bilibili\.com\//, '').replace(/\/$/, '')
-        Object.assign(state, {id: 'fake-session-' + ++starts, source: body.source, room, status: 'opening'})
+        Object.assign(state, {id: 'fake-session-' + ++starts, source: body.source, room, status: 'opening', battery_balance: null})
         return send({id: state.id, capture_epoch: state.source === 'share' ? state.id + '-epoch' : ''})
       }
       if (path.endsWith('/client')) {
@@ -114,7 +125,7 @@ try {
         failNextWatchStop = false
         return route.fulfill({status:503, json:{error:'stop_unconfirmed'}})
       }
-      Object.assign(state, {id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}})
+      Object.assign(state, {id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}, battery_balance: null})
       Object.assign(state.outputs, {chat: false, gift: false})
       return send({stopped: true})
     }
@@ -240,8 +251,47 @@ try {
   assert.equal(await chatSwitch.isDisabled(), true)
   assert.equal(await giftSwitch.isDisabled(), true)
   assert.deepEqual(actions, [['/v1/watch/start', {source: 'page', room: 'https://live.bilibili.com/42/', allow_cloud_audio: false}]])
+  await page.getByText('账号当前余额：未读取（登录后看播可见）', {exact:true}).waitFor()
   allowReady = true
+  state.battery_balance = 0
   await page.getByText('已选择', {exact: true}).waitFor()
+  await page.getByText('账号当前余额：0 电池（约 0.0元，仅本机可见）', {exact:true}).waitFor()
+  state.battery_balance = 128
+  const oldWallet = page.getByText('账号当前余额：128 电池（约 12.8元，仅本机可见）', {exact:true})
+  await oldWallet.waitFor()
+  const oldRead = holdStateReads()
+  await oldRead.arrived
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', {value:true, configurable:true})
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await oldWallet.waitFor({state:'detached'})
+  const docReturn = holdStateReads()
+  state.battery_balance = 129
+  await page.evaluate(() => {
+    delete document.hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await docReturn.arrived
+  const staleReply = page.waitForResponse(async response => response.url().endsWith('/v1/watch/state') &&
+    (await response.json().catch(() => ({}))).battery_balance === 128)
+  oldRead.release()
+  await staleReply
+  await page.getByText('账号当前余额：未读取（登录后看播可见）', {exact:true}).waitFor()
+  assert.equal(await oldWallet.count(), 0)
+  docReturn.release()
+  const currentWallet = page.getByText('账号当前余额：129 电池（约 12.9元，仅本机可见）', {exact:true})
+  await currentWallet.waitFor()
+  await navigate('模型与感知')
+  await currentWallet.waitFor({state:'detached'})
+  state.battery_balance = 130
+  const panelReturn = holdStateReads()
+  await navigate('直播陪看')
+  await panelReturn.arrived
+  assert.equal(await currentWallet.count(), 0)
+  await page.getByText('账号当前余额：未读取（登录后看播可见）', {exact:true}).waitFor()
+  panelReturn.release()
+  await page.getByText('账号当前余额：130 电池（约 13.0元，仅本机可见）', {exact:true}).waitFor()
   assert.equal(await page.getByAltText('本地直播预览画面').count(), 0)
   assert.equal(await chatSwitch.isDisabled(), true)
   const noAudio = page.getByText('未授权听声 API，不发送音频', {exact: true})
@@ -313,6 +363,7 @@ try {
   assert.equal(await launch.count(), 0, 'unconfirmed prior closure cannot be reported as an idle watcher')
   await stopWatch.click()
   await launch.waitFor()
+  await page.getByText(/账号当前余额：/).waitFor({state: 'hidden'})
   console.log('PASS rejected ordinary stop explains that the old viewer must be closed before restart')
   const orphan = {key: 'orphan', reference: 'ABCD01234567', day: '2026-12-18', name: '上次合成星', quantity: 2, unit: 3, total: 6, delivery: 'pending'}
   const unknown = {key: 'unknown', reference: 'ABCD01234568', day: '2026-12-19', name: '上次合成花', quantity: 1, unit: 2, total: 2, delivery: 'unknown'}
@@ -327,6 +378,10 @@ try {
   const restartedId = state.id
   assert.notEqual(restartedId, watchId)
   await page.getByText(/暂时无法读取可核对的送礼记录/).waitFor()
+  await page.getByText('账号当前余额：未读取（登录后看播可见）', {exact:true}).waitFor()
+  assert.equal(await page.getByText(/余额：\d+ 电池/).count(), 0)
+  state.battery_balance = 207
+  await page.getByText('账号当前余额：207 电池（约 20.7元，仅本机可见）', {exact:true}).waitFor()
   assert.equal(await giftSwitch.isDisabled(), true)
   assert.equal(await ack.count(), 0)
   ledgerUnavailable = false

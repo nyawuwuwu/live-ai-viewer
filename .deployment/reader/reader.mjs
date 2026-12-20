@@ -1,6 +1,8 @@
 import { chromium } from 'playwright-core';
 import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 import { scan, deliver } from './outputs.mjs';
+import { walletValue } from './battery-balance.mjs';
 
 const TICK_MS = 3000;
 const CLOSE_TIMEOUT_MS = 3000;
@@ -86,7 +88,7 @@ const chatKey = row => typeof row === 'string' ? 'line:' + row : 'own:' + row.li
 const isRoomId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
 // Capture and authority are evaluated in the actual document, not inferred
 // from a matching URL or an earlier asynchronous metadata lookup.
-const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl }) => {
+const inspectFrame = (frame, options) => frame.evaluate(async ({ mode, captureAudio, writerMode, audioEpoch, proof, expectedUrl, walletDeadline }) => {
   const numericId = value => /^[1-9]\d{0,18}$/.test(value ?? '');
   const topRouteId = href => /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
   const blancRouteId = href => /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(href ?? '')?.[1] || '';
@@ -208,6 +210,11 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
   } else if (!verified) return { verified: false };
   const { verify, login } = checkChallenges();
   if (verify || login) return localOnly ? { verify, login, previewJpeg: '' } : { verified: true, verify, login, lines: [] };
+  if (mode === 'wallet') {
+    if (writerMode || !Number.isSafeInteger(walletDeadline) || Date.now() >= walletDeadline) return undefined;
+    const {editor, ownId: account = ''} = accountProof();
+    return editor && account ? await readWalletTexts(account) : undefined;
+  }
   const video = [...document.querySelectorAll('video')].filter(onScreen).sort((a,b) => b.clientWidth*b.clientHeight - a.clientWidth*a.clientHeight)[0];
   const playing = !!video && !video.paused && !video.ended && video.readyState >= 2;
   function frameJpeg(maxWidth, maxHeight, maxLength) {
@@ -386,6 +393,178 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
     ? visible('#chat-control-panel-vm textarea, .chat-control-panel textarea, .chat-input-ctnr textarea, .chat-input-container textarea, .chat-input-panel textarea, #gift-control-vm .gift-item, .gift-control-panel .gift-item, .gift-panel .gift-item, .gift-list .gift-item')
     : false;
   const loggedIn = Boolean(!login && !verify && chatTa && ownId);
+  // Require both an explicit wallet row and a battery balance role or label.
+  // Generic .battery/.gold-seed badges also denote gift prices, even in a footer.
+  async function readWalletTexts(ownId) {
+    const paintDeadline = performance.now() + Math.min(220, walletDeadline - Date.now());
+    const blocked = '.gift-item, .gift-list, .gift-card, .gift-detail, .gift-popover, .gift-price, [data-role="gift-price"], .gift-count, .gift-num, .gift-quantity, .gift-amount, .quantity-selector, .num-selector, .preset, .gift-preset, .recharge, .recharge-btn, .charge-btn, .pay-panel, .recharge-panel, .bl-dialog, [role="dialog"], [role="button"], [aria-modal="true"], dialog[open], button, a, input, select, [hidden], [aria-hidden="true"], [inert]';
+    const wallet = '.gift-wallet, .gift-panel-wallet, .wallet-bar, .wallet-info, .wallet-balance, .battery-balance-row, [data-role="wallet-balance"], [data-role="gift-wallet"]';
+    const role = '.battery-balance, .wallet-battery, [data-role="battery-balance"]';
+    const values = role + ', .gold-seed, .battery, .balance, .balance-value, span, strong, b, output';
+    const labelText = /^(?:电池余额|可用电池|我的电池|电池)\s*[:：]?$/u;
+    const inlineLabel = /^(?:电池余额|可用电池|我的电池)(?=\s|[:：]|\d|[-—–]|$)/u;
+
+    // For each rendered text fragment, points must hit its own DOM layer
+    // (not an overlay) and map through visible, unscaled ancestor frames.
+    // Insufficient geometry, clipping or iframe access means "unknown".
+    function ownedAt(el, x, y) {
+      for (let depth = 0; depth < 5; depth++) {
+        const doc = el.ownerDocument, view = doc?.defaultView;
+        if (!view || !onScreen(el) || el.closest(blocked) ||
+            x < 0 || y < 0 || x >= view.innerWidth || y >= view.innerHeight) return false;
+        const hit = doc.elementFromPoint(x, y);
+        if (!hit || (hit !== el && !el.contains(hit)) || hit.closest(blocked)) return false;
+        if (view === view.top) return true;
+        const frame = view.frameElement;
+        if (!frame || frame.tagName !== 'IFRAME' ||
+            frame.clientWidth !== view.innerWidth || frame.clientHeight !== view.innerHeight) return false;
+        const bounds = frame.getBoundingClientRect();
+        if (Math.abs(bounds.width - frame.offsetWidth) > 1 ||
+            Math.abs(bounds.height - frame.offsetHeight) > 1) return false;
+        x += bounds.left + frame.clientLeft;
+        y += bounds.top + frame.clientTop;
+        el = frame;
+      }
+      return false;
+    }
+
+    function rectVisible(el, rect) {
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      return [[.5, .5], [.1, .1], [.9, .1], [.1, .9], [.9, .9]].every(([u, v]) =>
+        ownedAt(el, rect.left + rect.width * u, rect.top + rect.height * v));
+    }
+
+    // Chromium tracks paint visibility, not just hit testing. A visual cover
+    // with pointer-events:none is invisible to elementFromPoint(). No v1
+    // fallback is allowed. Targets and their geometry are temporary; no text
+    // is read before the observer returns, and it always disconnects.
+    function verifyPaint(targets) {
+      const remaining = paintDeadline - performance.now();
+      if (typeof window.IntersectionObserver !== 'function' || !targets.size ||
+          targets.size > 64 || remaining <= 0) return null;
+      return new Promise(resolve => {
+        const proofs = new Map();
+        let observer, deadline, done = false;
+        const finish = value => {
+          if (done) return;
+          done = true;
+          clearTimeout(deadline);
+          observer?.disconnect();
+          resolve(value);
+        };
+        try {
+          observer = new window.IntersectionObserver(entries => {
+            if (performance.now() > paintDeadline) { finish(null); return; }
+            for (const e of entries) if (targets.has(e.target)) {
+              proofs.set(e.target, e.isVisible === true && e.isIntersecting && e.intersectionRatio === 1
+                ? e.boundingClientRect : null);
+            }
+            if (proofs.size === targets.size) finish(proofs);
+          }, { trackVisibility: true, delay: 100, threshold: 1 });
+          deadline = setTimeout(() => finish(null), remaining);
+          for (const el of targets) observer.observe(el);
+        } catch { finish(null); }
+      });
+    }
+
+    function textElements(el) {
+      const family = [el];
+      let inspected = 0;
+      for (let i = 0; i < family.length; i++) {
+        for (const node of family[i].childNodes) {
+          if (++inspected > 24) return null;
+          if (node.nodeType === 1 && !node.matches('svg, img')) family.push(node);
+        }
+      }
+      return family;
+    }
+
+    function visibleText(el, proofs) {
+      if (!el || !onScreen(el) || el.closest(blocked) || el.querySelector(blocked)) return null;
+      const family = textElements(el);
+      if (!family) return null;
+      const range = el.ownerDocument.createRange();
+      // Conservative: only an ordinary opaque text/fill colour can qualify.
+      // CSS may leave the box visible (including with opaque text colour and
+      // a transparent -webkit-text-fill-color) while painting no glyphs.
+      const opaqueColor = value => /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/u.test(value);
+      for (const parent of family) {
+        const was = proofs.get(parent), rect = parent.getBoundingClientRect();
+        if (!was || parent.closest(blocked) ||
+            ['left', 'top', 'width', 'height'].some(k => rect[k] !== was[k]) ||
+            !rectVisible(parent, rect)) return null;
+        for (const node of parent.childNodes) {
+          if (node.nodeType !== 3) continue;
+          range.selectNodeContents(node);
+          // A nonblank zero-size text node (e.g. font-size:0 inside a
+          // visible balance box) can survive innerText. Treat it as unknown.
+          const rects = [...range.getClientRects()];
+          if (!rects.length || rects.some(r => r.width <= 0 || r.height <= 0)) {
+            if (/\S/u.test(node.nodeValue || '')) return null;
+            continue;
+          }
+          const style = parent.ownerDocument.defaultView.getComputedStyle(parent);
+          const fill = style.getPropertyValue('-webkit-text-fill-color');
+          if (!opaqueColor(style.color) || !opaqueColor(fill) ||
+              rects.length > 4 || rects.some(r => !rectVisible(parent, r))) return null;
+        }
+      }
+      const rendered = el.innerText;
+      return typeof rendered !== 'string' ? null
+        : rendered.length > 80 ? rendered.slice(0, 81) : rendered.trim();
+    }
+
+    try {
+      const panelSelector = '#gift-control-vm, .gift-control-panel';
+      const panels = document.querySelectorAll(panelSelector);
+      if (panels.length > 4) return undefined;
+      const targets = new Set();
+      const candidates = new Map();
+      const inspectLater = el => {
+        if (!el || !onScreen(el) || el.closest(blocked) || el.querySelector(blocked)) return false;
+        const family = textElements(el);
+        if (!family) return false;
+        for (const node of family) targets.add(node);
+        return true;
+      };
+      for (const panel of panels) {
+        if (!onScreen(panel) || panel.closest(blocked)) continue;
+        const rows = panel.querySelectorAll(wallet);
+        if (rows.length > 12) return undefined;
+        for (const row of rows) {
+          if (!onScreen(row) || row.closest(blocked)) continue;
+          const nodes = row.querySelectorAll(values);
+          if (nodes.length > 32) return undefined;
+          for (const el of [row, ...nodes]) {
+            if (candidates.has(el) || el.closest(wallet) !== row || !inspectLater(el)) continue;
+            const sibling = el !== row ? el.previousElementSibling : null;
+            candidates.set(el, { panel, row,
+              label: sibling?.closest(wallet) === row && inspectLater(sibling) ? sibling : null });
+            if (targets.size > 64) return undefined;
+          }
+        }
+      }
+      const proofs = await verifyPaint(targets);
+      if (!proofs || Date.now() >= walletDeadline || performance.now() > paintDeadline ||
+          !matchingContext(proof, expectedUrl) ||
+          Object.values(checkChallenges()).some(Boolean) || accountProof().ownId !== ownId) return undefined;
+      const texts = [];
+      for (const [el, { panel, row, label }] of candidates) {
+        if (!panel.matches(panelSelector) || !panel.contains(row) || el.closest(wallet) !== row) continue;
+        const text = visibleText(el, proofs);
+        if (text === null || labelText.test(text)) continue;
+        const labelled = label && label === el.previousElementSibling && label.closest(wallet) === row &&
+          labelText.test(visibleText(label, proofs) ?? '');
+        if (!el.matches(role) && !inlineLabel.test(text) && !labelled) continue;
+        // A loading placeholder in a proved value is ambiguity, not license
+        // to publish another number from a different wallet display.
+        if (texts.length >= 12) return undefined;
+        texts.push(text);
+      }
+      return texts;
+    } catch { return undefined; }
+  }
+
   const lines = [];
   const seen = new Set();
   for (const el of document.querySelectorAll('#chat-items > *')) {
@@ -429,6 +608,26 @@ const inspectFrame = (frame, options) => frame.evaluate(({ mode, captureAudio, w
 
 const proveFrame = (frame, proof, expectedUrl) =>
   inspectFrame(frame, { mode: 'check', proof, expectedUrl }).catch(() => false);
+
+// A stuck or heavily throttled renderer must not block verified chat/media
+// waiting for a balance. Allow only one outstanding read; its own elapsed
+// time guard prevents stale text reads if the browser eventually resumes.
+let walletInFlight = false;
+async function pageBatteryBalance(frame, proof, expectedUrl) {
+  if (isWriter || walletInFlight) return null;
+  walletInFlight = true;
+  const walletDeadline = Date.now() + 300;
+  const observation = Promise.resolve().then(() =>
+    inspectFrame(frame, { mode: 'wallet', proof, expectedUrl, walletDeadline }),
+  ).catch(() => undefined).finally(() => { walletInFlight = false; });
+  let deadline;
+  try {
+    const result = await Promise.race([observation, new Promise(resolve => {
+      deadline = setTimeout(() => resolve(undefined), 300);
+    })]);
+    return walletValue(result);
+  } finally { clearTimeout(deadline); }
+}
 
 const MAX_BLANC_FRAMES = 8;
 
@@ -693,6 +892,26 @@ async function run() {
     });
 
     const roomFields = () => ({ resolvedRoomId, ...(resolvedShortId ? {resolvedShortId} : {}) });
+
+    // Media/chat remain prompt even if the independent wallet renderer freezes.
+    // Its one-shot answer can fill only this exact already-published sighting,
+    // never a newer poll or a different room/reader epoch.
+    function emitPageObservation(out, frame, proof, sourceUrl, stillCurrent) {
+      if (!stillCurrent() || !sameRoom()) return;
+      const eligible = !isWriter && out.loggedIn === true && out.exactRoom === true &&
+        (out.status === 'playing' || out.status === 'chat_only');
+      if (!eligible) { emit(out); return; }
+      out.batteryBalance = null;
+      if (walletInFlight) { emit(out); return; }
+      const boundProof = activeProof;
+      const readId = randomUUID();
+      const { observationEpoch, resolvedRoomId, resolvedShortId = '' } = out;
+      emit({ ...out, walletReadId: readId });
+      void pageBatteryBalance(frame, proof, sourceUrl).then(batteryBalance => {
+        if (batteryBalance === null || activeProof !== boundProof || !stillCurrent() || !sameRoom()) return;
+        emit({ kind: 'wallet_sighting', readId, observationEpoch, resolvedRoomId, resolvedShortId, batteryBalance });
+      });
+    }
     const emitWriter = (writerStatus, extra = {}) => {
       emit({
         writer: true,
@@ -939,7 +1158,7 @@ async function run() {
           if (stillCurrent() && sameRoom()) {
             if (status === 'playing') previous = new Set(state.lines.map(chatKey));
             canWrite = status === 'playing' && !supplementalVideo && sameRoom() && state.loggedIn === true;
-            emit(out);
+            emitPageObservation(out, frame, proof, sourceUrl, stillCurrent);
             if (canWrite) progressScan(frame, proof, sourceUrl, stillCurrent);
             else invalidateScan();
           }
@@ -949,11 +1168,11 @@ async function run() {
           lastPlaybackFrame = null;
           stallCount = 0;
           if (url !== page.url()) return;
-          if (!state.offline && state.lines.length && sameRoom()) {
+          if (!state.offline && state.lines.length && sameRoom() && stillCurrent()) {
             boundRoom = pathId;
             previous = new Set(state.lines.map(chatKey));
-            emit({ status: 'chat_only', lines, exactRoom: true, ...roomFields(), loggedIn: state.loggedIn,
-              chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation });
+            emitPageObservation({ status: 'chat_only', lines, exactRoom: true, ...roomFields(), loggedIn: state.loggedIn,
+              chatMaxLength: state.chatMaxLength, observationEpoch: sampleObservation }, frame, proof, sourceUrl, stillCurrent);
           } else {
             previous.clear();
             emit({ status: state.offline ? 'offline' : 'waiting', loggedIn: state.loggedIn });

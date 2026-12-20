@@ -69,6 +69,8 @@ _READER_EXIT_SEC = 7.0
 MAX_JPEG = 307200
 MAX_PREVIEW_JPEG_B64 = 160 * 1024
 LOCAL_PREVIEW_TTL = 8
+WALLET_SAMPLE_TTL = 15  # Five normal reader polls without a fresh visible balance.
+WALLET_SIGHTING_TTL = 0.45  # Reader caps its optional display probe at 300 ms.
 MAX_WAV = MAX_WAV_BYTES
 INPUTS = {"page", "share", "login"}
 STATES = {"opening", "login", "playing", "chat_only", "waiting", "offline", "verify", "stalled",
@@ -216,6 +218,10 @@ class Watch:
         self._delivery_done.set()
         self.exact_room = False
         self.logged_in = True
+        self.battery_balance: int | None = None
+        self._battery_balance_at = 0.0
+        self._battery_balance_epoch: int | None = None
+        self._wallet_sighting: tuple[str, tuple[int, str, str], float] | None = None
         self.chat_max_length = 0
         self._recent_self_chats: deque[tuple[float, str]] = deque(maxlen=16)
         self.writer_ready = False
@@ -357,6 +363,9 @@ class Watch:
             return
         if self._reader_stop_requested or self._reader_cleanup_unconfirmed:
             return  # only outstanding delivery receipts may still be drained
+        if item.get("kind") == "wallet_sighting":
+            self._receive_wallet_sighting(item)
+            return
         if "menu" in item:
             d = self.outputs
             if ((d.gift or d.scan_pending) and type(item.get("revision")) is int
@@ -415,7 +424,42 @@ class Watch:
             self.signal()
             return
         if "writer" not in item:
-            self.ingest(item)
+            self.ingest(item, from_reader=True)
+
+    def _wallet_context(self, item: dict) -> tuple[int, str, str] | None:
+        if (self.source != "page" or not self.ident or not self.exact_room or not self.logged_in
+                or self._reader_stop_requested or self._reader_cleanup_unconfirmed
+                or self.lock.locked() or self.paused() or self.status not in {"playing", "chat_only"}):
+            return None
+        epoch = item.get("observationEpoch")
+        if type(epoch) is not int or epoch != self._reader_observation_epoch:
+            return None
+        canonical = _reported_room_id(item.get("resolvedRoomId"))
+        short_raw = item.get("resolvedShortId", "")
+        short = _reported_room_id(short_raw)
+        if (not canonical or canonical != self.resolved_room or self.room not in (canonical, short)
+                or (short_raw != "" and (not short or short == canonical))):
+            return None
+        return epoch, canonical, short
+
+    def _receive_wallet_sighting(self, item: dict) -> None:
+        # Optional one-shot already-authorized Reader IPC. This must never
+        # update liveness, media, chat, models or gift state.
+        pending = self._wallet_sighting
+        if (not pending or item.keys() != {"kind", "readId", "observationEpoch", "resolvedRoomId",
+                                          "resolvedShortId", "batteryBalance"}
+                or item.get("readId") != pending[0]):
+            return
+        self._wallet_sighting = None
+        now = time.monotonic()
+        context = self._wallet_context(item)
+        amount = item.get("batteryBalance")
+        if (context is None or context != pending[1] or now > pending[2]
+                or type(amount) is not int or not 0 <= amount < 2**31):
+            return
+        self.battery_balance = amount
+        self._battery_balance_at = now
+        self._battery_balance_epoch = context[0]
 
     def _receive_local_preview(self, item: dict) -> None:
         if (self.source != "page" or not self.ident or self.paused() or self.lock.locked()
@@ -521,6 +565,10 @@ class Watch:
         # This gate belongs to the selected tab, not to the viewer lease.
         self.capture_epoch = secrets.token_urlsafe(18) if self.source == "share" else ""
 
+    def advance_observation_epoch(self) -> None:
+        self._reader_observation_epoch += 1
+        self._clear_battery_balance()
+
     def managed_start_scope(self) -> tuple[str, str, int | str, int]:
         epoch = self.capture_epoch if self.source == "share" else self._reader_observation_epoch
         return self.source, self.ident, epoch, self.stream_end_count
@@ -535,7 +583,7 @@ class Watch:
             self._fresh_managed_after_revoke = False
             local_preview = self.jpeg if self._input_room_verified() else ""
             self.renew_capture_epoch()
-            self._reader_observation_epoch += 1
+            self.advance_observation_epoch()
             self._reader_audio_epoch += 1
             self.waiting_for_share_frame = self.source == "share"
             self.waiting_for_page_input = self.source == "page"
@@ -578,7 +626,14 @@ class Watch:
         self.audio_api_status = "idle"
         self._last_audio_api_at = 0.0
 
+    def _clear_battery_balance(self) -> None:
+        self.battery_balance = None
+        self._battery_balance_at = 0.0
+        self._battery_balance_epoch = None
+        self._wallet_sighting = None
+
     def clear_input(self, *, preserve_heartbeat: bool = False):
+        self._clear_battery_balance()
         self.clear_audio()
         self._clear_local_preview()
         self._video_frame_unavailable = False
@@ -683,9 +738,12 @@ class Watch:
             return
         self._reader_overflow_samples += n
 
-    def ingest(self, item):
+    def ingest(self, item, *, from_reader: bool = False):
         if self._reader_stop_requested or self._reader_cleanup_unconfirmed:
             return
+        # An invalid, missing or off-session observation can never preserve a
+        # balance. A stale IPC epoch is dropped by receive() before ingest().
+        self._clear_battery_balance()
         status = item.get("status")
         if status not in STATES:
             raise ValueError
@@ -826,6 +884,24 @@ class Watch:
         elif ms.audio_mode == "off" and (self.wav or self._asr_timer or self._audio_api_task):
             self.clear_audio()
 
+        # Wallet is UI-only, not a model trigger or budget input. Accept it
+        # only after the rest of this foreground-room observation validated.
+        if from_reader and page and exact_room and item.get("loggedIn") is True:
+            context = self._wallet_context(item)
+            raw = item.get("batteryBalance")
+            if context is not None:
+                if "walletReadId" in item:
+                    read_id = item["walletReadId"]
+                    if (raw is None and type(read_id) is str
+                            and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", read_id)):
+                        self._wallet_sighting = (read_id, context, now + WALLET_SIGHTING_TTL)
+                elif type(raw) is int and 0 <= raw < 2**31:
+                    # Inline observations from earlier Readers still require
+                    # the same explicit current epoch and canonical evidence.
+                    self.battery_balance = raw
+                    self._battery_balance_at = now
+                    self._battery_balance_epoch = context[0]
+
         if new:
             self.lines.extend(new)
             self.last_input = now
@@ -937,6 +1013,12 @@ class Watch:
 
     def snapshot(self):
         now = time.monotonic()
+        if self.battery_balance is not None and (
+                not self.ident or self.lock.locked() or self.source != "page"
+                or self._reader_stop_requested or self._reader_cleanup_unconfirmed
+                or self._battery_balance_epoch != self._reader_observation_epoch
+                or now - self._battery_balance_at > WALLET_SAMPLE_TTL):
+            self._clear_battery_balance()
         outputs = self.output_options()
         receipt = self.owner_inbox.receipt(now)
         receipt["available"] = self.owner_messages_available()
@@ -960,6 +1042,8 @@ class Watch:
                     room_rejection_reason=self.room_rejection_reason
                     if self.source == "page" and self.status == "room_unverified" else "",
                     exact_room=self.exact_room, logged_in=self.logged_in, chat_max_length=self.chat_max_length,
+                    battery_balance=self.battery_balance if (self.source == "page" and self.exact_room
+                        and self.logged_in and not self.paused() and self.status in {"playing", "chat_only"}) else None,
                     writer_ready=self.writer_ready, writer_status=self.writer_status,
                     outputs=outputs, owner_message=receipt,
                     delivery_room_epoch=self.room_verification_epoch,
@@ -1079,6 +1163,7 @@ class Watch:
             self.outputs.reset()
             self.exact_room = False
             self.logged_in = True
+            self._clear_battery_balance()
             self.chat_max_length = 0
             self.writer_ready = False
             self.writer_status = "opening" if (source == "share" and room) else ""
@@ -1172,6 +1257,7 @@ class Watch:
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError):
             pass
         finally:
+            self._clear_battery_balance()
             if proc is not None and proc.returncode is None:
                 self._close_reader_stdin(proc)
                 try:
@@ -1240,6 +1326,7 @@ class Watch:
             self.authorize(False)
             self.capture_epoch = ""
             self.status = "stopping"
+            self._clear_battery_balance()
             # Wait for an owned platform receipt before closing the reader's
             # command pipe; after revoke no new command can enter.
             await self._delivery_done.wait()
@@ -1666,7 +1753,7 @@ class Desktop:
                 # Invalidate packets sampled before this settings cutover, even
                 # if the browser sends them later with the unchanged watch ID.
                 watch.renew_capture_epoch()
-                watch._reader_observation_epoch += 1
+                watch.advance_observation_epoch()
             if watch.ident and model_changed:
                 if watch.source == "share":
                     watch.waiting_for_share_frame = True
