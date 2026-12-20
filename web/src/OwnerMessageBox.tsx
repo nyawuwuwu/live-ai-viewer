@@ -27,6 +27,7 @@ const giftHints: Record<string, string> = {
   receipt_pending: '上一笔仍在等回执，暂不能送礼。',
   cooldown: '上一笔礼物仍在冷却，暂不能再送。',
   budget: '可用额度不足以送出当前允许的礼物。',
+  midnight_guard: '北京时间 23:59:45 至 23:59:59 暂停送礼，避免跨日记账。',
   scanning: '正在识别礼物，识别完成前不能送礼。',
   no_allowed_gift: '未找到符合白名单的已识别礼物。',
 }

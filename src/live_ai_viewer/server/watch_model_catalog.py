@@ -12,17 +12,17 @@ from typing import Any
 
 import httpx
 
-from .watch_media import LLM_API_PROVIDERS, MediaSettings, _is_loopback_url, credential_destination
+from .watch_media import LLM_API_PROVIDERS, MediaSettings, credential_destination
+from .watch_service_url import HttpsRequired, is_loopback_url, service_url
 
 CATALOG_SECONDS = 8
 MAX_MODELS = 160
 _MAX_PAGES = 3
 _MAX_WIRE_BYTES = 1_048_576
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
-_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # RFC 2544 benchmark range widely used as virtual Fake-IP by desktop TUN proxies
-# (Clash/Mihomo/sing-box). Allowed only when resolved from a real domain name
-# (with full TLS SNI + cert verification), never as a literal IP host.
+# Never accept literals or mixed public/Fake-IP answers. The operator can opt
+# into pure Fake-IP DNS answers for a TLS domain using saved media settings.
 _PROXY_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
 
 
@@ -45,11 +45,16 @@ def _settings_for_query(saved: MediaSettings, data: dict[str, Any]) -> MediaSett
     if data.get("clear_key") and new_key:
         raise ValueError("conflicting credentials")
     # First validate the proposed URL and key WITHOUT applying or reusing anything.
-    draft = replace(saved, llm_api_provider=data["provider"], llm_api_base_url=data["base_url"],
-                    llm_api_key=new_key).validate()
+    # Discovery must not consult the audio key or be blocked by an inactive legacy audio URL.
+    draft = replace(saved, audio_api_key="", audio_api_base_url="", llm_api_provider=data["provider"],
+                    llm_api_base_url=data["base_url"], llm_api_key=new_key).validate()
     if saved.llm_api_key and not new_key and not data.get("clear_key"):
         # A shared origin is not enough: two tenants can occupy different paths.
-        if credential_destination(draft, "llm_api") == credential_destination(saved, "llm_api"):
+        try:
+            previous = credential_destination(saved, "llm_api")
+        except HttpsRequired:
+            previous = None  # Never reuse the legacy key, including for a keyless local query.
+        if previous is not None and credential_destination(draft, "llm_api") == previous:
             draft = replace(draft, llm_api_key=saved.llm_api_key)
     return draft
 
@@ -65,9 +70,7 @@ def _endpoint(settings: MediaSettings) -> httpx.URL:
     }.get(provider)
     if not suffix or not url.raw_path.endswith(suffix):
         raise _Unsupported
-    endpoint = url.copy_with(raw_path=url.raw_path[:-len(suffix)] + b"/models")
-    if endpoint.scheme != "https" and not _is_loopback_url(str(endpoint)):
-        raise _Unsupported
+    endpoint = service_url(str(url.copy_with(raw_path=url.raw_path[:-len(suffix)] + b"/models")))
     if (not endpoint.host or endpoint.userinfo or endpoint.query or endpoint.fragment
             or b"%" in endpoint.raw_host or b"%" in endpoint.raw_path.lower().replace(b"%20", b"")):
         # URL-encoded delimiters/controls can be interpreted differently by gateways.
@@ -75,27 +78,32 @@ def _endpoint(settings: MediaSettings) -> httpx.URL:
     return endpoint
 
 
-def _admissible_ip(addr: str, *, allow_proxy_fake_ip: bool = False) -> bool:
+def _address_kind(addr: str) -> str:
     ip = ipaddress.ip_address(addr)
     if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id or ip.teredo or ip.sixtofour:
+            return "blocked"
         if ip.ipv4_mapped:
-            return _admissible_ip(str(ip.ipv4_mapped), allow_proxy_fake_ip=allow_proxy_fake_ip)
-        if ip.teredo or ip.sixtofour:
-            return False
-    if allow_proxy_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _PROXY_FAKE_IP_NET:
-        return True
-    return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+            ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _PROXY_FAKE_IP_NET:
+        return "fake"
+    if ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        return "public"
+    return "blocked"
 
 
-async def _resolve_destination(url: httpx.URL) -> str:
+async def _resolve_destination(url: httpx.URL, *, allow_proxy_fake_ip: bool = False) -> str:
     """Resolve once. The request connects to the vetted IP, with original Host/TLS SNI."""
+    url = service_url(str(url))
     host = url.raw_host.decode("ascii").lower()
-    if host in _LOOPBACK_HOSTS:
+    if is_loopback_url(url):
         return "127.0.0.1" if host == "localhost" else host
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        is_domain = True
+        # Resolver-specific numeric IPv4 spellings (including a trailing dot)
+        # are not domain names and cannot qualify for the Fake-IP exception.
+        is_domain = not re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*\.?", host)
         infos = await asyncio.get_running_loop().getaddrinfo(
             host, url.port or 443, type=socket.SOCK_STREAM
         )
@@ -103,7 +111,9 @@ async def _resolve_destination(url: httpx.URL) -> str:
     else:
         is_domain = False
         addresses = [str(ip)]
-    if not addresses or not all(_admissible_ip(addr, allow_proxy_fake_ip=is_domain) for addr in addresses):
+    kinds = {_address_kind(addr) for addr in addresses}
+    if kinds != {"public"} and not (allow_proxy_fake_ip is True and is_domain
+                                   and url.scheme == "https" and kinds == {"fake"}):
         raise _Unsupported
     return next((addr for addr in addresses if ":" not in addr), addresses[0])
 
@@ -164,13 +174,13 @@ async def _read_json(response: httpx.Response, remaining: int) -> tuple[object, 
 
 
 async def api_catalog(saved: MediaSettings, data: dict[str, Any], *, client: httpx.AsyncClient | None = None,
-                      resolver: Callable[[httpx.URL], Awaitable[str]] = _resolve_destination) -> dict:
+                      resolver: Callable[[httpx.URL], Awaitable[str]] | None = None) -> dict:
     """Query one operator-specified origin, using fake injectable I/O in tests."""
     try:
         settings = _settings_for_query(saved, data)
         endpoint = _endpoint(settings)
         key = settings.llm_api_key.strip()
-        if not key and not _is_loopback_url(str(endpoint)):
+        if not key and not is_loopback_url(endpoint):
             return result("config_incomplete")
         if key and (not key.isascii() or not all(ch.isprintable() for ch in key)):
             return result("config_incomplete")
@@ -197,7 +207,8 @@ async def api_catalog(saved: MediaSettings, data: dict[str, Any], *, client: htt
     active = client or httpx.AsyncClient(timeout=CATALOG_SECONDS, trust_env=False, follow_redirects=False)
     try:
         async with asyncio.timeout(CATALOG_SECONDS):
-            address = await resolver(endpoint)
+            address = (await resolver(endpoint) if resolver is not None else
+                       await _resolve_destination(endpoint, allow_proxy_fake_ip=settings.allow_proxy_fake_ip))
             pinned = endpoint.copy_with(host=address)
             for page in range(_MAX_PAGES):
                 params = {}

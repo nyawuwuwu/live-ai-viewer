@@ -1,9 +1,22 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-import { scan, deliver } from './outputs.mjs';
+import { scan, deliver as deliverFromReader } from './outputs.mjs';
 
 const TARGET_URL = 'https://live.bilibili.com/12345';
 
+// No live origin is permitted: intercepted fixture documents only; block
+// service workers, browser background networking and external DNS resolution.
+const offlineArgs = ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'];
+const profile = '<header><a class="header-entry-avatar" href="https://space.bilibili.com/700001">合成账号</a></header>';
+const fixtureRooms = new Map([[TARGET_URL, '12345'], ['https://live.bilibili.com/998877', '998877'],
+  ['https://live.bilibili.com/900000000000000123', '900000000000000123']]);
+const roomEvidence = id => '<script>window.BilibiliLive={ROOMID:' + JSON.stringify(id) + '}</script>';
+function deliver(target, action, current, offers, mousePage = target, proof = null) {
+  // Synthetic producers supply the same positive canonical-room contract as Reader.
+  const topUrl = mousePage.url(), roomId = fixtureRooms.get(topUrl);
+  assert.ok(roomId, 'only intercepted fixture documents may be used');
+  return deliverFromReader(target, action, current, offers, mousePage, proof || {topUrl, target: roomId, roomId});
+}
 const SYNTHETIC_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -60,6 +73,7 @@ const SYNTHETIC_HTML = `<!doctype html>
   </style>
 </head>
 <body>
+  ${profile}${roomEvidence('12345')}
   <div id="gift-control-vm">
     <div class="gift-list">
       <div class="gift-item" data-index="0">小花花</div>
@@ -174,9 +188,10 @@ try {
     channel: 'msedge',
     headless: true,
     chromiumSandbox: true,
+    args: offlineArgs,
   });
 
-  page = await browser.newPage();
+  page = await browser.newPage({serviceWorkers: 'block'});
 
   let fulfilledDocuments = 0;
   await page.route('**/*', async (route) => {
@@ -233,6 +248,13 @@ try {
   assert.equal(state.rechargeClicks, 0);
   assert.equal(state.chatMessages.length, 0);
   assert.equal(state.giftSubmissions.length, 0);
+
+  assert.equal(await deliverFromReader(page, {
+    kind: 'chat', text: '缺房间绑定', deadline: Date.now() + 5000,
+  }, () => true, offers), 'blocked', 'a numeric URL alone is not room authority');
+  assert.equal(await deliverFromReader(page, {
+    kind: 'gift', name: '辣条', unit: 10, quantity: 1, deadline: Date.now() + 5000,
+  }, () => true, offers), 'blocked');
 
   // A page update during the readiness check must not send or erase other text.
   await page.locator('.chat-input-ctnr textarea').evaluate(el => {
@@ -320,12 +342,95 @@ try {
   assert.equal(finalState.rechargeClicks, 0);
   assert.equal(finalState.chatClicks + finalState.giftClicks + finalState.rechargeClicks, 2);
 
+  // Simulate a DOM change on the last IPC hop, after all Node-side checks.
+  // Only the fixture changes: scan/deliver themselves run unmodified.
+  const mutateBeforeCommit = (page, mutate) => new Proxy(page, {
+    get(target, key) {
+      if (key === 'evaluate') return async (fn, arg) => {
+        if (arg?.commit || arg?.op === 'chat') await target.evaluate(mutate);
+        return target.evaluate(fn, arg);
+      };
+      const v = target[key];
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const unreadableToast = (page) => new Proxy(page, {
+    get(target, key) {
+      if (key === 'locator') return (selector, options) => selector.includes('.link-toast.error')
+        ? { allInnerTexts: async () => { throw new Error('synthetic unreadable toast'); } }
+        : target.locator(selector, options);
+      const v = target[key];
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const guardChat = (target = page, proof = null) => deliver(target, {
+    kind: 'chat', text: '合成守卫', deadline: Date.now() + 5000,
+  }, () => true, offers, page, proof);
+  const guardGift = (target = page, proof = null) => deliver(target, {
+    kind: 'gift', name: '辣条', unit: 10, quantity: 1, deadline: Date.now() + 5000,
+  }, () => true, offers, page, proof);
+  await page.evaluate(() => window.__updateGift(1, { unit: 10, requireRecharge: false }));
+  assert.equal(await guardChat(mutateBeforeCommit(page, () => {
+    document.body.insertAdjacentHTML('afterbegin', '<div class="pay-panel">测试支付遮罩</div>');
+  })), 'blocked');
+  await page.locator('.pay-panel').evaluate(el => el.remove());
+  await page.locator('textarea').fill('');
+  assert.equal(await guardGift(mutateBeforeCommit(page, () => {
+    document.body.insertAdjacentHTML('afterbegin', '<div class="recharge-panel">测试充值遮罩</div>');
+  })), 'blocked');
+  await page.locator('.recharge-panel').evaluate(el => el.remove());
+  assert.equal(await guardGift(mutateBeforeCommit(page, () => {
+    document.querySelector('header').style.opacity = '0';
+  })), 'blocked', 'a transparent account avatar is not positive login proof');
+  await page.locator('header').evaluate(el => { el.style.opacity = ''; });
+  assert.equal(await guardGift(mutateBeforeCommit(page, () => {
+    document.querySelector('textarea').readOnly = true;
+  })), 'blocked');
+  await page.locator('textarea').evaluate(el => { el.readOnly = false; });
+  assert.equal(await guardChat(mutateBeforeCommit(page, () => {
+    document.querySelector('header a').hidden = true;
+  })), 'blocked');
+  await page.locator('header a').evaluate(el => { el.hidden = false; });
+  await page.locator('textarea').fill('');
+  assert.equal(await guardChat(mutateBeforeCommit(page, () => {
+    document.body.insertAdjacentHTML('afterbegin', '<div class="visitor-hint">游客</div>');
+  })), 'blocked');
+  await page.locator('.visitor-hint').evaluate(el => el.remove());
+  await page.locator('textarea').fill('');
+  assert.equal(await guardGift(mutateBeforeCommit(page, () => {
+    document.body.insertAdjacentHTML('afterbegin', '<div class="geetest_captcha">合成验证</div>');
+  })), 'blocked');
+  await page.locator('.geetest_captcha').evaluate(el => el.remove());
+  assert.deepEqual(await getState(), finalState, 'all pre-click refusals must leave click counters unchanged');
+
+  assert.equal(await guardChat(unreadableToast(page)), 'unknown');
+  assert.equal(await guardGift(unreadableToast(page)), 'unknown');
+  const proof = { topUrl: TARGET_URL, roomId: '12345', target: '12345' };
+  await page.evaluate(() => {
+    window.BilibiliLive = {ROOMID: '12345'};
+    document.querySelector('.gift-card button').addEventListener('click', () => {
+      window.BilibiliLive.ROOMID = '98765';
+    }, {once: true});
+  });
+  assert.equal(await guardGift(page, proof), 'unknown', 'room proof lost after click');
+  await page.evaluate(() => {
+    window.BilibiliLive.ROOMID = '12345';
+    document.querySelector('.chat-send-btn').addEventListener('click', () => {
+      history.replaceState(null, '', '#different-page');
+    }, {once: true});
+  });
+  assert.equal(await guardChat(), 'unknown', 'navigation after click');
+  const uncertain = await getState();
+  assert.equal(uncertain.chatClicks, finalState.chatClicks + 2);
+  assert.equal(uncertain.giftClicks, finalState.giftClicks + 2);
+  assert.equal(uncertain.rechargeClicks, 0);
+
   // Also verify same-origin /blanc/<room> iframe rendering (activity rooms)
   const BLANC_URL = 'https://live.bilibili.com/blanc/12345';
-  const HOST_HTML = `<!doctype html><html lang="zh-CN"><body>
+  const HOST_HTML = `<!doctype html><html lang="zh-CN"><body>${roomEvidence('12345')}
     <iframe id="live-frame" src="${BLANC_URL}" style="width:900px;height:620px;border:0"></iframe>
   </body></html>`;
-  const iframePage = await browser.newPage();
+  const iframePage = await browser.newPage({serviceWorkers: 'block'});
   try {
     await iframePage.route('**/*', async (route) => {
       const req = route.request();
@@ -388,10 +493,10 @@ try {
     channel: 'msedge',
     headless: true,
     chromiumSandbox: true,
-    args: ['--mute-audio', '--autoplay-policy=no-user-gesture-required'],
+    args: [...offlineArgs, '--mute-audio', '--autoplay-policy=no-user-gesture-required'],
   });
   try {
-    const mediaPage = await mediaBrowser.newPage();
+    const mediaPage = await mediaBrowser.newPage({serviceWorkers: 'block'});
     await mediaPage.setContent('<video id="v" style="width:160px;height:90px;"></video>');
     const captured = await mediaPage.evaluate(async () => {
       const rate = 16000;
@@ -444,9 +549,9 @@ try {
   }
 
   // Also verify modern 2026 Bilibili DOM: icon-only .send-btn-wrapper, inline .gift-item.normal.buy tiles, blind-box filtering, and error toast detection
-  const modernPage = await browser.newPage();
+  const modernPage = await browser.newPage({serviceWorkers: 'block'});
   const MODERN_URL = 'https://live.bilibili.com/998877';
-  const MODERN_HTML = `<!doctype html><html lang="zh-CN"><body>
+  const MODERN_HTML = `<!doctype html><html lang="zh-CN"><body>${profile}${roomEvidence('998877')}
     <style>
       .gift-item { width: 88px; height: 84px; display: inline-block; position: relative; border: 1px solid #999; margin: 4px; vertical-align: top; }
       .gift-item .bottom-btn-section { display: none; }
@@ -458,12 +563,12 @@ try {
       <div class="gift-item normal buy" id="g-blind">
         <p class="gift-label">才艺盲盒</p>
         <div class="panel-price">250电池</div>
-        <div class="bottom-btn-section"><button type="button">赠送</button></div>
+        <div class="bottom-btn-section"><button type="button">赠送1个</button></div>
       </div>
       <div class="gift-item normal buy" id="g-pop">
         <p class="gift-label">人气票</p>
         <div class="panel-price">1电池</div>
-        <div class="bottom-btn-section"><button type="button">赠送</button></div>
+        <div class="bottom-btn-section"><button type="button">赠送1个</button></div>
       </div>
     </div>
     <div id="chat-control-panel-vm">
@@ -527,6 +632,10 @@ try {
     // singleOnly gift allows qty=1, blocks qty=2, and detects error toast as 'unknown'
     const qty2Blocked = await deliver(modernPage, { kind: 'gift', name: '人气票', unit: 1, quantity: 2, deadline: Date.now() + 5000 }, () => true, modernOffers);
     assert.equal(qty2Blocked, 'blocked');
+    await modernPage.locator('#g-pop button').evaluate(el => { el.textContent = '赠送'; });
+    assert.equal(await deliver(modernPage, { kind: 'gift', name: '人气票', unit: 1, quantity: 1,
+      deadline: Date.now() + 5000 }, () => true, modernOffers), 'blocked', 'no independently fixed count');
+    await modernPage.locator('#g-pop button').evaluate(el => { el.textContent = '赠送1个'; });
     const qty1Ok = await deliver(modernPage, { kind: 'gift', name: '人气票', unit: 1, quantity: 1, deadline: Date.now() + 5000 }, () => true, modernOffers);
     assert.equal(qty1Ok, 'submitted');
     await modernPage.evaluate(() => { window.__modernState.failGiftToast = true; });
@@ -541,9 +650,9 @@ try {
 
   // Verify real 2026 Bilibili Live mouse-in DOM: .gift-label hides on hover, inline button says "投喂1个"
   // inside .user-click-send-area, and .gift-sender-panel provides custom-feed-input + custom-feed-button.
-  const b2026Page = await browser.newPage();
-  const B2026_URL = 'https://live.bilibili.com/32110779';
-  const B2026_HTML = `<!doctype html><html lang="zh-CN"><body>
+  const b2026Page = await browser.newPage({serviceWorkers: 'block'});
+  const B2026_URL = 'https://live.bilibili.com/900000000000000123';
+  const B2026_HTML = `<!doctype html><html lang="zh-CN"><body>${profile}${roomEvidence('900000000000000123')}<div class="chat-input-ctnr"><textarea></textarea></div>
     <style>
       #gift-control-vm { position: relative; padding-top: 100px; }
       .gift-item { width: 78px; height: 84px; display: inline-block; position: relative; border: 1px solid #ccc; margin: 4px; vertical-align: top; }
@@ -636,8 +745,8 @@ try {
     await b2026Page.goto(B2026_URL, { waitUntil: 'load' });
     const b2026Offers = await scan(b2026Page, () => true);
     assert.deepEqual(b2026Offers, [
-      { name: '才艺盲盒', unit: 250, supportsQty: true, mode: 'tile-panel', index: 0, giftId: '36333' },
-      { name: '人气票', unit: 1, supportsQty: true, mode: 'tile-panel', index: 1, giftId: '33988' },
+      { name: '才艺盲盒', unit: 250, supportsQty: false, mode: 'tile', index: 0, giftId: '36333' },
+      { name: '人气票', unit: 1, supportsQty: false, mode: 'tile', index: 1, giftId: '33988' },
       { name: '粉丝团灯牌', unit: 1, supportsQty: false, mode: 'tile', index: 2, giftId: '31164' },
       { name: 'bilibili世界', unit: 30000, supportsQty: false, mode: 'tile', index: 3, giftId: '35502' },
     ]);
@@ -646,10 +755,10 @@ try {
     assert.equal(await deliver(b2026Page, {
       kind: 'gift', name: '人气票', unit: 1, quantity: 1, deadline: Date.now() + 5000,
     }, () => true, b2026Offers), 'submitted');
-    // Quantity 3 on tile-panel fills custom-feed-input and clicks custom-feed-button
+    // This global panel has no independent gift identity. It must never offer or execute a batch.
     assert.equal(await deliver(b2026Page, {
       kind: 'gift', name: '人气票', unit: 1, quantity: 3, deadline: Date.now() + 5000,
-    }, () => true, b2026Offers), 'submitted');
+    }, () => true, b2026Offers), 'blocked');
     // Single-only tile allows 1 and blocks 2
     assert.equal(await deliver(b2026Page, {
       kind: 'gift', name: '粉丝团灯牌', unit: 1, quantity: 2, deadline: Date.now() + 5000,
@@ -665,9 +774,222 @@ try {
     const bState = await b2026Page.evaluate(() => window.__b2026);
     assert.deepEqual(bState.sent, [
       { via: 'tile', name: '人气票', qty: 1 },
-      { via: 'panel', name: '人气票', qty: 3 },
       { via: 'tile', name: '粉丝团灯牌', qty: 1 },
     ]);
+    // Overlapping legacy card classes cannot grant the detached sender panel a
+    // different route that omits its independent ID check.
+    await b2026Page.evaluate(() => {
+      window.__swapTileUnit('gift-id-33988', '1电池');
+      const panel = document.querySelector('.gift-sender-panel');
+      panel.classList.add('gift-send-panel');
+      panel.querySelector('.custom-feed-button').setAttribute('role', 'button');
+      panel.insertAdjacentHTML('afterbegin', '<p class="gift-name overlap">人气票</p><p class="gift-price overlap">1电池</p>');
+    });
+    const overlapping = await scan(b2026Page, () => true);
+    assert.equal(overlapping.find(x => x.name === '人气票')?.supportsQty, false);
+    await b2026Page.evaluate(() => {
+      const panel = document.querySelector('.gift-sender-panel');
+      panel.classList.remove('gift-send-panel');
+      panel.querySelector('.custom-feed-button').removeAttribute('role');
+      panel.querySelectorAll('.overlap').forEach(n => n.remove());
+    });
+
+    // Synthetic extension of the fixture: unlike the unbound panel above,
+    // this panel states its own gift ID, name, price, quantity and total.
+    await b2026Page.evaluate(() => {
+      window.__swapTileUnit('gift-id-33988', '1电池');
+      const panel = document.querySelector('.gift-sender-panel');
+      const input = panel.querySelector('input');
+      panel.insertAdjacentHTML('afterbegin', '<span class="gift-name"></span> <span class="gift-price"></span> <span class="gift-total"></span>');
+      const tiles = [...document.querySelectorAll('.gift-item')];
+      let active = null;
+      const paint = tile => {
+        panel.dataset.giftId = [...tile.classList].find(c => c.startsWith('gift-id-')).slice(8);
+        panel.querySelector('.gift-name').textContent = tile.dataset.name;
+        panel.querySelector('.gift-price').textContent = tile.dataset.unit + '电池';
+        panel.querySelector('.gift-total').textContent = '合计：' + Number(input.value) * Number(tile.dataset.unit) + '电池';
+      };
+      for (const tile of tiles) tile.addEventListener('mouseenter', () => {
+        active = tile;
+        input.value = window.__panelStartValue || '1';
+        paint(tile);
+      });
+      input.addEventListener('input', () => {
+        active.classList.add('mouse-in'); // stable, explicitly bound fixture variant
+        paint(active);
+        switch (window.__panelCase) {
+          case 'stale-after-blur':
+            active.classList.remove('mouse-in');
+            paint(tiles[0]); break;
+          case 'wrong-id': panel.dataset.giftId = '36333'; break;
+          case 'wrong-name': panel.querySelector('.gift-name').textContent = '另一件礼物'; break;
+          case 'wrong-price': panel.querySelector('.gift-price').textContent = '2电池'; break;
+          case 'wrong-total': panel.querySelector('.gift-total').textContent = '合计：4电池'; break;
+          case 'wrong-quantity': input.value = '2'; paint(active); break;
+          case 'readonly-input': input.readOnly = true; break;
+        }
+      });
+    });
+    const boundOffers = await scan(b2026Page, () => true);
+    assert.equal(boundOffers[1].mode, 'tile-panel');
+    assert.equal(boundOffers[1].supportsQty, true);
+    const sendPanel = (target = b2026Page, quantity = 3) => deliver(target, {
+      kind: 'gift', name: '人气票', unit: 1, quantity, deadline: Date.now() + 5000,
+    }, () => true, boundOffers, b2026Page);
+    assert.equal(await sendPanel(), 'submitted');
+    for (const scenario of ['stale-after-blur', 'wrong-id', 'wrong-name', 'wrong-price', 'wrong-total', 'wrong-quantity', 'readonly-input']) {
+      await b2026Page.evaluate(s => { window.__panelCase = s; }, scenario);
+      assert.equal(await sendPanel(), 'blocked', scenario);
+    }
+    await b2026Page.evaluate(() => {
+      window.__panelCase = '';
+      document.querySelector('.custom-feed-input').readOnly = false;
+    });
+    assert.equal(await sendPanel(mutateBeforeCommit(b2026Page, () => {
+      const panel = document.querySelector('.gift-sender-panel');
+      panel.dataset.giftId = '36333';
+      panel.querySelector('.gift-name').textContent = '才艺盲盒';
+      panel.querySelector('.gift-price').textContent = '250电池';
+    })), 'blocked', 'panel switched on last commit hop');
+    assert.deepEqual((await b2026Page.evaluate(() => window.__b2026.sent)).slice(bState.sent.length),
+      [{ via: 'panel', name: '人气票', qty: 3 }], 'only the fully bound batch was clicked once');
+
+    // A generic tile control beside editable panel quantity is not an
+    // independently fixed single. It must not be clicked with a stale count.
+    const oneTile = b2026Page.locator('.gift-id-33988 .user-click-send-area');
+    const panelInput = b2026Page.locator('.custom-feed-input');
+    const oneClicks = () => b2026Page.evaluate(() => window.__b2026.sent.length);
+    let clicksBefore = await oneClicks();
+    await oneTile.evaluate(el => { el.querySelector('div').textContent = '投喂'; });
+    await b2026Page.evaluate(() => { window.__panelStartValue = '7'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'blocked', 'generic one-item action with stale panel count');
+    assert.equal(await oneClicks(), clicksBefore, 'neither generic tile nor custom panel clicked');
+    assert.equal(await panelInput.inputValue(), '7', 'one item must be proven, not by resetting the stale count');
+
+    await b2026Page.evaluate(() => { window.__panelStartValue = '1'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'submitted', 'already bound panel quantity equals one');
+    assert.deepEqual(await b2026Page.evaluate(() => window.__b2026.sent.at(-1)),
+      { via: 'panel', name: '人气票', qty: 1 });
+
+    clicksBefore = await oneClicks();
+    assert.equal(await sendPanel(mutateBeforeCommit(b2026Page, () => {
+      document.querySelector('.custom-feed-input').value = '7';
+      document.querySelector('.gift-sender-panel .gift-total').textContent = '合计：7电池';
+    }), 1), 'blocked', 'generic control must recheck bound count at last hop');
+    assert.equal(await oneClicks(), clicksBefore);
+
+    // The action control and its containing control may explicitly carry a
+    // conflicting quantity even while the bound input and total look right.
+    const panelButton = b2026Page.locator('.custom-feed-button');
+    await panelButton.evaluate(el => { el.dataset.quantity = '2'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'blocked', 'generic button metadata conflicts with requested one');
+    assert.equal(await oneClicks(), clicksBefore);
+    await panelButton.evaluate(el => { el.dataset.quantity = '1.0'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'blocked', 'non-integer-format metadata cannot authorize one');
+    assert.equal(await oneClicks(), clicksBefore);
+    await panelButton.evaluate(el => { el.dataset.quantity = '1'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'submitted', 'matching one-item metadata');
+    assert.deepEqual(await b2026Page.evaluate(() => window.__b2026.sent.at(-1)),
+      { via: 'panel', name: '人气票', qty: 1 });
+
+    await panelButton.evaluate(el => {
+      el.dataset.quantity = '3';
+      const wrapper = document.createElement('div');
+      wrapper.setAttribute('role', 'button');
+      wrapper.dataset.count = '3';
+      el.before(wrapper);
+      wrapper.append(el);
+    });
+    clicksBefore = await oneClicks();
+    for (const count of ['4', 'unknown']) {
+      await b2026Page.evaluate(value => { window.__commitPanelCount = value; }, count);
+      assert.equal(await sendPanel(mutateBeforeCommit(b2026Page, () => {
+        document.querySelector('.custom-feed-button').parentElement.dataset.count = window.__commitPanelCount;
+      })), 'blocked', 'final-hop ancestor metadata: ' + count);
+      assert.equal(await oneClicks(), clicksBefore);
+      await panelButton.evaluate(el => { el.parentElement.dataset.count = '3'; });
+    }
+    assert.equal(await sendPanel(), 'submitted', 'matching button and ancestor metadata for a batch');
+    assert.deepEqual(await b2026Page.evaluate(() => window.__b2026.sent.at(-1)),
+      { via: 'panel', name: '人气票', qty: 3 });
+    await panelButton.evaluate(el => {
+      delete el.dataset.quantity;
+      el.parentElement.replaceWith(el);
+    });
+
+    await b2026Page.evaluate(() => { window.__panelStartValue = '7'; });
+    await oneTile.evaluate(el => { el.querySelector('div').textContent = '投喂1个'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'submitted', 'independently fixed one-item button');
+    assert.deepEqual(await b2026Page.evaluate(() => window.__b2026.sent.at(-1)),
+      { via: 'tile', name: '人气票', qty: 1 });
+
+    clicksBefore = await oneClicks();
+    await oneTile.evaluate(el => { el.dataset.quantity = '7'; });
+    assert.equal(await sendPanel(b2026Page, 1), 'blocked', 'visible fixed label contradicts button quantity');
+    assert.equal(await oneClicks(), clicksBefore);
+    await oneTile.evaluate(el => { delete el.dataset.quantity; });
+    await b2026Page.evaluate(() => { delete window.__panelStartValue; });
+
+    // Nested preset/control names must be checked, not just the word on a child.
+    const giftOne = (list = b2026Offers, cost = 1) => deliver(b2026Page, {
+      kind: 'gift', name: '粉丝团灯牌', unit: cost, quantity: 1, deadline: Date.now() + 5000,
+    }, () => true, list);
+    const footer = b2026Page.locator('.gift-id-31164 .bottom-btn-section');
+    const savedFooter = await footer.innerHTML();
+    for (const parentLabel of ['10个', '100个', '520个', '充值', '支付']) {
+      await footer.evaluate((el, label) => {
+        el.innerHTML = '<button><span class="user-click-send-area">投喂1个</span></button>';
+        const b = el.querySelector('button');
+        b.setAttribute('aria-label', label);
+        b.onclick = () => { window.__presetClicked = true; };
+      }, parentLabel);
+      assert.equal(await giftOne(), 'blocked', 'ancestor: ' + parentLabel);
+    }
+    await footer.evaluate(el => {
+      el.innerHTML = '<button aria-label="赠送">10个 <span class="user-click-send-area">投喂1个</span></button>';
+      el.querySelector('button').onclick = () => { window.__presetClicked = true; };
+    });
+    assert.equal(await giftOne(), 'blocked', 'complete ancestor text contradicts clean aria name');
+    await footer.evaluate(el => { el.innerHTML = '<div><span>赠送</span></div>'; });
+    assert.equal(await giftOne(), 'blocked', 'unmarked span is not a send control');
+    assert.notEqual(await b2026Page.evaluate(() => window.__presetClicked), true);
+    await footer.evaluate((el, html) => { el.innerHTML = html; }, savedFooter);
+
+    // The scanner and the final commit both use the same decimal parser.
+    await b2026Page.evaluate(() => window.__swapTileUnit('gift-id-31164', '0.5万电池'));
+    const decimalOffers = await scan(b2026Page, () => true);
+    assert.equal(decimalOffers.find(x => x.name === '粉丝团灯牌')?.unit, 5000);
+    await footer.evaluate(el => {
+      el.querySelector('.user-click-send-area').onclick = () => { window.__decimalClicks = (window.__decimalClicks || 0) + 1; };
+    });
+    assert.equal(await giftOne(decimalOffers, 5000), 'submitted');
+    const tile = b2026Page.locator('.gift-id-31164');
+    await tile.evaluate(el => {
+      // An explicitly invalid candidate cannot be masked by a valid one.
+      el.insertAdjacentHTML('beforeend', '<span class="gift-price dirty">0.00001万电池</span>');
+    });
+    assert.equal((await scan(b2026Page, () => true)).some(x => x.name === '粉丝团灯牌'), false);
+    assert.equal(await giftOne(decimalOffers, 5000), 'blocked');
+    await tile.evaluate(el => {
+      el.querySelector('.dirty').remove();
+      el.querySelectorAll('.panel-price').forEach(n => n.classList.remove('panel-price'));
+      el.insertAdjacentHTML('beforeend', '<span class="dirty">0.5电池</span>');
+    });
+    assert.equal((await scan(b2026Page, () => true)).some(x => x.name === '粉丝团灯牌'), false, 'invalid bounded fallback candidate is not filtered away');
+    assert.equal(await giftOne(decimalOffers, 5000), 'blocked');
+    await tile.evaluate(el => {
+      el.querySelector('.dirty').remove();
+      el.insertAdjacentHTML('beforeend', '<aside class="wallet"><span>12345电池</span></aside>');
+    });
+    const scoped = (await scan(b2026Page, () => true)).find(x => x.name === '粉丝团灯牌');
+    assert.equal(scoped?.unit, 5000, 'do not mix wallet/other descendant text into a unit price');
+    for (const raw of ['1.2.3电池', '0电池', '100000000电池', '10000万电池']) {
+      await tile.evaluate((el, raw) => {
+        for (const n of el.querySelectorAll('.info > div,.hover-price')) n.textContent = raw;
+      }, raw);
+      assert.equal((await scan(b2026Page, () => true)).some(x => x.name === '粉丝团灯牌'), false, raw);
+    }
+    assert.equal(await b2026Page.evaluate(() => window.__decimalClicks), 1);
   } finally {
     await b2026Page.close().catch(() => {});
   }

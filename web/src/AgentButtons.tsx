@@ -29,6 +29,7 @@ export interface AgentButtonsProps {
   apiReady?: boolean;
   onSettings?: () => void;
   onResetSession?: () => void;
+  resetFailed?: boolean;
   launch: (kind: LaunchKind) => void;
 }
 
@@ -65,6 +66,7 @@ export default function AgentButtons(props: AgentButtonsProps) {
     apiReady,
     onSettings,
     onResetSession,
+    resetFailed,
     launch,
   } = props;
   const { kind, phase, detail, resumed } = runner;
@@ -176,6 +178,12 @@ export default function AgentButtons(props: AgentButtonsProps) {
             清除并新开会话
           </button>
         </div>
+      )}
+
+      {resetFailed && !selectionOnly && !isActive && (
+        <p className="notice error" role="alert">
+          清除会话失败：本机历史记录未能写入，旧会话可能仍会续用。请检查磁盘空间和目录写入权限后重试。
+        </p>
       )}
 
       {!selectionOnly && !isActive && reason && (

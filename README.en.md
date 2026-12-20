@@ -32,7 +32,7 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 > [!WARNING]
 > **Keep "Auto Chat" and "Auto Gift" turned OFF on first run** (their default state) so replies only appear locally in the workbench.
 >
-> Once "Auto Gift" is enabled, the AI can spend real Bilibili batteries autonomously within your per-gift and daily limits **without per-transaction confirmation popups**. Real Bilibili Live danmaku posting and small gifting have been verified on Windows desktop, while automated regressions run against synthetic pages; still test under a small whitelist first. Automated web chat also carries platform moderation or rate-limit risks — configure conservative cooldowns and follow platform rules. Cloud CLI or API providers will still receive enabled frames/transcripts and consume your subscription or quota.
+> Once "Auto Gift" is enabled, the AI can spend real Bilibili batteries autonomously within your per-gift and daily limits **without per-transaction confirmation popups**. Current automated regressions use synthetic pages. They do not log in to Bilibili, post real chat, or send gifts, and cannot verify the behavior of today's live site. Automated web chat also carries platform moderation or rate-limit risks — configure conservative cooldowns and follow platform rules. Cloud CLI or API providers will still receive enabled frames/transcripts and consume your subscription or quota.
 
 > 📘 Setup Guide (ZH): [Windows Quickstart](docs/quickstart-windows.md) ｜ 🗺️ Next Milestones (ZH): [AI Audience Roadmap & Solutions](ROADMAP.md) ｜ 📋 Docs Index: [docs/README.md](docs/README.md)
 
@@ -58,15 +58,16 @@ Background Watch pauses if the actual page or embedded reader cannot prove its r
 
 ### 3. Adaptive Frame Throttling, Audio Transcription & Persona Library
 - **Frame-Diff Adaptive Vision**: Preview refreshes every ~3s, while frames sent to the AI dynamically scale by 16×16 RGB frame difference (default **5s** on large visual change / **30s** when static). Chat-only or speech-only updates never re-send unchanged frames.
-- **Delta Delivery & Atomic Single Frame**: Full persona and director note are sent on initial read (`after=0`) or whenever edited; subsequent ticks send only incremental `lines` and `speech`. Antigravity reads an atomically updated single frame (`陪看助手/.live-frame.jpg`) that is wiped on stop/revoke.
+- **Delta Delivery & Atomic Single Frame**: Full persona and director note are sent on initial read (`after=0`) or whenever edited; subsequent ticks send only incremental `lines` and `speech`. Antigravity reads an atomically updated single frame (`.runtime/agy-frame/.live-frame.jpg`) that is wiped on stop/revoke.
 - **Clean 3-Mode Audio Architecture**:
   - **`api` (Standalone Audio API)**: Async transcription via OpenAI `/audio/transcriptions`, OpenAI `input_audio`, Gemini native audio, DeepSeek `/v1/tools/asr`, or keyless local loopback `127.0.0.1` Whisper/SenseVoice HTTP servers, feeding `speech` to all brains.
   - **`local` (Local ASR Plugin Slot)**: Reserved `LocalAudioTranscriber` registry backed by [asr_sensevoice.py](src/live_ai_viewer/perception/asr_sensevoice.py), ready for local GPU `SenseVoiceSmall` in Roadmap T1.
   - **`off` (Default)**: Video and danmaku only; stops audio capture and clears audio buffers (legacy saved `"direct"` configs migrate cleanly on load).
 - **Custom Persona Studio**: Ships with **5 curated Bilibili viewer templates** (Active Banter, Warm Encourager, Singing Stream Listener, Gaming Fail/Hype Viewer, and Balanced Regular), plus save, edit, delete, and hot-switch support for up to **32 custom personas** stored privately in `.runtime/data/watch-persona-presets.json`.
 
-### 4. Offline Persona Sandbox, Session Stats & External MCP
-- **Sandbox & Stats**: Test personas, tone, and anti-solicitation guardrails offline with simulated chat/speech and virtual gifts — no Bilibili login required — and review per-session reply breakdowns, battery spend, and redacted summaries.
+### 4. Simulated Livestream Chat, Session Stats & External MCP
+- **Simulated livestream chat** does not require a Bilibili login and never posts real chat or sends gifts. Running a turn sends the persona, simulated chat and transcripts to the configured **main conversation API**. Your provider may charge for the request. Without a configured API, the simulation cannot run; it does not fall back to a CLI.
+- **Session stats** show reply breakdowns, battery spend, and redacted summaries separately from the simulation.
 - **External MCP Integrations**: Generate ready-to-paste JSON, Codex TOML, and Antigravity CLI configs for `live_companion` (zero runtime tokens exposed), sync workspace configs, and toggle external companion access.
 
 ---
@@ -113,7 +114,7 @@ All six tabs share one live watch state; switching tabs never interrupts backgro
 | --- | --- |
 | **Live Companion (`直播陪看`)** | Choose Bilibili watch source, inspect preview & preflight bar, launch CLI/API companion, manage live chat/gift switches & whitelist |
 | **Persona Studio (`人设工作室`)** | Edit active persona and manage up to 32 saved custom presets with live hot-sync |
-| **Sandbox & Stats (`试聊与统计`)** | Dry-run personas against simulated chat/speech/virtual gifts; inspect session stats, replies, and gift history |
+| **Sandbox & Stats (`试聊与统计`)** | Test personas with simulated livestream chat through the main conversation API; inspect session stats, replies, and gift history |
 | **Model & Perception (`模型与感知`)** | Configure Codex/Antigravity CLI models & effort, Direct LLM API, frame sampling cadence, audio mode, and chat cooldown |
 | **Safety & Budget (`安全与预算`)** | Shared per-gift & daily battery caps (reset daily in Beijing time) and global workbench pause/resume |
 | **Integrations (`外部接入`)** | Inspect `live_companion` MCP bridge readiness, sync workspace configs, copy client templates, and authorize external MCP clients |
@@ -122,7 +123,7 @@ All six tabs share one live watch state; switching tabs never interrupts backgro
   <tr>
     <td width="50%" align="center">
       <img src="docs/assets/watch-sandbox.png" alt="Sandbox and Stats virtual gift guardrail demo" /><br />
-      <sub><b>Sandbox &amp; Stats</b>: offline persona testing, virtual gift guardrails, and session recap</sub>
+      <sub><b>Sandbox &amp; Stats</b>: simulated livestream chat, virtual gift checks, and session recap</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/watch-integrations.png" alt="External MCP integration with Codex TOML" /><br />
@@ -138,7 +139,8 @@ All six tabs share one live watch state; switching tabs never interrupts backgro
 ### Prerequisites
 - **OS**: Windows 10 / 11
 - **Python**: 3.11+ (the launcher uses `.venv` in the repo root)
-- **Node.js**: 24 recommended (22.18.0+ required for frontend builds)
+- **Node.js**: 20 or later for the background Reader; 22.18.0 or later to develop, test, or rebuild the frontend. The repository already includes the built UI.
+- **Install location**: Use a regular directory on a local fixed drive. The entire path to private runtime directories must be free of reparse points such as directory junctions and symlinks. Avoid network drives and cloud placeholder folders.
 - **Browser**: Desktop Microsoft Edge (used with an isolated profile directory)
 - **Companion Brain (choose one)**: Signed-in **Codex CLI** (`codex.exe`), **Antigravity CLI** (`agy.exe`), or a compatible **Direct LLM API**
 
@@ -150,6 +152,10 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[server]"
 npm.cmd --prefix .deployment/reader ci --ignore-scripts --no-audit --no-fund
 ```
+
+The [Reader lockfile](.deployment/reader/package-lock.json) pins the `playwright-core` tarball to `registry.npmmirror.com`. To use the official npm registry instead, append `--registry=https://registry.npmjs.org/ --replace-registry-host=always` to the `npm.cmd` command above. This leaves the lockfile and its integrity check intact.
+
+If a private-directory check fails at startup, the workbench will not tighten an existing directory’s permissions. Check the drive, parent paths, and ownership and inherited permissions in **Properties → Security → Advanced**. Do not delete old data or grant access to `Everyone`. See the [Windows guide (Chinese)](docs/quickstart-windows.md#1-启动工作台) for the recovery steps.
 
 ### 2. Launch & Watch Workflow
 1. Double-click [启动工作台.cmd](启动工作台.cmd). It syncs workspace MCP configs, starts the loopback-only server at `http://127.0.0.1:8765`, and opens the UI via a one-time login ticket (press Enter in the console to reopen the browser, `Ctrl+C` to stop).
@@ -224,7 +230,7 @@ live-ai-viewer/
 ├── web/                                 # React + TypeScript + Vite desktop frontend & unit tests
 ├── tests/                               # Python desktop, security, ACL & SenseVoice unit tests
 ├── docs/                                # Streamlined documentation hub, screenshots & archived reports
-├── 陪看助手/                             # (Runtime-only, gitignored: isolated CLI workspace & live frame)
+├── 陪看助手/                             # (Runtime-only, gitignored: CLI workspace & machine-specific MCP configs)
 └── .runtime/                            # (Runtime-only, gitignored: cookies, ledger, keys, sessions)
 ```
 
@@ -232,7 +238,7 @@ live-ai-viewer/
 
 ## Development & Testing
 
-All automated tests run offline against synthetic pages, synthetic audio, and loopback stubs — zero real accounts, zero network calls, zero paid model usage.
+The regression tests below use synthetic pages, synthetic audio, and local loopback stubs. They never contact Bilibili or an external model and incur no charges. Installing dependencies can require internet access. The workbench’s simulated livestream chat calls a real model API and is not one of these offline tests.
 
 ```powershell
 # 1. Python dev & server dependencies + lint + full test suite

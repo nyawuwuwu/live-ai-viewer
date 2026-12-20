@@ -12,6 +12,7 @@ from .watch_api_runner import (
     call_llm_api,
     decode_decision,
     normalize_decision,
+    validate_gift_decision,
 )
 from .watch_media import MediaSettings, llm_api_configured
 from .watch_personas import MAX_INSTRUCTIONS_BYTES, MAX_NAME_CHARS
@@ -127,17 +128,8 @@ def _review(raw: str, turn: SandboxTurn, menu: list[dict]):
         warning = ""
         if not turn.auto_gift:
             warning = "未开启模拟送礼。"
-        elif not gift:
-            warning = "礼物动作或数量无效。"
         else:
-            entry = next((g for g in menu if g["name"] == gift["name"]
-                          and g["unit"] == gift["unit"]), None)
-            if not entry:
-                warning = "名称或单价不在虚拟礼物表内。"
-            elif gift["unit"] * gift["quantity"] > turn.max_batteries:
-                warning = "超出虚拟电池上限。"
-            elif entry.get("single_only") and gift["quantity"] != 1:
-                warning = "该礼物仅支持单个赠送。"
+            gift, warning = validate_gift_decision(gift, menu, turn.max_batteries)
         if warning:
             warnings.append("已拦截送礼意图。" + warning)
             gift = None

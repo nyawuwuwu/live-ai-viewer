@@ -34,8 +34,12 @@ def test_credentials_stay_on_their_service(tmp_path, prefix):
     same = store.update({base: "https://ONE.invalid:443/v1/", key: "",
                          prefix + "_model": "another-model"})
     assert getattr(same, key) == "test-key-000"
-    for other in ("https://one.invalid/v2", "https://two.invalid", "http://one.invalid",
-                  "https://one.invalid:444", ""):
+    # Insecure transport takes precedence; re-entry cannot make plain HTTP safe.
+    for draft_key in ("", "test-key-reentered"):
+        with pytest.raises(ValueError, match="^https_required$"):
+            store.update({base: "http://one.invalid", key: draft_key})
+        assert store.get() == same
+    for other in ("https://one.invalid/v2", "https://two.invalid", "https://one.invalid:444", ""):
         with pytest.raises(KeyDestinationChanged):
             store.update({base: other, key: ""})
         assert store.get() == same
@@ -265,7 +269,7 @@ def test_ambiguous_decisions_cannot_spend_or_reply():
 async def test_immediate_api_stop_releases_runner(tmp_path):
     w = Watch(tmp_path)
     await w.start({"source": "share"})
-    w.authorize(True)
+    w.authorize(True, mode="managed_api")
     w.runner.launch("api", w)
     w.authorize(False)
     w.authorize(False)
@@ -301,9 +305,17 @@ async def test_no_ledger_or_image_writes_for_passive_mcp(tmp_path, monkeypatch):
     data = await w.agent({"client": "test", "action": "watch"})
     assert data["jpeg"] == FRAME and not w._frame_file.exists()
     assert data["available_gifts"] == [] and not data["max_batteries"]
+    # A remembered runner kind from an earlier run is not an API grant.
     w.runner.kind = "api"
-    assert not (await w.agent({"client": "test", "action": "watch"}))["updated"]
-    await w.stop()
+    assert (await w.agent({"client": "test", "action": "watch"}))["jpeg"] == FRAME
+    w.authorize(False)
+    w.authorize(True, mode="managed_api")
+    w.runner.task = asyncio.current_task()
+    try:
+        assert not (await w.agent({"client": "test", "action": "watch"}))["updated"]
+    finally:
+        w.runner.task = None
+        await w.stop()
 
 
 @pytest.mark.asyncio
@@ -334,7 +346,7 @@ async def test_stop_waits_for_last_gift_and_keeps_reservation(tmp_path, monkeypa
 
     monkeypatch.setattr(w, "_worker", fake_worker)
     await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "jpeg": FRAME, "exactRoom": True, "loggedIn": True})
+    w.ingest({"status": "playing", "jpeg": FRAME, "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True})
     w.authorize(True)
     w.outputs.gift = True
     w.outputs.menu = [{"name": "花", "unit": 2}]

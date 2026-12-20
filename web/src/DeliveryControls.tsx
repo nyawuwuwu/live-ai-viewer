@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
-import type { OperatorApi } from './api';
+import { ApiError, type OperatorApi } from './api';
+import { acknowledgeDeliveryReceipt, giftReviewGate, changeDeliveryPermission,
+  type GiftReviewOptions } from './watchDeliveryPermissions';
 
-export type Outputs = {
+export type Outputs = GiftReviewOptions & {
   chat: boolean;
   gift: boolean;
   once: number;
@@ -10,6 +12,7 @@ export type Outputs = {
   revision: number;
   budget_unavailable?: boolean;
   scanned: boolean;
+  scan_pending?: boolean;
   menu: { name: string; unit: number; single_only?: boolean }[];
   all_menu?: { name: string; unit: number; single_only?: boolean }[];
   whitelist?: string[];
@@ -68,10 +71,25 @@ function parseYuanToBatteries(raw: string): number | null {
 const GIFT_DELIVERY_LABELS: Record<string, string> = {
   submitted: '已提交，以平台为准',
   blocked: '未送出，额度已释放',
-  unknown: '结果待核对',
+  unknown: '结果不明，额度已保留',
 };
 
 function toErrorMessage(err: unknown): string {
+  if (err instanceof ApiError && err.code === 'gift_review_required') {
+    return '送礼仍锁定：请等待未决回执；结果不明的礼物须先人工核对账单。';
+  }
+  if (err instanceof ApiError && err.code === 'no_unknown_receipt') {
+    return '当前已没有待核对的礼物，无需重复确认。';
+  }
+  if (err instanceof ApiError && err.code === 'stale_gift_review') {
+    return '待核对记录已更新，本次未确认。请核对当前显示的那一笔。';
+  }
+  if (err instanceof ApiError && err.code === 'budget_unavailable') {
+    return '暂时无法读取电池账本，送礼保持锁定，请稍后重试。';
+  }
+  if (err instanceof ApiError && err.code === 'stale') {
+    return '观看状态已变化，本次操作未生效。请核对最新状态后重试。';
+  }
   if (err instanceof Error && err.message.trim().length > 0) {
     return '未保存，请核对直播状态和额度后重试。';
   }
@@ -96,6 +114,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   const [limitsError, setLimitsError] = useState('');
 
   const [rescanBusy, setRescanBusy] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
   const [wlBusy, setWlBusy] = useState(false);
 
   const [onceInput, setOnceInput] = useState<string>(() =>
@@ -135,9 +154,12 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
     : !o ? '' : !o.once || !o.daily ? '送礼需先填写并保存两项大于 0 元的上限。'
     : o.used >= o.daily ? '今日送礼额度已用完。' : '';
 
-  const hasGiftBudget = o !== undefined && o.once > 0 && o.daily > o.used;
+  const canInspectGifts = pageReady && Boolean(o && o.once > 0 && !o.budget_unavailable);
+  const giftGate = giftReviewGate(o);
+  const giftLocked = giftGate.kind !== 'ready';
+  const hasGiftBudget = o !== undefined && !o.budget_unavailable && o.once > 0 && o.daily > o.used;
   const canToggleChat = info !== undefined && (chatOn || pageReady);
-  const canToggleGift = info !== undefined && (giftOn || (pageReady && hasGiftBudget));
+  const canToggleGift = info !== undefined && (giftOn || (pageReady && hasGiftBudget && !giftLocked));
 
   async function toggleChat(): Promise<void> {
     if (chatBusy || !info || !canToggleChat) {
@@ -147,12 +169,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
     setChatBusy(true);
     setChatError('');
     try {
-      await api.post('/v1/watch/permissions', {
-        id: info.id,
-        revision: current.revision,
-        chat: !current.chat,
-        gift: current.gift,
-      });
+      await changeDeliveryPermission(api, info.id, current, 'chat');
     } catch (err) {
       setChatError(toErrorMessage(err));
     }
@@ -173,12 +190,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
     setGiftBusy(true);
     setGiftError('');
     try {
-      await api.post('/v1/watch/permissions', {
-        id: info.id,
-        revision: current.revision,
-        chat: current.chat,
-        gift: !current.gift,
-      });
+      await changeDeliveryPermission(api, info.id, current, 'gift');
     } catch (err) {
       setGiftError(toErrorMessage(err));
     }
@@ -191,8 +203,27 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
     }
   }
 
+  async function acknowledgeGiftReview(): Promise<void> {
+    if (reviewBusy || !info?.id || giftGate.kind !== 'receipt') return;
+    setReviewBusy(true);
+    setGiftError('');
+    try {
+      // Acknowledge only the displayed receipt, not any later item.
+      await acknowledgeDeliveryReceipt(api, info.id, info.outputs.revision, giftGate.receipt);
+    } catch (err) {
+      setGiftError(toErrorMessage(err));
+    }
+    try {
+      await refresh();
+    } catch (err) {
+      setGiftError((prev) => prev || toErrorMessage(err));
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
   async function rescanGifts(): Promise<void> {
-    if (rescanBusy || giftBusy || !info || !o?.gift) {
+    if (rescanBusy || giftBusy || !info?.id || !canInspectGifts) {
       return;
     }
     setRescanBusy(true);
@@ -212,7 +243,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   }
 
   async function updateWhitelist(names: string[]): Promise<void> {
-    if (wlBusy || !info) {
+    if (wlBusy || !info?.id || !canInspectGifts || !o?.scanned) {
       return;
     }
     setWlBusy(true);
@@ -299,7 +330,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             aria-label="发弹幕"
             aria-describedby={reason ? 'watch-delivery-reason' : undefined}
             className={chatOn ? 'button compact' : 'button secondary compact'}
-            disabled={chatBusy || giftBusy || !canToggleChat}
+            disabled={chatBusy || (!chatOn && giftBusy) || !canToggleChat}
             onClick={() => {
               void toggleChat();
             }}
@@ -322,9 +353,9 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             role="switch"
             aria-checked={giftOn}
             aria-label="送礼物"
-            aria-describedby={['watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason'].filter(Boolean).join(' ')}
+            aria-describedby={['watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason', giftLocked && 'watch-gift-review'].filter(Boolean).join(' ')}
             className={giftOn ? 'button compact' : 'button secondary compact'}
-            disabled={giftBusy || chatBusy || !canToggleGift || (!giftOn && (limitsDirty || limitsBusy))}
+            disabled={giftBusy || !canToggleGift || (!giftOn && (chatBusy || reviewBusy || limitsDirty || limitsBusy))}
             onClick={() => {
               void toggleGift();
             }}
@@ -337,6 +368,25 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             ? "仅按单次上限与白名单过滤礼物（不再按类型过滤）。"
             : "仅按单次上限过滤礼物（不再按类型过滤），白名单为空表示不限种类。"}
         </p>
+        {giftLocked && (
+          <div id="watch-gift-review" className="notice">
+            {giftGate.kind === 'receipt' ? <>
+              <p>
+                账本日 {giftGate.receipt.day}（北京时间） · {giftGate.receipt.name} × {giftGate.receipt.quantity}
+                {' · '}单个 {giftGate.receipt.unit} 电池，合计 {giftGate.receipt.total} 电池（{formatYuan(giftGate.receipt.total)}）
+                {' · '}{giftGate.receipt.delivery === 'pending' ? '未收到最终回执' : '结果不明'}
+              </p>
+              <p>本地核对编号（非平台订单号）：<code>{giftGate.receipt.reference}</code></p>
+              <p>请在 B 站核对这一笔，不要重送。核对不释放保留额度，也不会开启送礼；如有其他待核对记录，需逐笔处理。</p>
+              <button type="button" className="button secondary compact" disabled={reviewBusy || !info?.id}
+                onClick={() => void acknowledgeGiftReview()}>
+                我已在 B 站核对这一笔
+              </button>
+            </> : giftGate.kind === 'pending'
+              ? <p>还有未决互动回执，暂不能重新开启送礼。请等待回执，不要重送。</p>
+              : <p>暂时无法读取可核对的送礼记录。送礼保持锁定，请刷新后再核对，不要重送。</p>}
+          </div>
+        )}
         {giftError ? (
           <div className="notice error" role="alert">
             {giftError}
@@ -346,12 +396,12 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
 
       {budgetReason && <p className="muted" id="watch-gift-reason">{budgetReason}</p>}
 
-      {o?.gift ? (
+      {o && canInspectGifts ? (
         <div className="field">
           <div className="section-header">
             <span className="muted">
               {!o.scanned
-                ? '正在扫描网页礼物…'
+                ? '扫描礼物 / 编辑白名单'
                 : (o.all_menu?.length ?? o.menu.length) === 0
                   ? '未扫到可送礼物'
                   : `白名单：${o.whitelist?.length ? `仅允许已选 ${o.whitelist.length} 种` : '未限定（允许全部已核价礼物）'}`}
@@ -361,7 +411,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
                 <button
                   type="button"
                   className="button secondary compact"
-                  disabled={wlBusy || giftBusy}
+                  disabled={wlBusy || giftBusy || !o.scanned}
                   onClick={() => void updateWhitelist([])}
                 >
                   全部允许
@@ -370,16 +420,16 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
               <button
                 type="button"
                 className="button secondary compact"
-                disabled={rescanBusy || giftBusy || !info?.can_write}
+                disabled={rescanBusy || giftBusy}
                 onClick={() => void rescanGifts()}
               >
-                {rescanBusy ? '重扫中…' : '重扫礼物'}
+                {rescanBusy ? '请求中…' : o.scanned || o.scan_pending ? '重扫礼物' : '扫描礼物'}
               </button>
             </div>
           </div>
           {!o.scanned ? (
             <div className="notice" role="status">
-              正在读取礼物
+              {o.scan_pending ? '正在读取网页礼物…' : '只读扫描不会开启送礼或扣费。扫描后可先设置白名单。'}
             </div>
           ) : (o.all_menu?.length ?? o.menu.length) === 0 ? (
             <div className="notice error" role="status">
@@ -397,7 +447,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
                       type="button"
                       key={`${item.name}-${idx}`}
                       aria-pressed={selected}
-                      disabled={wlBusy || giftBusy}
+                      disabled={wlBusy || giftBusy || !o.scanned}
                       className={selected ? 'button compact' : 'button secondary compact'}
                       onClick={() => toggleWhitelistItem(item.name)}
                     >

@@ -187,7 +187,7 @@ async def test_trial_uses_live_decision_format(desk, monkeypatch, raw, expected,
 async def test_media_update_protects_secrets_and_cancels_late_transcripts(desk, monkeypatch):
     client, desktop = desk
     w = desktop.watch
-    await w.start({"source": "share"})
+    await w.start({"source": "share", "allow_cloud_audio": True})
     url = "/v1/watch/media"
     saved = await client.post(url, json={"audio_mode": "api", "audio_api_key": "test-key-1234"})
     assert saved.status_code == 200

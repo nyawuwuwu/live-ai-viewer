@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import {fileURLToPath} from 'node:url'
 import {chromium} from 'playwright-core'
+import {checkPersonaSwitch} from '../../web/tests/persona-switch.browser.mjs'
+import {checkSharedAudio, checkCatalogScope} from '../../web/tests/stage4-desk.browser.mjs'
 
 // Exercise the built desktop UI without a running server, account or model.
 const origin = 'http://127.0.0.1:18889'
@@ -15,21 +17,53 @@ const media = {
 }
 const state = {
   id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'},
-  outputs: {chat: false, gift: false, once: 10, daily: 20, used: 0, day: '2026-12-19', revision: 3, menu: [], notice: '', whitelist: []},
-  lines: [], replies: [], media,
+  outputs: {chat: false, gift: false, once: 10, daily: 20, used: 0, day: '2026-12-19', revision: 3,
+    menu: [], all_menu: [], notice: '', whitelist: [], scanned: false, scan_pending: false,
+    gift_history: [], receipt_in_flight: false},
+  lines: [], replies: [], media, sessions: {api: true}, externalAccess: false,
 }
 const alternateChromium = process.env.WATCH_TEST_CHROMIUM
-const browser = await chromium.launch(alternateChromium
-  ? {executablePath: alternateChromium, headless: true}
-  : {channel: 'msedge', headless: true, chromiumSandbox: true})
+const browser = await chromium.launch({
+  ...(alternateChromium ? {executablePath: alternateChromium} : {channel: 'msedge'}),
+  headless: true, chromiumSandbox: true, args: ['--disable-background-networking', '--disable-component-update',
+    '--disable-sync', '--disable-extensions', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'],
+})
 try {
-  const page = await browser.newPage()
+  const page = await browser.newPage({serviceWorkers: 'block'})
   page.setDefaultTimeout(6000)
   const errors = []
   const actions = []
   let allowReady = false
   let allowLocalPreview = true
   let starts = 0
+  let preflightMode = 'failure'
+  let ownerGiftBlocker = ''
+  let holdStateReply, failNextMediaSave = false, failNextWatchStop = false
+  const holdState = () => {
+    let entered, release
+    const waiting = new Promise(resolve => {entered = resolve})
+    const held = new Promise(resolve => {release = resolve})
+    holdStateReply = reply => { entered(); return held.then(reply) }
+    const timeout = AbortSignal.timeout(6000)
+    return {waiting: Promise.race([waiting, new Promise((_, reject) => timeout.addEventListener(
+      'abort', () => reject(Error('old /state response was not captured')), {once:true}))]), release}
+  }
+  let receiptArrivesDuringGrant = false
+  let staleAck = ''
+  let tokenEpoch = 0
+  let ledgerUnavailable = false
+  const ledgerRows = []
+  const acknowledged = new Set()
+  function reviewOptions() {
+    const o = state.outputs
+    const next = ledgerRows.find(row => !acknowledged.has(row.key))
+    let receipt = null
+    if (next && state.id && !ledgerUnavailable && !o.receipt_in_flight) {
+      const {key, ...summary} = next
+      receipt = {...summary, token: Buffer.from([state.id, o.revision, key, tokenEpoch].join(':')).toString('base64url')}
+    }
+    return {...o, gift_review_required: Boolean(next || ledgerUnavailable || o.receipt_in_flight), review_receipt: receipt}
+  }
   page.on('pageerror', err => errors.push(err.message))
   await page.addInitScript(() => sessionStorage.setItem('live-viewer-desktop', 'x'.repeat(48)))
   await page.route('**/*', route => {
@@ -44,15 +78,25 @@ try {
     if (path === '/ui/desktop') return send({desktop: true})
     if (path === '/v1/status') return send({safety: {paused: false}, platform: 'desktop'})
     // Keep the startup snapshot stale throughout the test.
-    if (path === '/v1/watch/preflight') return send({audio_mode: 'off', audio_ready: false})
+    if (path === '/v1/watch/preflight') {
+      if (preflightMode === 'failure') return route.fulfill({status:503, json:{error:'unavailable'}})
+      return send({audio_mode:'off', audio_ready:false, agy:true, codex:false,
+        probe_errors:preflightMode === 'partial' ? ['codex'] : []})
+    }
     if (path === '/v1/watch/state') {
       const ready = Boolean(state.id && allowReady)
       const running = state.runner.phase === 'running'
-      return send({...state, audio_mode: media.audio_mode, ready, exact_room: ready,
-        delivery_room_epoch: ready ? 1 : 0, logged_in: true, allowed: running, can_write: ready && running,
-        owner_message: {run: running ? 'fake-agent-run' : '', available: running, sequence: 0},
+      const snapshot = {...state, media:{...media}, outputs: reviewOptions(), audio_mode: media.audio_mode, ready, exact_room: ready,
+        capture_epoch: state.source === 'share' ? state.id + '-epoch' : '',
+        delivery_room_epoch: ready ? 1 : 0, logged_in: true, allowed: running || state.externalAccess,
+        auth_mode: running ? 'managed_api' : state.externalAccess ? 'external' : '',
+        cloud_audio_allowed: running, can_write: ready && (running || state.externalAccess),
+        owner_message: {run: running ? 'fake-agent-run' : '', available: running, sequence: 0, gift_blocker: ownerGiftBlocker},
         local_preview_jpeg: !ready && state.id && allowLocalPreview ? '/9hzeW50aGV0aWMtb25seS1waXhlbHP/2Q==' : '',
-        status: ready ? 'playing' : state.id && allowLocalPreview ? 'room_unverified' : state.status})
+        status: ready ? 'playing' : state.id && allowLocalPreview ? 'room_unverified' : state.status}
+      const gate = holdStateReply
+      holdStateReply = undefined
+      return gate ? gate(() => send(snapshot)) : send(snapshot)
     }
     if (path === '/v1/watch/start' || path === '/v1/watch/client' || path === '/v1/watch/stop') {
       const body = route.request().postDataJSON()
@@ -60,28 +104,85 @@ try {
       if (path.endsWith('/start')) {
         const room = body.room.replace(/^https:\/\/live\.bilibili\.com\//, '').replace(/\/$/, '')
         Object.assign(state, {id: 'fake-session-' + ++starts, source: body.source, room, status: 'opening'})
-        return send({id: state.id})
+        return send({id: state.id, capture_epoch: state.source === 'share' ? state.id + '-epoch' : ''})
       }
       if (path.endsWith('/client')) {
         state.runner = {kind: body.kind, phase: 'running', detail: 'fixture'}
         return send(state.runner)
       }
+      if (failNextWatchStop) {
+        failNextWatchStop = false
+        return route.fulfill({status:503, json:{error:'stop_unconfirmed'}})
+      }
       Object.assign(state, {id: '', source: '', room: '', status: 'idle', runner: {phase: 'idle'}})
       Object.assign(state.outputs, {chat: false, gift: false})
       return send({stopped: true})
     }
-    if (path === '/v1/watch/permissions') {
+    if (path === '/v1/watch/frame') return send({received:true})
+    if (path === '/v1/watch/access') {
       const body = route.request().postDataJSON()
       actions.push([path, body])
-      if (!allowReady || state.runner.phase !== 'running' || state.id !== body.id) {
-        return route.fulfill({status: 409, json: {error: 'unexpected_write'}})
+      state.externalAccess = body.allow
+      return send({})
+    }
+    if (path === '/v1/watch/session/reset') {
+      actions.push([path, route.request().postDataJSON()])
+      return route.fulfill({status: 503, json: {error: 'history_storage_unavailable'}})
+    }
+    if (['/v1/watch/permissions', '/v1/watch/permissions/revoke', '/v1/watch/rescan',
+      '/v1/watch/gift-whitelist', '/v1/watch/gift-review/ack'].includes(path)) {
+      const body = route.request().postDataJSON()
+      actions.push([path, body])
+      const o = state.outputs
+      const conflict = code => route.fulfill({status: 409, json: {error: code}})
+      if (!state.id || state.id !== body.id) return conflict('stale')
+      if (path.endsWith('/revoke')) {
+        // Simulate another operator update since this switch was rendered.
+        o.revision += 1
+        const channels = Object.keys(body).filter(k => k !== 'id')
+        if (!channels.length || channels.some(k => !['chat', 'gift'].includes(k) || body[k] !== false)) {
+          return conflict('unexpected_write')
+        }
+        for (const channel of channels) o[channel] = false
+      } else if (path.endsWith('/rescan')) {
+        o.scanned = true
+        o.all_menu = [{name: '合成花', unit: 1}, {name: '合成星', unit: 2}]
+        o.menu = o.all_menu.filter(entry => !o.whitelist.length || o.whitelist.includes(entry.name))
+      } else {
+        if (path.endsWith('/ack') && staleAck) {
+          if (staleAck === 'revision') ++o.revision
+          else ++tokenEpoch
+          staleAck = ''
+        }
+        if (body.revision !== o.revision) return conflict('stale')
+        if (path.endsWith('/gift-whitelist')) {
+          o.whitelist = body.names
+          o.menu = o.all_menu.filter(entry => !body.names.length || body.names.includes(entry.name))
+        } else if (path.endsWith('/ack')) {
+          if (o.receipt_in_flight) return conflict('gift_review_required')
+          if (ledgerUnavailable) return route.fulfill({status: 503, json: {error: 'budget_unavailable'}})
+          const current = reviewOptions().review_receipt
+          if (!current || body.review_token !== current.token) return conflict('stale_gift_review')
+          acknowledged.add(ledgerRows.find(row => !acknowledged.has(row.key)).key)
+        } else {
+          if (!allowReady || state.runner.phase !== 'running') return conflict('unexpected_write')
+          if (body.gift && !o.gift) {
+            if (receiptArrivesDuringGrant) { o.receipt_in_flight = true; receiptArrivesDuringGrant = false }
+            if (reviewOptions().gift_review_required) return conflict('gift_review_required')
+          }
+          Object.assign(o, {chat: body.chat, gift: body.gift})
+        }
       }
-      Object.assign(state.outputs, {chat: body.chat, gift: body.gift, revision: state.outputs.revision + 1})
-      return send(state.outputs)
+      o.revision += 1
+      return send(reviewOptions())
     }
     if (path === '/v1/watch/cli-models') return send({codex: [], agy: []})
     if (path === '/v1/watch/media') {
       if (route.request().method() === 'POST') {
+        if (failNextMediaSave) {
+          failNextMediaSave = false
+          return route.fulfill({status:503, json:{error:'media_storage_unavailable'}})
+        }
         Object.assign(media, route.request().postDataJSON())
         media.audio_ready = media.audio_mode === 'api' && Boolean(media.audio_api_model)
       }
@@ -92,6 +193,17 @@ try {
   await page.goto(origin + '/ui/')
   const navigate = label => page.locator('nav').getByRole('button', {name: label, exact: true}).click()
   const badge = label => page.locator('[aria-label="本机运行体检"]').getByText('听声：' + label)
+  const preflightPanel = page.locator('[aria-label="本机运行体检"]')
+  await preflightPanel.getByRole('alert').filter({hasText:'本机预检失败'}).waitFor()
+  preflightMode = 'partial'
+  await preflightPanel.getByRole('button', {name:'刷新预检'}).click()
+  await preflightPanel.getByRole('alert').filter({hasText:'部分预检失败：Codex'}).waitFor()
+  await preflightPanel.getByText('Codex：检测失败').waitFor()
+  await preflightPanel.getByText('反重力：可用').waitFor()
+  preflightMode = 'ok'
+  await preflightPanel.getByRole('button', {name:'刷新预检'}).click()
+  await preflightPanel.getByRole('alert').waitFor({state:'hidden'})
+  console.log('PASS full and partial preflight failure; refresh recovers and preserves unrelated probe results')
   await badge('已关闭').waitFor()
   for (const [mode, label] of [['api', '已配置'], ['local', '本地待配置'], ['off', '已关闭']]) {
     await navigate('模型与感知')
@@ -118,32 +230,160 @@ try {
   assert.equal(await giftSwitch.isDisabled(), true)
   assert.equal(await page.getByRole('button', {name: '预设发弹幕'}).count(), 0)
   assert.equal(await page.getByRole('button', {name: '预设送礼物'}).count(), 0)
+  // A configured ASR service is not consent to use it in preview.
+  Object.assign(media, {audio_mode: 'api', audio_ready: true})
+  await page.getByText(/仅预览不会向听声 API 发送音频。已配置 API 转写/).waitFor()
   await page.getByRole('button', {name: '仅预览'}).click()
   await page.getByText('已选择 · 本地预览', {exact: true}).waitFor()
   await page.getByAltText('本地直播预览画面').waitFor()
   assert.equal(await page.getByText('等待确认房间', {exact: true}).count(), 0)
   assert.equal(await chatSwitch.isDisabled(), true)
   assert.equal(await giftSwitch.isDisabled(), true)
-  assert.deepEqual(actions, [['/v1/watch/start', {source: 'page', room: 'https://live.bilibili.com/42/'}]])
+  assert.deepEqual(actions, [['/v1/watch/start', {source: 'page', room: 'https://live.bilibili.com/42/', allow_cloud_audio: false}]])
   allowReady = true
   await page.getByText('已选择', {exact: true}).waitFor()
   assert.equal(await page.getByAltText('本地直播预览画面').count(), 0)
   assert.equal(await chatSwitch.isDisabled(), true)
+  const noAudio = page.getByText('未授权听声 API，不发送音频', {exact: true})
+  await noAudio.waitFor()
+  await page.getByRole('button', {name: '允许外部接入'}).click()
+  await page.getByRole('button', {name: '撤销外部授权'}).waitFor()
+  await noAudio.waitFor()
+  assert.equal(actions.filter(([path]) => path === '/v1/watch/client').length, 0)
+  await page.getByRole('button', {name: '撤销外部授权'}).click()
+  const reset = page.getByRole('button', {name: '清除并新开会话'})
+  await reset.click()
+  await page.getByRole('alert').filter({hasText: '清除会话失败'}).waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/session/reset', {id: 'fake-session-1', kind: 'api'}])
+  assert.equal(await reset.isVisible(), true)
+  console.log('PASS local preview and external MCP do not imply cloud audio; reset 503 is visible')
   await page.getByRole('button', {name: '允许并启动 自定义 API'}).click()
   await page.getByText('自定义 API · 运行中').waitFor()
   assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 0)
+  ownerGiftBlocker = 'midnight_guard'
+  await page.getByText(/北京时间 23:59:45 至 23:59:59 暂停送礼/).waitFor()
+  ownerGiftBlocker = ''
+  const watchId = state.id
+  await page.getByRole('button', {name: '扫描礼物', exact: true}).click()
+  const flower = page.getByRole('button', {name: /合成花/})
+  await flower.waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/rescan', {id: watchId}])
+  assert.equal(await giftSwitch.getAttribute('aria-checked'), 'false')
+  const scanRevision = state.outputs.revision
+  await flower.click()
+  await page.getByRole('button', {name: /合成花/, pressed: true}).waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/gift-whitelist', {id: watchId, revision: scanRevision, names: ['合成花']}])
+  assert.equal(actions.some(([path]) => path === '/v1/watch/permissions'), false)
+
+  const chatRevision = state.outputs.revision
   await chatSwitch.click()
   await page.getByRole('switch', {name: '发弹幕', checked: true}).waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/permissions', {id: watchId, revision: chatRevision, chat: true, gift: false}])
+  const giftRevision = state.outputs.revision
   await giftSwitch.click()
   await page.getByRole('switch', {name: '送礼物', checked: true}).waitFor()
   assert.equal(await giftSwitch.getAttribute('aria-checked'), 'true')
   assert.ok((await giftSwitch.getAttribute('aria-describedby')).includes('watch-gift-scope'))
   assert.deepEqual(actions.at(-1), ['/v1/watch/permissions', {
-    id: 'fake-session-1', revision: 4, chat: true, gift: true,
+    id: watchId, revision: giftRevision, chat: true, gift: true,
   }])
+  await chatSwitch.click()
+  await page.getByRole('switch', {name: '发弹幕', checked: false}).waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/permissions/revoke', {id: watchId, chat: false}])
+  assert.equal(await giftSwitch.getAttribute('aria-checked'), 'true')
   await giftSwitch.click()
   await page.getByRole('switch', {name: '送礼物', checked: false}).waitFor()
-  await page.getByRole('button', {name: '停止观看', exact: true}).click()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/permissions/revoke', {id: watchId, gift: false}])
+  console.log('PASS scan/edit with gift off, revision-fenced grants and independent revokes after stale revision')
+
+  receiptArrivesDuringGrant = true
+  const staleGrantRevision = state.outputs.revision
+  await giftSwitch.click()
+  await page.getByText(/还有未决互动回执/).waitFor()
+  assert.deepEqual(actions.at(-1), ['/v1/watch/permissions', {id: watchId, revision: staleGrantRevision, chat: false, gift: true}])
+  assert.equal(await giftSwitch.isDisabled(), true)
+  const ack = page.getByRole('button', {name: '我已在 B 站核对这一笔'})
+  assert.equal(await ack.count(), 0)
+
+  // Model a new process/watch: no in-memory receipt history, just unresolved ledger rows.
+  const stopWatch = page.getByRole('button', {name: '停止观看', exact: true})
+  failNextWatchStop = true
+  await stopWatch.click()
+  await page.getByRole('alert').filter({hasText:'尚未确认旧的后台观看窗口已关闭'}).waitFor()
+  assert.equal(await launch.count(), 0, 'unconfirmed prior closure cannot be reported as an idle watcher')
+  await stopWatch.click()
+  await launch.waitFor()
+  console.log('PASS rejected ordinary stop explains that the old viewer must be closed before restart')
+  const orphan = {key: 'orphan', reference: 'ABCD01234567', day: '2026-12-18', name: '上次合成星', quantity: 2, unit: 3, total: 6, delivery: 'pending'}
+  const unknown = {key: 'unknown', reference: 'ABCD01234568', day: '2026-12-19', name: '上次合成花', quantity: 1, unit: 2, total: 2, delivery: 'unknown'}
+  const twin = {...unknown, key:'unknown-twin', reference:'ABCD01234569'}
+  ledgerRows.push(orphan, unknown, twin)
+  const unchangedLedger = structuredClone(ledgerRows)
+  ledgerUnavailable = true
+  Object.assign(state.outputs, {revision: 0, menu: [], all_menu: [], scanned: false, used: unknown.total,
+    gift_history: [], receipt_in_flight: false})
+  await launch.click()
+  await page.getByText('自定义 API · 运行中').waitFor()
+  const restartedId = state.id
+  assert.notEqual(restartedId, watchId)
+  await page.getByText(/暂时无法读取可核对的送礼记录/).waitFor()
+  assert.equal(await giftSwitch.isDisabled(), true)
+  assert.equal(await ack.count(), 0)
+  ledgerUnavailable = false
+  const review = page.locator('#watch-gift-review')
+  const shownOrphan = review.getByText(/账本日 2026-12-18.*上次合成星.*× 2.*单个 3 电池，合计 6 电池.*未收到最终回执/)
+  await shownOrphan.waitFor()
+  const reference = value => review.getByText('本地核对编号（非平台订单号）：' + value, {exact:true})
+  await reference(orphan.reference).waitFor()
+  assert.equal(await review.getByText(/上次合成花/).count(), 0)
+  assert.equal(await page.getByText(/本场送礼记录/).count(), 0)
+  await ack.waitFor()
+  assert.equal(await giftSwitch.isDisabled(), true)
+  const ackRequest = () => ['/v1/watch/gift-review/ack', {
+    id: restartedId, revision: state.outputs.revision, review_token: reviewOptions().review_receipt.token,
+  }]
+  const beforeRevisionConflict = ackRequest()
+  assert.equal((await review.textContent()).includes(beforeRevisionConflict[1].review_token), false)
+  staleAck = 'revision'
+  await ack.click()
+  await page.getByRole('alert').filter({hasText: '本次操作未生效'}).waitFor()
+  assert.deepEqual(actions.at(-1), beforeRevisionConflict)
+  assert.equal(await giftSwitch.isDisabled(), true)
+  const beforeTokenConflict = ackRequest()
+  staleAck = 'token'
+  await ack.click()
+  await page.getByRole('alert').filter({hasText: '待核对记录已更新，本次未确认'}).waitFor()
+  assert.deepEqual(actions.at(-1), beforeTokenConflict)
+  assert.equal(acknowledged.size, 0)
+  assert.equal(await giftSwitch.isDisabled(), true)
+  const freshOrphanAck = ackRequest()
+  await ack.click()
+  await review.getByText(/账本日 2026-12-19.*上次合成花.*× 1.*合计 2 电池.*结果不明/).waitFor()
+  assert.deepEqual(actions.at(-1), freshOrphanAck)
+  assert.equal(await shownOrphan.count(), 0)
+  assert.equal(await giftSwitch.isDisabled(), true)
+  await reference(unknown.reference).waitFor()
+  assert.equal(await reference(twin.reference).count(), 0)
+  const unknownAck = ackRequest()
+  await ack.click()
+  await reference(twin.reference).waitFor()
+  assert.deepEqual(actions.at(-1), unknownAck)
+  assert.equal(await reference(unknown.reference).count(), 0)
+  assert.equal(await giftSwitch.isDisabled(), true)
+  assert.equal(await giftSwitch.getAttribute('aria-checked'), 'false')
+  const twinAck = ackRequest()
+  await ack.click()
+  await ack.waitFor({state: 'hidden'})
+  assert.deepEqual(actions.at(-1), twinAck)
+  assert.equal(await giftSwitch.getAttribute('aria-checked'), 'false')
+  assert.equal(state.outputs.used, unknown.total)
+  assert.deepEqual(ledgerRows, unchangedLedger)
+  assert.deepEqual([...acknowledged], [orphan.key, unknown.key, twin.key])
+  console.log('PASS identical same-day receipts display distinct local references, progress separately and never re-arm the switch')
+  await giftSwitch.click() // separate explicit enable after both reviews
+  await page.getByRole('switch', {name: '送礼物', checked: true}).waitFor()
+  console.log('PASS active pending, unavailable ledger and post-restart receipts lock gifts; exact one-by-one ACK rejects stale revision and token without settling or re-arming')
+  await stopWatch.click()
   await launch.waitFor()
 
   allowReady = false
@@ -152,11 +392,14 @@ try {
   await page.getByText('等待指定房间的画面或弹幕…').waitFor()
   await page.getByRole('button', {name: '停止启动并结束观看'}).click()
   await launch.waitFor()
-  assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 3)
-  assert.equal(actions.filter(([path]) => path === '/v1/watch/client').length, 1)
-  assert.deepEqual(actions.at(-1), ['/v1/watch/stop', {id: 'fake-session-2'}])
+  assert.equal(actions.filter(([path]) => path === '/v1/watch/permissions').length, 4)
+  assert.equal(actions.filter(([path]) => path === '/v1/watch/client').length, 2)
+  assert.deepEqual(actions.at(-1), ['/v1/watch/stop', {id: 'fake-session-3'}])
   await page.getByRole('button', {name: '共享标签页', exact: true}).click()
   assert.equal(await giftSwitch.isDisabled(), true)
+  await checkSharedAudio(page, media, navigate, holdState, () => {failNextMediaSave = true})
+  await checkCatalogScope(page, origin, navigate)
+  await checkPersonaSwitch(page, origin, navigate)
   assert.deepEqual(errors, [])
   console.log('PASS direct interaction switches and launch cancellation (mock HTTP only)')
 } finally {

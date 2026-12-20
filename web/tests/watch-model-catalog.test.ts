@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { OperatorApi } from '../src/api.ts';
 import {
+  CatalogSession,
+  type CatalogView,
   OFFLINE_MODELS,
   catalogApiInput,
   catalogStorageKey,
@@ -87,6 +89,81 @@ test('bad shapes, broken upstreams and echoed test keys do not enter chooser lab
   assert.deepEqual(droppedLabel.models, [{ id: 'safe' }]);
   const failure = await readModelCatalog(new OperatorApi(token, async () => { throw Error('synthetic-typed-key'); }), 'api', typed);
   assert.deepEqual(failure, { status: 'unavailable', models: [], truncated: false });
+});
+
+
+test('tenant path case and the non-default port survive; raw endpoints and credentials never enter storage keys', () => {
+  const key = (url: string) => catalogStorageKey('api', catalogApiInput('openai_chat', url, 'synthetic-key', false));
+  const one = key(' HTTPS://CATALOG.INVALID:443/PrivateTenant/%2F ');
+  assert.equal(one, key('https://catalog.invalid/PrivateTenant/%2F'));
+  assert.notEqual(one, key('https://catalog.invalid/privatetenant/%2F'));
+  assert.notEqual(one, key('https://catalog.invalid/PrivateTenant/%2f'));
+  assert.notEqual(one, key('https://catalog.invalid:8443/PrivateTenant/%2F'));
+  assert.equal(key('http://CATALOG.INVALID:80/Path'), key('http://catalog.invalid/Path'));
+  assert.notEqual(key('not-yet-a-URL/Path'), key('not-yet-a-URL/path'));
+  assert.match(one, /^live-viewer-model-catalog:v2:api:openai_chat:[a-f0-9]{16}$/);
+  assert.doesNotMatch(one, /PrivateTenant|catalog\.invalid|synthetic-key/);
+});
+
+test('changing typed, cleared, or saved credentials aborts, drops previous lists and ignores late callbacks', async () => {
+  const base = 'https://catalog.invalid/PrivateTenant';
+  const input = (key = '', clear = false) => catalogApiInput('openai_chat', base, key, clear);
+  const legacy = 'live-viewer-model-catalog:api:openai_chat:' + base.toLowerCase();
+  const items = new Map<string, string>([[legacy, 'legacy-not-reused'], ['other-app', 'keep']]);
+  const storage: StorageLike = {
+    get length() { return items.size; }, key: i => [...items.keys()][i] ?? null,
+    getItem: k => items.get(k) ?? null, setItem: (k, v) => { items.set(k, v); },
+    removeItem: k => { items.delete(k); },
+  };
+  const seed = (id: string) => ({ status: 'ok' as const, models: [{id}], truncated: false });
+  saveCachedCatalog('api', input(), seed('previous-saved-model'), storage);
+  const calls: { signal?: AbortSignal; finish: (value: unknown) => void }[] = [];
+  // This synthetic transport deliberately ignores abort to exercise the completion fence.
+  const api = { post: <T>(_path: string, _body?: unknown, signal?: AbortSignal) =>
+    new Promise<T>(resolve => { calls.push({signal, finish: v => resolve(v as T)}); }) };
+  const session = new CatalogSession(storage);
+  const views: CatalogView[] = [];
+  const last = () => views.at(-1)!;
+  const bind = (key = '', clear = false, revision = 0) =>
+    session.bind(api, 'api', input(key, clear), revision, v => { views.push(v); });
+  bind();
+  assert.equal(items.has(legacy), false);
+  assert.equal(items.get('other-app'), 'keep');
+  assert.equal(last().models[0]?.id, 'previous-saved-model');
+  const a = session.refresh();
+  bind('synthetic-A');
+  assert.equal(calls[0]!.signal!.aborted, true);
+  assert.deepEqual(last().models, []);
+  const b = session.refresh();
+  bind('synthetic-B');
+  assert.equal(calls[1]!.signal!.aborted, true);
+  bind('synthetic-A'); // same draft as an old request, but not the same request
+  const c = session.refresh();
+  calls[2]!.finish(seed('current-draft-model')); await c;
+  calls[0]!.finish(seed('stale-saved')); calls[1]!.finish(seed('stale-A')); await Promise.all([a, b]);
+  assert.equal(last().models[0]?.id, 'current-draft-model');
+  assert.deepEqual([...items], [['other-app', 'keep']], 'draft credential and its models stay in memory only');
+  const prev = session.refresh();
+  bind('', true);
+  assert.equal(calls[3]!.signal!.aborted, true);
+  assert.deepEqual(last().models, []);
+  calls[3]!.finish(seed('late')); await prev;
+  const failed = session.refresh();
+  calls[4]!.finish({status:'auth_error', models:[], truncated:false}); await failed;
+  assert.deepEqual(last().models, [], 'an auth error must not resurrect a different account');
+  const cleared = session.refresh();
+  bind(); // clear_key -> saved credential
+  assert.equal(calls[5]!.signal!.aborted, true);
+  calls[5]!.finish(seed('anonymous-late')); await cleared;
+  const saved = session.refresh();
+  calls[6]!.finish(seed('new-saved-model')); await saved;
+  assert.equal(loadCachedCatalog('api', input(), storage)?.models[0]?.id, 'new-saved-model');
+  const old = session.refresh();
+  bind('', false, 1); // owner cleared a saved key while no draft was typed
+  assert.equal(calls[7]!.signal!.aborted, true);
+  calls[7]!.finish(seed('revoked-model')); await old;
+  assert.deepEqual(last().models, []);
+  assert.deepEqual([...items], [['other-app', 'keep']]);
 });
 
 test('switching Codex never carries a stale effort to a model that did not report it', () => {

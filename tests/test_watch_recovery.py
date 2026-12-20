@@ -14,10 +14,10 @@ from live_ai_viewer.server.http_api import create_desktop_app
 from live_ai_viewer.server.watch import Desktop, Watch
 
 
-def _page(w):
+def _page(w, mode="managed_cli"):
     w.ident, w.source, w.room = "fixture", "page", "42"
-    w.ingest({"status": "playing", "lines": ["旧内容"], "exactRoom": True})
-    w.authorize(True)
+    w.ingest({"status": "playing", "lines": ["旧内容"], "exactRoom": True, "resolvedRoomId": "42"})
+    w.authorize(True, mode=mode)
 
 
 def _api_settings(w):
@@ -37,12 +37,15 @@ async def test_reaped_owned_process_hands_off_only_its_bridge(tmp_path, monkeypa
                              port=8765, default_persona_text="hi")
     w = desktop.watch
     _page(w)
+    from live_ai_viewer.server.private_state import ensure_private_directory
     runtime = tmp_path / ".runtime"
-    runtime.mkdir(exist_ok=True)
+    ensure_private_directory(runtime)
+    ensure_private_directory(runtime / "data")
     (runtime / "watch-bridge.json").write_text(json.dumps({"port": 8765, "token": desktop.agent}))
     deploy = tmp_path / ".deployment"
     deploy.mkdir(exist_ok=True)
-    (deploy / "agy-companion-settings.json").write_text("{}")
+    (deploy / "agy-companion-settings.json").write_text('{"permissions":{}}', encoding="utf-8")
+    (deploy / "watch-mcp.py").write_text("# synthetic mapped bridge", encoding="utf-8")
     bridge_path = Path(__file__).resolve().parents[1] / ".deployment/watch-mcp.py"
     http_client = httpx.AsyncClient
     def bridge_for(env):
@@ -138,10 +141,10 @@ async def test_reaped_owned_process_hands_off_only_its_bridge(tmp_path, monkeypa
             assert len(runs) == 1 and (await runs[0].call("watch"))["error"]
             w.ingest({"status": "playing", "exactRoom": False, "lines": ["不对的房间"]})
             await asyncio.sleep(0)
-            w.ingest({"status": "playing", "exactRoom": True})
+            w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room})
             await asyncio.sleep(0)
             assert len(runs) == 1 and not w.ready()
-            w.ingest({"status": "playing", "exactRoom": True, "lines": ["恢复后的新内容"]})
+            w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["恢复后的新内容"]})
         await asyncio.wait_for(second_read.wait(), 3)
         assert w.runner.phase == "running" and views[1]["updated"] and "turn" in views[1]
         if outage:
@@ -163,7 +166,7 @@ async def test_reaped_owned_process_hands_off_only_its_bridge(tmp_path, monkeypa
 @pytest.mark.asyncio
 async def test_existing_external_lease_is_not_cleared_to_start_managed_cli(tmp_path, monkeypatch):
     w = Watch(tmp_path)
-    _page(w)
+    _page(w, "external")
     w.check("external")
     invoked = asyncio.Event()
 
@@ -173,17 +176,13 @@ async def test_existing_external_lease_is_not_cleared_to_start_managed_cli(tmp_p
 
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
     monkeypatch.setattr(HiddenClient, "run", run)
-    w.runner.launch("codex", w)
-    task = w.runner.task
-    await asyncio.sleep(0)
-    assert w.runner.phase == "waiting"
-    assert not invoked.is_set() and w.client == "external" and w.external_lease_delay() > 89
-    w.check("external")
-    assert w.external_lease_delay() > 89
-    w.last_read = time.monotonic() - 91
-    w.signal()
-    await asyncio.wait_for(task, 1)
-    assert invoked.is_set()
+    for age in (0, 91):
+        w.last_read = time.monotonic() - age
+        with pytest.raises(RuntimeError):
+            w.runner.launch("codex", w)
+        assert w.runner.task is None and not invoked.is_set()
+        assert w.auth_mode == "external" and w.client == "external"
+        w.check("external")
 
 
 @pytest.mark.asyncio
@@ -226,13 +225,13 @@ async def test_cli_not_relaunched_after_terminal_change_during_recovery(tmp_path
             w.authorize(False)
         elif ending == "changed_room":
             w.room = "99"
-            w.ingest({"status": "playing", "exactRoom": True, "lines": ["外部房间"]})
+            w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["外部房间"]})
         elif ending == "changed_model":
             w.media.update({"codex_model": "gpt-5.4-mini"})
             w.signal()
         elif ending == "offline_then_playing":
             w.ingest({"status": "offline"})
-            w.ingest({"status": "playing", "exactRoom": True, "lines": ["新的一场"]})
+            w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["新的一场"]})
         elif ending != "timeout":
             w.ingest({"status": ending})
         await asyncio.wait_for(task, 1)
@@ -246,7 +245,7 @@ async def test_cli_not_relaunched_after_terminal_change_during_recovery(tmp_path
 
 
 def _stall(w, monkeypatch):
-    _page(w)
+    _page(w, "managed_api")
     _api_settings(w)
     w.outputs.chat = w.outputs.gift = True
     http_client = httpx.AsyncClient
@@ -286,10 +285,10 @@ async def test_api_waits_for_fresh_verified_turn_then_resumes_without_rearming(t
         w.ingest({"status": "playing", "exactRoom": False, "lines": ["不对的房间"]})
         await asyncio.sleep(0)
         assert not inputs
-        w.ingest({"status": "playing", "exactRoom": True})  # identity alone is not new input
+        w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room})  # identity alone is not new input
         await asyncio.sleep(0)
         assert not inputs and not w.ready()
-        w.ingest({"status": "playing", "exactRoom": True, "lines": ["恢复后的新内容"]})
+        w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["恢复后的新内容"]})
         await asyncio.wait_for(called.wait(), 1)
         assert len(inputs) == 1 and "恢复后的新内容" in inputs[0]
         assert "旧内容" not in inputs[0] and "不对的房间" not in inputs[0]
@@ -318,10 +317,10 @@ async def test_api_stall_terminal_conditions_and_timeout_do_not_call_model(tmp_p
         w.authorize(False)
     elif ending == "changed_room":
         w.room = "99"
-        w.ingest({"status": "playing", "exactRoom": True, "lines": ["另一间"]})
+        w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["另一间"]})
     elif ending == "offline_then_playing":
         w.ingest({"status": "offline"})
-        w.ingest({"status": "playing", "exactRoom": True, "lines": ["新的一场"]})
+        w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["新的一场"]})
     elif ending != "timeout":
         w.ingest({"status": ending})
     await asyncio.wait_for(task, 1)
@@ -332,7 +331,7 @@ async def test_api_stall_terminal_conditions_and_timeout_do_not_call_model(tmp_p
 @pytest.mark.parametrize("outcome", ["valid", "invalid", "incomplete", "stopped"])
 async def test_api_reports_running_only_after_a_valid_model_decision(tmp_path, monkeypatch, outcome):
     w = Watch(tmp_path)
-    _page(w)
+    _page(w, "managed_api")
     _api_settings(w)
     requested, send_response, completed, local_reply = (asyncio.Event() for _ in range(4))
 
@@ -417,7 +416,7 @@ async def test_runner_never_reports_running_when_capture_is_not_ready(tmp_path, 
         assert not w.owner_messages_available()
 
         # Restoring fresh verified input restores running; stalling downgrades runner.phase itself.
-        w.ingest({"status": "playing", "exactRoom": True, "lines": ["恢复正常"]})
+        w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": w.room, "lines": ["恢复正常"]})
         assert w.snapshot()["runner"]["phase"] == "running"
         w.ingest({"status": "stalled"})
         assert w.runner.phase == "waiting"

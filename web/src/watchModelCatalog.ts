@@ -33,6 +33,8 @@ const safeEffort = (value: unknown): value is string => typeof value === 'string
   && !/\s/.test(value);
 
 export interface StorageLike {
+  readonly length?: number;
+  key?(index: number): string | null;
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
@@ -44,8 +46,24 @@ export function catalogStorageKey(
 ): string {
   if (source !== 'api') return `live-viewer-model-catalog:${source}`;
   const provider = input?.provider ?? 'openai_chat';
-  const base = (input?.base_url ?? '').trim().toLowerCase();
-  return `live-viewer-model-catalog:api:${provider}:${base}`;
+  const raw = (input?.base_url ?? '').trim();
+  let endpoint = raw;
+  // Normalize the authority, never the tenant route (even escaped bytes are case-sensitive).
+  const parts = /^([a-z][a-z\d+.-]*:\/\/[^/?#]*)([\s\S]*)$/i.exec(raw);
+  if (parts) {
+    try {
+      const authority = new URL(parts[1]!);
+      if (['http:', 'https:'].includes(authority.protocol) && !authority.username && !authority.password) {
+        endpoint = authority.origin + parts[2];
+      }
+    } catch { /* Keep malformed drafts distinct without putting them in storage. */ }
+  }
+  // FNV-1a is an opaque namespace, not encryption or a credential identifier.
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(endpoint)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  }
+  return `live-viewer-model-catalog:v2:api:${provider}:${hash.toString(16).padStart(16, '0')}`;
 }
 
 function defaultStorage(): StorageLike | null {
@@ -122,6 +140,13 @@ export function loadCachedCatalog(
   }
 }
 
+export function forgetCachedCatalog(
+  source: CatalogSource, input?: Pick<CatalogApiInput, 'provider' | 'base_url'>,
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  try { storage?.removeItem(catalogStorageKey(source, input)); } catch { /* Storage is optional. */ }
+}
+
 export function saveCachedCatalog(
   source: CatalogSource,
   input: Pick<CatalogApiInput, 'provider' | 'base_url'> | undefined,
@@ -142,6 +167,81 @@ export function saveCachedCatalog(
     }
   } catch {
     // Ignore storage quota or private browsing errors.
+  }
+}
+
+export type CatalogView =
+  | (CatalogResult & { cached?: boolean; sessionOnly?: boolean })
+  | { status: 'idle' | 'loading'; models: CatalogModel[]; truncated: false; cached?: boolean };
+export const IDLE_CATALOG: CatalogView = { status: 'idle', models: [], truncated: false };
+
+type CatalogAccess = Pick<OperatorApi, 'post'>;
+type CatalogBinding = {
+  api: CatalogAccess; source: CatalogSource; input?: CatalogApiInput; revision: number;
+  draftCredential: boolean; last: CatalogResult | null; show: (view: CatalogView) => void;
+};
+
+// The key and its revision exist only in this picker. Never persist a credential fingerprint.
+export class CatalogSession {
+  private binding?: CatalogBinding;
+  private current?: AbortController;
+  private storage: StorageLike | null;
+  private retiredLegacyKeys = false;
+
+  constructor(storage = defaultStorage()) { this.storage = storage; }
+
+  cancel(): void {
+    this.current?.abort();
+    this.current = undefined;
+  }
+
+  bind(api: CatalogAccess, source: CatalogSource, input: CatalogApiInput | undefined, revision: number,
+    show: (view: CatalogView) => void): void {
+    this.cancel();
+    const prev = this.binding;
+    const changed = source === 'api' && prev?.source === 'api' && (prev.input?.api_key !== input?.api_key
+      || prev.input?.clear_key !== input?.clear_key || prev.revision !== revision || prev.api !== api);
+    const draftCredential = source === 'api' && Boolean(input?.api_key || input?.clear_key);
+
+    if (source === 'api' && !this.retiredLegacyKeys) {
+      // Old versions embedded the raw URL in the key. Discard only our old namespace,
+      // never inspect its values or copy them into a case-sensitive tenant cache.
+      const storage = this.storage;
+      try {
+        for (let i = (storage?.length ?? 0) - 1; i >= 0; i--) {
+          const key = storage?.key?.(i);
+          if (key?.startsWith('live-viewer-model-catalog:api:')) storage?.removeItem(key);
+        }
+      } catch { /* Storage is optional. */ }
+      this.retiredLegacyKeys = true;
+    }
+    if (changed) forgetCachedCatalog(source, input, this.storage);
+    const last = changed || draftCredential ? null : loadCachedCatalog(source, input, this.storage);
+    this.binding = { api, source, input, revision, draftCredential, last, show };
+    show(last ? { ...last, cached: true } : IDLE_CATALOG);
+  }
+
+  async refresh(): Promise<void> {
+    const scope = this.binding;
+    if (!scope) return;
+    this.cancel();
+    const request = new AbortController();
+    this.current = request;
+    const { api, source, input, show } = scope;
+    show({ status: 'loading', models: scope.last?.models ?? [], truncated: false });
+    const result = await readModelCatalog(api, source, input, request.signal);
+    // Transports and already queued callbacks can settle after abort (even A -> B -> A).
+    if (request.signal.aborted || this.current !== request || this.binding !== scope) return;
+    this.current = undefined;
+    if (result.status === 'ok' || result.status === 'empty') {
+      scope.last = result.status === 'ok' ? result : null;
+      if (!scope.draftCredential) saveCachedCatalog(source, input, result, this.storage);
+      show({ ...result, cached: false, sessionOnly: scope.draftCredential });
+    } else {
+      // Only this credential's last result may be shown; never reload an old account on error.
+      show({ ...result, models: scope.last?.models ?? [], truncated: scope.last?.truncated ?? false,
+        cached: Boolean(scope.last) });
+    }
   }
 }
 

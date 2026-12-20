@@ -70,7 +70,7 @@ async def test_custom_openai_path(base, expected):
     request(base="https://user@two.invalid"), request(base="https://two.invalid/path?other=1"),
     request(base="http://external.invalid", api_key=KEY),
     request(clear_key=True, api_key="other"), request(api_key=17), request(extra_flag=True),
-    request(base_url_typo=None), request(base="\nhttps://one.invalid"),
+    request(base_url_typo=None), request(base="\nhttps://one.invalid"), request(allow_proxy_fake_ip=True),
 ])
 async def test_no_key_reuse_or_request_on_invalid_destination(data):
     seen = []
@@ -204,25 +204,82 @@ async def test_no_private_dns_targets_or_second_resolution(monkeypatch):
     monkeypatch.setattr(loop, "getaddrinfo", only_public)
     assert (await run(resolver=catalog._resolve_destination, calls=seen))["status"] == "ok"
     assert calls == [("one.invalid", 443)] and seen[0].url.host == "9.9.9.9"
-    # Desktop TUN proxies (Clash/Mihomo/sing-box) map domains to RFC 2544 Fake-IP 198.18.0.0/15.
-    calls.clear()
-    seen.clear()
-    async def proxy_fake_ip(name, port, **kwargs):
-        calls.append((name, port))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allow", "addresses", "accepted"), [
+    (False, ["198.18.3.147"], False),
+    (True, ["198.18.3.147", "198.19.255.254"], True),
+    (False, ["::ffff:198.19.1.2"], False),
+    (True, ["::ffff:198.19.1.2"], True),
+    (False, ["9.9.9.9", "198.18.3.147"], False),
+    (True, ["9.9.9.9", "198.18.3.147"], False),
+    (True, ["::ffff:198.18.3.147", "2606:4700:4700::1111"], False),
+    (True, ["198.18.3.147", "::ffff:127.0.0.1"], False),
+    (True, ["198.18.3.147", "169.254.169.254"], False),
+    (True, ["224.0.0.1"], False),
+    (True, ["2002:0909:0909::"], False),
+    (True, [], False),
+])
+async def test_pure_fake_ip_requires_saved_opt_in_and_mixed_answers_never_connect(
+        monkeypatch, allow, addresses, accepted):
+    dns, sent = [], []
+
+    async def lookup(name, port, **kwargs):
+        dns.append((name, port))
+        return [(socket.AF_INET6 if ":" in addr else socket.AF_INET, socket.SOCK_STREAM, 0, "",
+                 (addr, port)) for addr in addresses]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    # Use the production resolver against synthetic DNS, and a memory-only transport.
+    out = await run(saved=replace(SAVED, allow_proxy_fake_ip=allow), resolver=None, calls=sent)
+    assert dns == [("one.invalid", 443)]
+    if not accepted:
+        assert out == catalog.result("unsupported") and not sent
+    else:
+        assert out["status"] == "ok" and len(sent) == 1
+        assert sent[0].url.scheme == "https"
+        assert sent[0].headers["host"] == sent[0].extensions["sni_hostname"] == "one.invalid"
+        if ":" not in addresses[0]:
+            assert sent[0].url.host == addresses[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["198.18.3.147.", "0xc6120393", "3323069331", "198.18.915"])
+async def test_noncanonical_numeric_literal_is_not_an_opt_in_domain(monkeypatch, host):
+    async def lookup(_name, port, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("198.18.3.147", port))]
-    monkeypatch.setattr(loop, "getaddrinfo", proxy_fake_ip)
-    assert (await run(resolver=catalog._resolve_destination, calls=seen))["status"] == "ok"
-    assert calls == [("one.invalid", 443)] and seen[0].url.host == "198.18.3.147"
-    assert seen[0].headers["host"] == "one.invalid" and seen[0].extensions["sni_hostname"] == "one.invalid"
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    seen = []
+    out = await run(request(base=f"https://{host}/v1", api_key=KEY),
+                    saved=replace(SAVED, allow_proxy_fake_ip=True), resolver=None, calls=seen)
+    assert out == catalog.result("unsupported") and not seen
+
+
+def test_proxy_setting_is_strict_owner_setting_and_survives_reload(tmp_path):
+    from live_ai_viewer.server.private_state import create_private_directory
+    from live_ai_viewer.server.watch_media import MediaSettingsStore
+
+    create_private_directory(tmp_path / ".runtime")
+    create_private_directory(tmp_path / ".runtime" / "data")
+    store = MediaSettingsStore(tmp_path)
+    assert store.get().public_dict()["allow_proxy_fake_ip"] is False
+    for invalid in (1, "true", None):
+        with pytest.raises(ValueError):
+            store.update({"allow_proxy_fake_ip": invalid})
+    assert store.update({"allow_proxy_fake_ip": True}).allow_proxy_fake_ip is True
+    assert MediaSettingsStore(tmp_path).get().public_dict()["allow_proxy_fake_ip"] is True
+    assert store.update({"allow_proxy_fake_ip": False}).allow_proxy_fake_ip is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ip", ["169.254.169.254", "0.0.0.0", "[::]", "127.0.0.2", "192.168.10.10",
-                                "224.0.0.1", "198.18.3.147", "[::ffff:169.254.169.254]"])
+                                "224.0.0.1", "198.18.3.147", "[::ffff:198.19.3.147]",
+                                "[::ffff:169.254.169.254]"])
 async def test_reserved_hosts_do_not_get_a_request(ip):
     seen = []
     out = await run(request(base=f"https://{ip}/v1", api_key="k"),
-                    resolver=catalog._resolve_destination, calls=seen)
+                    saved=replace(SAVED, allow_proxy_fake_ip=True), resolver=None, calls=seen)
     assert out == catalog.result("unsupported") and seen == []
 
 
@@ -288,7 +345,9 @@ async def test_owner_endpoints_do_not_start_live_viewer_or_accept_agent_or_url_q
 
 
 @pytest.mark.asyncio
-async def test_busy_and_stale_setting_during_single_read_only_query(tmp_path, monkeypatch):
+@pytest.mark.parametrize("changed", [{"llm_api_base_url": "https://new.invalid/v1"},
+                                      {"allow_proxy_fake_ip": True}])
+async def test_busy_and_stale_setting_during_single_read_only_query(tmp_path, monkeypatch, changed):
     from live_ai_viewer.server import watch as module
     from live_ai_viewer.server.http_api import create_desktop_app
     from live_ai_viewer.server.watch import Desktop
@@ -310,7 +369,7 @@ async def test_busy_and_stale_setting_during_single_read_only_query(tmp_path, mo
         task = asyncio.create_task(client.post(path, json=request()))
         await asyncio.wait_for(ready.wait(), 1)
         assert (await client.post(path, json=request())).json() == catalog.result("busy")
-        desktop.watch.media.update({"llm_api_base_url":"https://new.invalid/v1"})
+        desktop.watch.media.update(changed)
         release.set()
         assert (await task).json() == catalog.result("config_incomplete")
         assert (await client.post(path, json=request())).json()["status"] == "ok"

@@ -10,7 +10,11 @@ import time
 from pathlib import Path
 
 from .hidden_client import HiddenClient
-from .private_state import PrivateStateError, assert_private_state_path
+from .private_state import (
+    ensure_private_directory,
+    require_private_artifact,
+    write_private_file_atomic,
+)
 from .watch_api_runner import (
     RECOVERABLE_PAGE_STATES,
     ApiMemoryStore,
@@ -107,89 +111,92 @@ _AGY_REQUIRED_DENY = (
 )
 
 
-def _prepare_agy_settings(root: Path, base_settings: Path) -> Path:
-    """Build a hardened agy settings file allowing live_companion + single-frame read_file only."""
+def agy_frame_path(root: Path) -> Path:
+    """A pure path convention; constructing a Watch must not touch disk."""
+    return Path(root) / ".runtime" / "agy-frame" / ".live-frame.jpg"
+
+
+def ensure_agy_frame_directory(root: Path) -> Path:
+    """Provision only our private runtime branch, never change the workspace ACL."""
+    frame = agy_frame_path(root)
+    ensure_private_directory(frame.parent.parent)
+    ensure_private_directory(frame.parent)
+    try:
+        frame.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        require_private_artifact(frame, directory=False)
+    return frame.parent
+
+
+def _agy_read_denies(root: Path, frame: Path) -> list[str]:
+    # Never open files/follow symlinks in a protected sibling. Where a protected
+    # ancestor also contains the one allowed image, deny its siblings one level
+    # at a time. Keep fixed sensitive names denied even when absent at launch.
+    root, frame = root.absolute(), frame.absolute()
+    home = Path.home().absolute()
+    runtime = root / ".runtime"
+    pending = [
+        home, root,
+        *(home / name for name in (".ssh", ".codex", ".gemini", ".antigravity", ".aws",
+                                   ".azure", ".gnupg", ".config", "AppData", "Documents", "Desktop")),
+        *(root / name for name in (".git", ".deployment", "src", "configs", "tests", "web", "陪看助手")),
+        runtime / "data", runtime / "edge-watch", runtime / "watch-bridge.json",
+    ]
+    if os.name == "nt":
+        pending.extend(map(Path, ("C:/Windows", "C:/Program Files", "C:/Program Files (x86)", "C:/ProgramData")))
+    seen: set[Path] = set()
+    deny: list[str] = []
+    while pending:
+        path = pending.pop()
+        if path == frame or path in seen:
+            continue
+        seen.add(path)
+        if len(seen) > 16384:
+            raise ValueError("read policy exceeds allowed size")
+        if frame.is_relative_to(path):
+            branch = path / frame.relative_to(path).parts[0]
+            # The provider matches directories recursively: a deny on the
+            # ancestor itself would also deny the only permitted frame.
+            for sibling in path.iterdir():
+                if sibling != branch:
+                    if len(pending) > 16384:
+                        raise ValueError("read policy exceeds allowed size")
+                    pending.append(sibling)
+            pending.append(branch)
+        else:
+            deny.append(f"read_file({path.as_posix()})")
+    return sorted(deny)
+
+
+def _prepare_agy_settings(root: Path, base_settings: Path) -> Path | None:
+    """Issue an exact read grant; an incomplete or unwritable policy is not a usable policy."""
     try:
         payload = json.loads(base_settings.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            return base_settings
-    except (OSError, ValueError, UnicodeDecodeError):
-        return base_settings
-
-    frame_path = (Path(root) / "陪看助手" / ".live-frame.jpg").resolve()
-    frame_norm = str(frame_path).replace("\\", "/")
-    raw_perms = payload.get("permissions")
-    perms = dict(raw_perms) if isinstance(raw_perms, dict) else {}
-    allow = [rule for rule in (perms.get("allow") or []) if isinstance(rule, str)]
-    legacy_tools = payload.get("tools")
-    if isinstance(legacy_tools, dict):
-        for rule in legacy_tools.get("allowed") or []:
-            if isinstance(rule, str) and rule not in allow:
-                allow.append(rule)
-    for rule in (*_AGY_REQUIRED_ALLOW, f"read_file({frame_norm})"):
-        if rule not in allow:
-            allow.append(rule)
-
-    deny = [rule for rule in (perms.get("deny") or []) if isinstance(rule, str)]
-    for rule in _AGY_REQUIRED_DENY:
-        if rule not in deny:
-            deny.append(rule)
-
-    protected_dirs = [
-        Path(root) / ".runtime",
-        Path(root) / ".deployment",
-        Path(root) / "src",
-        Path(root) / "configs",
-        Path(root) / "web",
-        Path(root) / "tests",
-        Path(root) / "陪看助手" / ".agents",
-        Path(root) / "陪看助手" / ".codex",
-        Path.home(),
-        Path.home() / ".gemini",
-        Path.home() / ".codex",
-        Path.home() / ".ssh",
-        Path.home() / "AppData",
-        Path("C:/Windows"),
-        Path("C:/Program Files"),
-        Path("C:/Program Files (x86)"),
-        Path("C:/ProgramData"),
-    ]
-    for candidate in protected_dirs:
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            resolved = candidate
-        if frame_path.is_relative_to(resolved):
-            continue
-        norm_dir = str(resolved).replace("\\", "/")
-        rule = f"read_file({norm_dir})"
-        if rule not in deny:
-            deny.append(rule)
-
-    perms["allow"] = allow
-    perms["deny"] = deny
-    out_dir = Path(root) / ".runtime" / "data"
-    if not out_dir.is_dir():
-        return base_settings
-    try:
-        assert_private_state_path(out_dir, directory=True)
-    except (PrivateStateError, OSError, ValueError):
-        return base_settings
-
-    out_path = out_dir / "agy-companion-settings.json"
-    try:
-        if out_path.exists():
-            assert_private_state_path(out_path, directory=False)
-        # Emit only valid agy --settings keys; legacy top-level keys like
-        # "tools" cause agy.exe to exit immediately with code 1.
-        out_path.write_text(
-            json.dumps({"permissions": perms}, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        assert_private_state_path(out_path, directory=False)
+        if not isinstance(payload, dict) or not isinstance(perms := payload.get("permissions"), dict):
+            return None
+        extra_denies = perms.get("deny", [])
+        if not isinstance(extra_denies, list) or not all(isinstance(r, str) and r for r in extra_denies):
+            return None
+        frame_dir = ensure_agy_frame_directory(root)
+        frame = agy_frame_path(root).absolute()
+        literal = frame.as_posix()
+        if not literal.isprintable() or any(ch in literal for ch in "*?[](){}"):
+            return None  # don't turn an unrepresentable literal into a path pattern
+        out_dir = frame_dir.parent / "data"
+        ensure_private_directory(out_dir)
+        # No inherited allow/ask/defaults, including deprecated tools.allowed.
+        policy = {
+            "allow": [*_AGY_REQUIRED_ALLOW, f"read_file({literal})"],
+            "deny": list(dict.fromkeys([*_AGY_REQUIRED_DENY, *extra_denies, *_agy_read_denies(root, frame)])),
+        }
+        out_path = out_dir / "agy-companion-settings.json"
+        data = (json.dumps({"permissions": policy}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        write_private_file_atomic(out_path, data)
         return out_path
-    except (PrivateStateError, OSError, ValueError):
-        return base_settings
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def sync_workspace_mcp_configs(root: Path) -> list[str]:
@@ -206,6 +213,7 @@ def sync_workspace_mcp_configs(root: Path) -> list[str]:
         if any(path.resolve() != path.absolute() or (path.exists() and path.stat().st_nlink > 1)
                for path in targets):
             return []
+        ensure_agy_frame_directory(root_path)
         agents_dir = workspace / ".agents"
         agents_dir.mkdir(parents=True, exist_ok=True)
         mcp_json = {
@@ -231,7 +239,7 @@ def sync_workspace_mcp_configs(root: Path) -> list[str]:
         ]
         (codex_dir / "config.toml").write_text("\n".join(toml_lines) + "\n", encoding="utf-8")
         return [path.relative_to(root_path).as_posix() for path in targets]
-    except (OSError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):
         return []
 
 
@@ -256,14 +264,21 @@ def installed_cli(kind):
     import winreg
     packages = (r"Software\Classes\Local Settings\Software\Microsoft\Windows"
                 r"\CurrentVersion\AppModel\Repository\Packages")
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, packages) as keys:
-        for i in range(winreg.QueryInfoKey(keys)[0]):
-            name = winreg.EnumKey(keys, i)
-            if not re.fullmatch(r"OpenAI\.Codex_[\d.]+_\w+__2p2nqsd0c76g0", name, re.I):
-                continue
-            path = Path(os.environ["ProgramFiles"]) / "WindowsApps" / name / "app/resources/codex.exe"
-            if path.is_file():
-                return str(path)
+    program_files = os.environ.get("ProgramFiles")
+    if not program_files:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, packages) as keys:
+            for i in range(winreg.QueryInfoKey(keys)[0]):
+                name = winreg.EnumKey(keys, i)
+                if not re.fullmatch(r"OpenAI\.Codex_[\d.]+_\w+__2p2nqsd0c76g0", name, re.I):
+                    continue
+                path = Path(program_files) / "WindowsApps" / name / "app/resources/codex.exe"
+                if path.is_file():
+                    return str(path)
+    except OSError:
+        # Not installed, registry access denied, or removed during enumeration.
+        return None
     return None
 
 
@@ -406,6 +421,7 @@ class Companion:
         self.task = self.process = None
         self.bridge_generation = ""
         self._cli_scope = None
+        self._cli_stream_end_count: int | None = None
         self._cli_config = None
         self._resume_attempt = False
         self._api_entered = False
@@ -430,7 +446,9 @@ class Companion:
             self.detail = "直播输入暂时中断，等待恢复后再继续陪看…"
 
     def launch(self, kind, watch):
-        if self.task or kind not in ("codex", "agy", "api"):
+        if (self.task or kind not in ("codex", "agy", "api")
+                or watch.auth_mode != ("managed_api" if kind == "api" else "managed_cli")
+                or (watch.source == "page" and not watch.history_scope())):
             raise RuntimeError
         self.resumed = False
         self._managed_start_scope = watch.prepare_managed_client()
@@ -444,6 +462,7 @@ class Companion:
                if not k.upper().startswith(("LIVE_AI_VIEWER_", "BILIBILI_"))}
         self.kind, self.phase, self.detail = kind, "starting", "正在连接本机客户端…"
         self._cli_scope = self._source_scope(watch)
+        self._cli_stream_end_count = watch.stream_end_count
         self._cli_config = self._model_config(watch.media.get())
         self.process = HiddenClient(self.root / "陪看助手", env)
         self.task = asyncio.create_task(self._run(watch))
@@ -580,14 +599,6 @@ class Companion:
                 until_signal = deadline - time.monotonic()
                 if until_signal <= 0:
                     return "done", "直播输入未恢复，本轮陪看结束。"
-            elif (delay := watch.external_lease_delay()) > 0:
-                # An external or markerless host is not proven ours and keeps
-                # its full lease, even while an owned process is restarting.
-                if not watch.ready():
-                    return "done", "本轮已结束。"
-                self.phase, self.detail = "waiting", "等待上个观察客户端的租约到期，再继续陪看…"
-                until_signal = min(delay, 2.0)
-                deadline = None
             elif not first_launch and not watch.ready():
                 return "done", "本轮已结束。"
             else:
@@ -617,10 +628,12 @@ class Companion:
             else f"已新开会话{hint}，持续陪看中。"
         )
 
-    async def _run_managed_cli(self, argv, *, on_line, hide):
+    async def _run_managed_cli(self, argv, *, watch, on_line, hide):
         # Per *owned process*, not a persistent workspace setting or CLI argument.
         # HiddenClient.run returns after reaping the process and closing its
         # Windows job. No replacement can attach before this finally.
+        if watch.stream_end_count != self._cli_stream_end_count:
+            raise PermissionError
         process = self.process
         self.bridge_generation = secrets.token_urlsafe(24)
         process.env[MANAGED_BRIDGE_ENV] = self.bridge_generation
@@ -631,6 +644,8 @@ class Companion:
             self.bridge_generation = ""
 
     async def _run(self, watch):
+        scope = session_id = ""
+        kind = self.kind
         phase = "error"
         detail = "未能启动客户端，请检查安装路径和登录状态。"
         try:
@@ -644,30 +659,32 @@ class Companion:
                 detail = "未找到对应的 CLI，请安装并登录后重开工作台。"
                 return
             bridge = self.root / ".deployment/watch-mcp.py"
-            sync_workspace_mcp_configs(self.root)
             settings_path = self.root / ".deployment/agy-companion-settings.json"
-            effective_settings = settings_path
-            if self.kind == "agy":
-                detail = "无法连接反重力的 MCP 配置，请检查客户端登录和工具权限。"
-                if not settings_path.is_file():
-                    detail = "缺少反重力陪看权限配置文件。"
+            effective_settings = None
+            if kind == "agy":
+                detail = "无法验证反重力私有单帧目录或最小权限配置，未启动客户端。"
+                effective_settings = _prepare_agy_settings(self.root, settings_path)
+                if effective_settings is None:
                     return
+            synced = sync_workspace_mcp_configs(self.root)
+            if kind == "agy":
+                if not synced:
+                    detail = "无法安全更新反重力工作区 MCP 配置，未启动客户端。"
+                    return
+                detail = "无法连接反重力的 MCP 配置，请检查客户端登录和工具权限。"
                 if not await self._ensure_agy_mcp(exe, bridge):
                     return
-                effective_settings = _prepare_agy_settings(self.root, settings_path)
 
             scope = watch.history_scope()
-            session_id = self.sessions.get(self.kind, scope) if scope else ""
-            seen_ids: set[str] = set()
+            if scope:
+                # Remove any reusable pointer DURABLY before a process can see
+                # an owner note. Only an untainted, finished run may restore it.
+                session_id = self.sessions.take_for_run(kind, scope)
 
             def on_line(raw: bytes) -> None:
                 nonlocal session_id
-                sid = extract_session_id(self.kind, raw)
-                if sid and sid not in seen_ids:
-                    seen_ids.add(sid)
+                if sid := extract_session_id(kind, raw):
                     session_id = sid
-                    if scope:
-                        self.sessions.set(self.kind, scope, sid)
 
             def build_args(session_id: str, ms) -> list[str]:
                 prompt = build_prompt(
@@ -702,8 +719,11 @@ class Companion:
                 first_launch = False
                 if not scope:
                     scope = watch.history_scope()
-                    if scope and not session_id:
-                        session_id = self.sessions.get(self.kind, scope)
+                    if scope:
+                        # A provisional page run must not become resumable
+                        # history of a formal room after proof arrives.
+                        session_id = ("" if watch.owner_inbox.delivered_to_cli
+                                      else self.sessions.take_for_run(kind, scope))
                 ms = watch.media.get()
                 saved_id = session_id
                 self._resume_attempt = bool(saved_id)
@@ -713,10 +733,18 @@ class Companion:
                     if saved_id
                     else "正在启动客户端，等待其读到当前直播输入…"
                 )
+                if kind == "agy":
+                    # MCP setup and recovery waits may outlive the previously
+                    # checked policy. Mint a fresh private file for THIS process.
+                    effective_settings = _prepare_agy_settings(self.root, settings_path)
+                    if effective_settings is None:
+                        detail = "无法验证反重力私有单帧目录或最小权限配置，未启动客户端。"
+                        return
                 read_before = watch.last_read
                 t0 = time.monotonic()
                 code, _ = await self._run_managed_cli(
                     build_args(saved_id, ms),
+                    watch=watch,
                     on_line=on_line,
                     hide=ms.hide_cli,
                 )
@@ -730,8 +758,6 @@ class Companion:
                     # conversation or launch a replacement until verified input.
                     continue
                 if saved_id and code and watch.last_read == read_before:
-                    if scope:
-                        self.sessions.clear(scope, self.kind)
                     session_id = ""
                     continue
                 if code:
@@ -754,10 +780,18 @@ class Companion:
                 await asyncio.sleep(2.0)
         except TimeoutError:
             detail = "客户端超时，已停止本轮陪看。"
+        except OSError:
+            detail = "无法安全读取或保存本地会话记录，已停止陪看。"
         except Exception:
             # CLI errors may contain tokens or live content. Only return fixed messages.
             pass
         finally:
+            if scope and session_id and not watch.owner_inbox.delivered_to_cli:
+                try:
+                    self.sessions.set(kind, scope, session_id)
+                except OSError:
+                    phase, detail = "error", "无法安全保存本地会话记录，本次会话不再复用。"
+            self._cli_stream_end_count = None
             stopped = self.phase == "stopping"
             self.process = self.task = None
             if stopped:

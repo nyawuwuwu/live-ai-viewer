@@ -18,7 +18,7 @@ interface WatchMcpInfo {
   bridge_ready: boolean;
   watch_active: boolean;
   watch_ready: boolean;
-  allowed: boolean;
+  auth_mode: "" | "managed_cli" | "managed_api" | "external";
   external_connected: boolean;
   runner_active: boolean;
   agent_age: number | null;
@@ -89,6 +89,8 @@ export default function WatchMcpIntegrations({
     };
   }, [loadInfo]);
 
+  const externalGranted = info?.auth_mode === "external";
+  const managedGranted = info?.auth_mode === "managed_cli" || info?.auth_mode === "managed_api";
   const hasValidWatch = Boolean(info?.watch_id && info.watch_active);
   const canRevokeOnly = Boolean(info && (!info.bridge_ready || !info.watch_ready));
   let disableReason = "";
@@ -96,9 +98,9 @@ export default function WatchMcpIntegrations({
     disableReason = "正在等待 MCP 状态加载。";
   } else if (!hasValidWatch) {
     disableReason = "请先在「直播陪看」开始观看，再允许外部客户端读取。";
-  } else if (info.runner_active) {
+  } else if (managedGranted || info.runner_active) {
     disableReason = "内置陪看正在运行。切换前请先在「直播陪看」停止当前客户端。";
-  } else if (canRevokeOnly && !info.allowed) {
+  } else if (canRevokeOnly && !externalGranted) {
     disableReason = !info.bridge_ready ? "本机桥接未就绪，请重新启动工作台。" : "等直播画面或弹幕就绪后即可允许陪看。";
   }
   const accessDisabled = busy || Boolean(error) || disableReason.length > 0;
@@ -108,8 +110,8 @@ export default function WatchMcpIntegrations({
     setBusy(true);
     setNotice("");
     try {
-      await api.post("/v1/watch/access", { id: info.watch_id, allow: !info.allowed });
-      setNotice(info.allowed ? "已撤销外部访问授权。" : "已允许外部 MCP 访问当前陪看。");
+      await api.post("/v1/watch/access", { id: info.watch_id, allow: !externalGranted });
+      setNotice(externalGranted ? "已撤销外部访问授权。" : "已允许外部 MCP 访问当前陪看。");
       await loadInfo();
     } catch {
       setNotice("授权未更新，请检查观看状态后重试。");
@@ -196,14 +198,14 @@ export default function WatchMcpIntegrations({
           <div>
             <small>外部客户端最近读取</small>
             <strong>
-              {info?.external_connected
+              {externalGranted && info?.external_connected
                 ? `${info.agent_age ?? 0} 秒前`
                 : "未连接"}
             </strong>
           </div>
           <div>
             <small>访问授权</small>
-            <strong>{info?.runner_active ? "内置客户端使用中" : info?.allowed ? "已允许" : "未允许"}</strong>
+            <strong>{managedGranted ? "内置客户端使用中 · 未授权外部" : externalGranted ? "已允许外部 MCP" : "未允许外部 MCP"}</strong>
           </div>
         </div>
 
@@ -217,7 +219,7 @@ export default function WatchMcpIntegrations({
             disabled={accessDisabled}
             onClick={() => void handleToggleAccess()}
           >
-            {info?.allowed && !info.runner_active ? "撤销授权" : "允许外部 MCP 客户端陪看"}
+            {externalGranted ? "撤销授权" : "允许外部 MCP 客户端陪看"}
           </button>
           <button
             type="button"

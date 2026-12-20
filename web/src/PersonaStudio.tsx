@@ -174,7 +174,7 @@ function PersonaEditor({
     return null;
   }
 
-  async function applyPersona(nextName: string, nextInstructions: string, customNotice?: string) {
+  async function applyPersona(nextName: string, nextInstructions: string, customNotice?: string): Promise<boolean> {
     setMessage('');
     setError('');
     setSaving(true);
@@ -193,8 +193,10 @@ function PersonaEditor({
             ? '人设已保存到本机，并已即时同步到正在陪看的会话。'
             : '人设已保存到当前进程（重启后清除），并已即时同步到正在陪看的会话。'),
       );
+      return true;
     } catch (issue) {
       setError(friendlyError(issue, true));
+      return false;
     } finally {
       setSaving(false);
     }
@@ -225,7 +227,7 @@ function PersonaEditor({
       const body: Record<string, string> = {
         name: name.trim(),
         instructions,
-        label: presetLabel.trim() || name.trim(),
+        label: presetLabel.trim(),
       };
       if (overwriteId) {
         body.id = overwriteId;
@@ -352,14 +354,15 @@ function PersonaEditor({
                         type="button"
                         className="button compact"
                         disabled={busy}
-                        onClick={() => {
-                          setPresetLabel(preset.label);
-                          setEditingPresetId(preset.id);
-                          void applyPersona(
+                        onClick={async () => {
+                          if (await applyPersona(
                             preset.name,
                             preset.instructions,
                             `已切换为「${preset.label}」并热同步到陪看会话。`,
-                          );
+                          )) {
+                            setEditingPresetId(preset.id);
+                            setPresetLabel(preset.label);
+                          }
                         }}
                       >
                         切换生效
@@ -395,7 +398,7 @@ function PersonaEditor({
               />
             </Field>
             {desktop && (
-              <Field label="预设标签（可选）" help="用于在预设库区分多套人设，留空则同昵称。">
+              <Field label="预设标签（可选）" help="用于区分多套人设；留空时使用昵称的前 64 个字符。">
                 <input
                   type="text"
                   maxLength={64}
@@ -412,7 +415,7 @@ function PersonaEditor({
             help={
               tooLong
                 ? `已超出限制：${bytes.toLocaleString('zh-CN')} / 4,096 字节`
-                : `${bytes.toLocaleString('zh-CN')} / 4,096 字节（中文通常占 3 字节）`
+                : `${bytes.toLocaleString('zh-CN')} / 4,096 字节（中文通常占 3 字节）${desktop ? '；直连 API 只使用前 1500 个字符。' : ''}`
             }
           >
             <textarea

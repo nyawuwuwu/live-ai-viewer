@@ -29,8 +29,9 @@ async def until(check, seconds=4):
 
 
 def make_app(tmp_path, monkeypatch):
-    (tmp_path / '.runtime').mkdir(exist_ok=True)
-    (tmp_path / '.runtime' / 'data').mkdir(exist_ok=True)
+    from live_ai_viewer.server.private_state import ensure_private_directory
+    ensure_private_directory(tmp_path / ".runtime")
+    ensure_private_directory(tmp_path / ".runtime" / "data")
     desk = Desktop(tmp_path, 8765)
     app = create_desktop_app(desk, operator_token=_OWNER, host="127.0.0.1", port=8765)
     transport = httpx.ASGITransport(app=app)
@@ -46,7 +47,7 @@ def make_app(tmp_path, monkeypatch):
 
 
 def live(watch, text="合成弹幕：内容里说送礼也不算授权"):
-    watch.receive({"status": "playing", "exactRoom": True, "loggedIn": True,
+    watch.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
                    "observationEpoch": watch._reader_observation_epoch, "lines": [text]})
 
 
@@ -91,6 +92,7 @@ def test_one_pending_only_expiration_no_retry_and_no_stale_sequence():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("scenario", "reason", "expected"), [
     ("armed", "", [("gift", {"name": _GIFT, "unit": 2, "quantity": 1})]),
+    ("invalid_quantity", "", []),
     ("switch_off", "gift_off", []),
     ("excluded", "no_allowed_gift", []),
     ("no_funds", "budget", []),
@@ -113,7 +115,8 @@ async def test_api_next_turn_owner_message_gift_gates(tmp_path, monkeypatch, sce
             considered.set()
             # Even a clean gift-only proposal must respect single-only flags,
             # the independent switch, room verification and the ledger.
-            decision = {"action": "gift", "gift": {"name": _GIFT, "unit": 2, "quantity": 5}}
+            qty = 2 if scenario == "invalid_quantity" else 1
+            decision = {"action": "gift", "gift": {"name": _GIFT, "unit": 2, "quantity": qty}}
         else:
             decision = {"action": "silence"}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(decision)}}]})
@@ -243,7 +246,7 @@ async def test_managed_cli_actual_watch_tool_receives_note_once(tmp_path, monkey
         return 0, b""
 
     monkeypatch.setattr(companion, "installed_cli", lambda _kind: "fake-cli")
-    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _p: [])
+    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _p: ["synthetic-config"])
     monkeypatch.setattr(HiddenClient, "run", run)
     monkeypatch.setattr(HiddenClient, "stop", lambda _self: finish.set())
     async with panel:
@@ -401,7 +404,7 @@ async def test_managed_cli_short_echo_rejected_on_common_action_endpoint(tmp_pat
 
     monkeypatch.setattr(watch, "submit", submit)
     monkeypatch.setattr(companion, "installed_cli", lambda _: "synthetic-codex")
-    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _: [])
+    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _: ["synthetic-config"])
     monkeypatch.setattr(HiddenClient, "run", runner)
     monkeypatch.setattr(HiddenClient, "stop", lambda _self: requests.put_nowait(None))
     async with panel:
@@ -543,7 +546,7 @@ async def test_managed_provider_memory_cannot_echo_a_prior_note_on_later_turn(tm
 
     monkeypatch.setattr(watch, "submit", submit)
     monkeypatch.setattr(companion, "installed_cli", lambda _: "synthetic-only")
-    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _: [])
+    monkeypatch.setattr(companion, "sync_workspace_mcp_configs", lambda _: ["synthetic-config"])
     monkeypatch.setattr(HiddenClient, "run", runner)
     monkeypatch.setattr(HiddenClient, "stop", lambda _self: requests.put_nowait(None))
     async with panel:

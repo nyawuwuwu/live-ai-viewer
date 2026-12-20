@@ -9,424 +9,445 @@ const toastErrorRe = /不足|充值|失败|登录|频繁|上限|禁言|敏感|�
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 async function hasErrorToast(target) {
-  const texts = await target.locator(toastErrors).allInnerTexts().catch(() => [])
-  return texts.some(t => toastErrorRe.test(t || ''))
+  const texts = await target.locator(toastErrors).allInnerTexts()
+  return texts.some(t => toastErrorRe.test(t || '')) ||
+    (await target.locator('.link-toast.error:visible,.live-toast.error:visible').count()) > 0
 }
 
-async function readPreTiles(target, targetUrl, proof = null) {
-  return target.evaluate(({rawGiftTiles, targetUrl, proof}) => {
-    if (location.href !== targetUrl || !/^https:\/\/live\.bilibili\.com\/(?:blanc\/)?\d+\/?(?:[?#]|$)/.test(targetUrl)) return []
-    if (proof) {
-      try {
-        const numericId = x => /^[1-9]\d{0,18}$/.test(x ?? '')
-        const claim = (w) => {
-          const ids = new Set(), shorts = new Set()
-          const addRoom = v => { const s = String(v ?? ''); if (numericId(s)) ids.add(s) }
-          const addShort = (v, ref) => { const s = String(v ?? ''); if (numericId(s) && s !== String(ref ?? '')) shorts.add(s) }
-          const m = w.__NEPTUNE_IS_MY_WAIFU__
-          for (const row of [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]) {
-            addRoom(row?.room_id); addShort(row?.short_id, row?.room_id)
-          }
-          if (w.BilibiliLive && typeof w.BilibiliLive === 'object') {
-            addRoom(w.BilibiliLive.ROOMID); addShort(w.BilibiliLive.SHORT_ROOMID, w.BilibiliLive.ROOMID)
-          }
-          if (w.__STORE__?.baseInfoRoom && typeof w.__STORE__.baseInfoRoom === 'object') {
-            addRoom(w.__STORE__.baseInfoRoom.roomID)
-          }
-          if (ids.size > 1 || shorts.size > 1) return { conflict: true }
-          if (!ids.size) return { missing: true }
-          return { room: [...ids][0], short: [...shorts][0] || '' }
-        }
-        const topPath = /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(proof.topUrl || '')?.[1] || ''
-        if (!topPath || window.top.location.href !== proof.topUrl) return []
-        const host = claim(window.top), source = claim(window)
-        if (!source.room || source.room !== proof.roomId) return []
-        const matchesSource = id => Boolean(id) && (id === source.room || (Boolean(source.short) && id === source.short))
-        if (!matchesSource(proof.target) || !matchesSource(topPath)) return []
-        if (proof.activityShell) {
-          const isAct = Boolean(window.top.__BILIACT_ENV__ || window.top.__BILIACT_PAGEINFO__ || window.top.__initialState)
-          const childPath = /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(location.href)?.[1] || ''
-          if (window === window.top || !host.missing || !isAct || !matchesSource(childPath) ||
-              !window.frameElement || window.frameElement.tagName !== 'IFRAME') return []
-        } else if (!host.room || host.room !== proof.roomId ||
-            (proof.target !== host.room && proof.target !== host.short) ||
-            (host.short && source.short && host.short !== source.short)) return []
-      } catch { return [] }
-    }
-    const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
-    const parseBattery = (raw) => {
-      const m = String(raw || '').trim().match(/^([1-9]\d{0,7}(?:\.\d{1,4})?)\s*(万)?\s*电池$/)
-      if (!m) return null
-      const scaled = Number(m[1]) * (m[2] ? 10000 : 1)
-      const rounded = Math.round(scaled)
-      if (!Number.isFinite(scaled) || Math.abs(scaled - rounded) > 1e-6 ||
-          !Number.isSafeInteger(rounded) || rounded <= 0 || rounded >= 100000000) return null
-      return rounded
-    }
-    const extractUnit = (root) => {
-      const panelPrices = [...root.querySelectorAll('.panel-price,.gift-price')].filter(visible)
-      if (panelPrices.length) {
-        const prices = panelPrices.map(el => parseBattery(el.innerText))
-        return prices[0] && prices.every(price => price === prices[0]) ? prices[0] : null
-      }
-      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7}(?:\.\d{1,4})?\s*万?\s*电池)/g)]
-        .map(m => parseBattery(m[1]))
-        .filter(n => n !== null)
-      if (!matches.length) return null
-      const uniqueUnits = [...new Set(matches)]
-      return uniqueUnits.length === 1 ? uniqueUnits[0] : null
-    }
-    return [...document.querySelectorAll(rawGiftTiles)].filter(visible).slice(0, 24).map(tile => {
-      const cls = String(tile.className || '')
-      const giftId = cls.match(/\bgift-id-(\d+)\b/)?.[1] || ''
-      const title = [...tile.querySelectorAll('.gift-label,.gift-name,.gift-title,[data-gift-name]')].filter(visible)[0]
-      const name = (title?.innerText || title?.dataset?.giftName || '').trim()
-      const unit = extractUnit(tile)
-      return { giftId, name, unit }
-    })
-  }, {rawGiftTiles, targetUrl, proof})
-}
+const challenges = [
+  '[role=dialog]', '.bl-dialog', '.pay-panel', '.recharge-panel', '.visitor-hint', '.unlogin-popover',
+  '.geetest_panel', '.geetest_popup_box', '.geetest_captcha', '.geetest_boxShow', '.geetest_popup_ghost',
+  '[class*="bili-verify"]', '.bili-captcha', 'iframe[src*="captcha"]', 'iframe[src*="geetest"]',
+  '.login-panel-popover', '.passport-login-container', '.bili-mini-login-wrapper', '.bili-mini-content-wp',
+  '[class*="login-modal"]', 'iframe[src*="passport.bilibili.com"]',
+].join(',')
+const profiles = 'header a.header-entry-avatar[href],.bili-header a.header-entry-avatar[href],#bili-header-container a.header-entry-avatar[href]'
+const blockedControl = ':disabled,[disabled],[readonly],[inert],.disabled,[aria-disabled=true i],[aria-readonly=true i]'
+const domOptions = { rawGiftTiles, cards, senderPanelSel, chatAreas, challenges, profiles, blockedControl }
 
-async function quote(target, expected, commit, targetUrl, tileIndex = -1, proof = null, proofOnly = false, preTile = null) {
-  return target.evaluate(({cards, rawGiftTiles, senderPanelSel, expected, commit, targetUrl, tileIndex, proof, proofOnly, preTile}) => {
-    if (location.href !== targetUrl || !/^https:\/\/live\.bilibili\.com\/(?:blanc\/)?\d+\/?(?:[?#]|$)/.test(targetUrl)) return null
-    // Count a click only after checking the actual control's document and
-    // parent in the same browser callback as the price/commit operation.
-    if (proof) {
-      try {
-        const numericId = x => /^[1-9]\d{0,18}$/.test(x ?? '')
-        const claim = (w) => {
-          const ids = new Set(), shorts = new Set()
-          const addRoom = v => { const s = String(v ?? ''); if (numericId(s)) ids.add(s) }
-          const addShort = (v, ref) => { const s = String(v ?? ''); if (numericId(s) && s !== String(ref ?? '')) shorts.add(s) }
-          const m = w.__NEPTUNE_IS_MY_WAIFU__
-          for (const row of [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]) {
-            addRoom(row?.room_id); addShort(row?.short_id, row?.room_id)
-          }
-          if (w.BilibiliLive && typeof w.BilibiliLive === 'object') {
-            addRoom(w.BilibiliLive.ROOMID); addShort(w.BilibiliLive.SHORT_ROOMID, w.BilibiliLive.ROOMID)
-          }
-          if (w.__STORE__?.baseInfoRoom && typeof w.__STORE__.baseInfoRoom === 'object') {
-            addRoom(w.__STORE__.baseInfoRoom.roomID)
-          }
-          if (ids.size > 1 || shorts.size > 1) return { conflict: true }
-          if (!ids.size) return { missing: true }
-          return { room: [...ids][0], short: [...shorts][0] || '' }
+// One serializable browser function: pre-hover read, quote and commit use the very
+// same DOM evidence and price parser. Nothing is injected into a page global.
+function inspectOutput({ op, rawGiftTiles, cards, senderPanelSel, chatAreas, challenges, profiles, blockedControl,
+  targetUrl, proof, binding, tileIndex = -1, preTile, expected, button: chatButton, mode, commit = false }) {
+  if (location.href !== targetUrl || !/^https:\/\/live\.bilibili\.com\/(?:blanc\/)?[1-9]\d{0,18}\/?(?:[?#]|$)/.test(targetUrl)) return null
+  if (proof) {
+    try {
+      const numericId = x => /^[1-9]\d{0,18}$/.test(x ?? '')
+      const claim = (w) => {
+        const ids = new Set(), shorts = new Set()
+        const addRoom = v => { const s = String(v ?? ''); if (numericId(s)) ids.add(s) }
+        const addShort = (v, ref) => { const s = String(v ?? ''); if (numericId(s) && s !== String(ref ?? '')) shorts.add(s) }
+        const m = w.__NEPTUNE_IS_MY_WAIFU__
+        for (const row of [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]) {
+          addRoom(row?.room_id); addShort(row?.short_id, row?.room_id)
         }
-        const topPath = /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(proof.topUrl || '')?.[1] || ''
-        if (!topPath || window.top.location.href !== proof.topUrl) return null
-        const host = claim(window.top), source = claim(window)
-        if (!source.room || source.room !== proof.roomId) return null
-        const matchesSource = id => Boolean(id) && (id === source.room || (Boolean(source.short) && id === source.short))
-        if (!matchesSource(proof.target) || !matchesSource(topPath)) return null
-        if (proof.activityShell) {
-          const isAct = Boolean(window.top.__BILIACT_ENV__ || window.top.__BILIACT_PAGEINFO__ || window.top.__initialState)
-          const childPath = /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(location.href)?.[1] || ''
-          if (window === window.top || !host.missing || !isAct || !matchesSource(childPath) ||
-              !window.frameElement || window.frameElement.tagName !== 'IFRAME') return null
-        } else if (!host.room || host.room !== proof.roomId ||
-            (proof.target !== host.room && proof.target !== host.short) ||
-            (host.short && source.short && host.short !== source.short)) return null
-      } catch { return null }
-    }
-    if (proofOnly) return true
-    const visible = el => !!el && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
-    const parseBattery = (raw) => {
-      const m = String(raw || '').trim().match(/^([1-9]\d{0,7}(?:\.\d{1,4})?)\s*(万)?\s*电池$/)
-      if (!m) return null
-      const scaled = Number(m[1]) * (m[2] ? 10000 : 1)
-      const rounded = Math.round(scaled)
-      if (!Number.isFinite(scaled) || Math.abs(scaled - rounded) > 1e-6 ||
-          !Number.isSafeInteger(rounded) || rounded <= 0 || rounded >= 100000000) return null
-      return rounded
-    }
-    const extractUnit = (root) => {
-      const panelPrices = [...root.querySelectorAll('.panel-price,.gift-price')].filter(visible)
-      if (panelPrices.length) {
-        const prices = panelPrices.map(el => parseBattery(el.innerText))
-        return prices[0] && prices.every(price => price === prices[0]) ? prices[0] : null
+        if (w.BilibiliLive && typeof w.BilibiliLive === 'object') {
+          addRoom(w.BilibiliLive.ROOMID); addShort(w.BilibiliLive.SHORT_ROOMID, w.BilibiliLive.ROOMID)
+        }
+        if (w.__STORE__?.baseInfoRoom && typeof w.__STORE__.baseInfoRoom === 'object') {
+          addRoom(w.__STORE__.baseInfoRoom.roomID)
+        }
+        if (ids.size > 1 || shorts.size > 1) return { conflict: true }
+        if (!ids.size) return { missing: true }
+        return { room: [...ids][0], short: [...shorts][0] || '' }
       }
-      const matches = [...(root.innerText || '').matchAll(/(?:^|[^\d.,])([1-9]\d{0,7}(?:\.\d{1,4})?\s*万?\s*电池)/g)]
-        .map(m => parseBattery(m[1]))
-        .filter(n => n !== null)
-      if (!matches.length) return null
-      const uniqueUnits = [...new Set(matches)]
-      return uniqueUnits.length === 1 ? uniqueUnits[0] : null
-    }
-    const verifyAndClick = (name, unit, qtyInputs, buttons) => {
-      if (!name || name.length > 32 || /[\r\n]/.test(name)) return null
-      if (!Number.isSafeInteger(unit) || unit <= 0) return null
-      if (qtyInputs.length > 1 || buttons.length !== 1) return null
-      const supportsQty = qtyInputs.length === 1
-      if (!expected) return { name, unit, supportsQty }
-      if (name !== expected.name || unit !== expected.unit) return null
-      if (supportsQty) {
-        if (qtyInputs[0].value !== String(expected.quantity)) return null
-      } else if (expected.quantity !== 1) {
-        return null
+      const topPath = /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(proof.topUrl || '')?.[1] || ''
+      if (!topPath || window.top.location.href !== proof.topUrl) return null
+      const host = claim(window.top), source = claim(window)
+      if (!source.room || source.room !== proof.roomId) return null
+      const matchesSource = id => Boolean(id) && (id === source.room || (Boolean(source.short) && id === source.short))
+      if (!matchesSource(proof.target) || !matchesSource(topPath)) return null
+      if (proof.activityShell) {
+        const isAct = Boolean(window.top.__BILIACT_ENV__ || window.top.__BILIACT_PAGEINFO__ || window.top.__initialState)
+        const childPath = /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(location.href)?.[1] || ''
+        if (window === window.top || !host.missing || !isAct || !matchesSource(childPath) ||
+            !window.frameElement || window.frameElement.tagName !== 'IFRAME') return null
+      } else if (!host.room || host.room !== proof.roomId ||
+          (proof.target !== host.room && proof.target !== host.short) ||
+          (host.short && source.short && host.short !== source.short)) return null
+    } catch { return null }
+  }
+
+  const visible = el => !!el && !!el.getClientRects().length &&
+    el.ownerDocument.defaultView.getComputedStyle(el).visibility === 'visible'
+  const onScreen = el => {
+    const r = el.getBoundingClientRect(), view = el.ownerDocument.defaultView
+    return r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 &&
+      r.left < view.innerWidth && r.top < view.innerHeight &&
+      el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+  }
+  const docs = window === window.top ? [document] : [document, window.top.document]
+  const enabled = el => visible(el) && el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+    !el.disabled && !el.readOnly && !el.closest(blockedControl)
+  const onTop = el => {
+    const r = el.getBoundingClientRect()
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+    return hit && el.contains(hit)
+  }
+  if (op === 'proof') return true
+  if (op === 'bind' || op === 'ready' || op === 'chat' || binding || expected) {
+    if (docs.some(doc => [...doc.querySelectorAll(challenges)].some(visible))) return null
+    const editors = [...document.querySelectorAll('textarea')].filter(el => el.closest(chatAreas) && onScreen(el))
+    if (editors.length !== 1 || !enabled(editors[0])) return null
+    const accounts = new Set()
+    for (const doc of docs) {
+      for (const link of [...doc.querySelectorAll(profiles)].filter(onScreen)) {
+        const u = new URL(link.href)
+        const id = u.pathname.match(/^\/([1-9]\d*)\/?$/)?.[1]
+        if (u.origin === 'https://space.bilibili.com' && id) accounts.add(id)
       }
+    }
+    if (accounts.size !== 1) return null
+    const account = [...accounts][0]
+    // This object never leaves the renderer; the caller retains an opaque JSHandle.
+    if (op === 'bind') return { doc: document, topDoc: docs.at(-1), account }
+    if (!binding || document !== binding.doc || docs.at(-1) !== binding.topDoc || account !== binding.account) return null
+    if (op === 'ready') return true
+    if (op === 'chat') {
+      const editor = editors[0]
+      if (!chatButton?.isConnected || chatButton.ownerDocument !== document ||
+          ![...document.querySelectorAll(chatAreas)].some(area => area.contains(editor) && area.contains(chatButton)) ||
+          !enabled(chatButton) || !onTop(chatButton) || editor.value !== expected.text ||
+          Date.now() >= expected.deadline) return null
+      const text = chatButton.innerText.trim()
+      const aria = chatButton.getAttribute('aria-label')?.trim()
+      if ((text !== '发送' && !(chatButton.classList.contains('send-btn-wrapper') && text === '')) ||
+          (aria && aria !== '发送')) return null
+      chatButton.click()
+      return true
+    }
+  }
+  const giftOwner = cards + ',.gift-item,.gift-sender-panel'
+  const owned = (root, sel) => [...root.querySelectorAll(sel)].filter(el => visible(el) && el.closest(giftOwner) === root)
+  const nameSel = '.gift-label,.gift-name,.gift-title,[data-gift-name],.gift-info .name,.gift-info-name,.gift-detail-name'
+  const totalSel = '.gift-total,.panel-total,.total-price,.gift-total-price,.gift-total-batteries,[data-gift-total]'
+  const unitSel = '.panel-price,.gift-price,.unit-price,.gift-unit-price'
+  const unique = xs => xs.length && xs[0] && xs.every(x => x === xs[0]) ? xs[0] : null
+  function identity(root, panel = false) {
+    const names = owned(root, nameSel + (panel ? ',.panel-title' : '')).flatMap(el =>
+      [el.innerText.trim(), el.getAttribute('data-gift-name')?.trim()].filter(Boolean))
+    if (root.hasAttribute('data-gift-name')) names.push(root.getAttribute('data-gift-name').trim())
+    const ids = [...root.classList].filter(c => c.startsWith('gift-id-')).map(c => c.slice(8))
+    if (root.hasAttribute('data-gift-id')) ids.push(root.getAttribute('data-gift-id'))
+    const name = unique(names) || '', giftId = unique(ids) || ''
+    return { name, giftId, invalid: Boolean((names.length && !name) ||
+      (ids.length && (!giftId || !/^[1-9]\d{0,18}$/.test(giftId)))) }
+  }
+  function parseBattery(raw) {
+    const text = String(raw ?? '').trim()
+    if (text.length > 48) return null
+    const m = /^(0|[1-9]\d{0,7})(?:\.(\d+))?\s*(万)?\s*电池$/.exec(text)
+    if (!m) return null
+    const places = m[3] ? 4 : 0
+    const fraction = (m[2] || '').replace(/0+$/, '')
+    if (fraction.length > places) return null
+    const value = Number(m[1] + fraction.padEnd(places, '0'))
+    return Number.isSafeInteger(value) && value > 0 && value < 100000000 ? value : null
+  }
+  function extractUnit(root) {
+    // Only declared prices, direct price-bearing text/leaf lines and leaf lines
+    // in the nearest info section qualify. Never parse an entire card, wallet,
+    // preset, description or sibling panel as a number.
+    const values = owned(root, unitSel).filter(el => !el.closest(totalSel)).map(el => el.innerText)
+    const parents = [root, ...owned(root, ':scope > .info,:scope > .gift-info,:scope > .price-info')]
+    const skip = [unitSel, totalSel, nameSel, 'button,[role=button],a,input,.gift-description,.gift-desc,.gift-wallet,.recharge-btn'].join(',')
+    for (const parent of parents) for (const node of parent.childNodes) {
+      let raw
+      if (node.nodeType === Node.TEXT_NODE) raw = node.textContent
+      else if (node.nodeType === Node.ELEMENT_NODE && !node.childElementCount &&
+          node.matches('span,p,div') && visible(node) && !node.matches(skip)) raw = node.innerText
+      if (raw && raw.includes('电池') && !/^(?:总价|合计|总计|总额)/.test(raw.trim())) values.push(raw.trim().replace(/^单价\s*[:：]?\s*/, ''))
+    }
+    const unit = values.length <= 32 ? unique(values.map(parseBattery)) : null
+    return { unit, invalid: values.length > 0 && unit === null }
+  }
+  const visibleTiles = [...document.querySelectorAll(rawGiftTiles)].filter(visible)
+  if (op === 'tiles') return visibleTiles.slice(0, 24).map(tile => {
+    const {giftId, name, invalid} = identity(tile)
+    const price = extractUnit(tile)
+    return { giftId, name, unit: price.unit, invalid: invalid || price.invalid }
+  })
+  if (op !== 'gift' || preTile?.invalid) return null
+
+  const sendControls = 'button,[role=button],.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,.gift-send,.send-button,.user-click-send-area,.custom-feed-button'
+  const interactive = sendControls + ',a[href],[onclick],[tabindex],[data-quantity],[data-count],.preset-btn,.preset-button'
+  const qtySel = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio])'
+  function validButton(button, root, label) {
+    if (!enabled(button)) return false
+    const exact = (el, requireText) => {
+      const text = (el.innerText || '').trim()
+      if (requireText && !label.test(text)) return false
+      const labels = ['aria-label', 'title'].filter(attr => el.hasAttribute(attr)).map(attr => el.getAttribute(attr).trim())
+      if (el.hasAttribute('aria-labelledby')) {
+        const ids = el.getAttribute('aria-labelledby').trim().split(/\s+/)
+        const parts = ids.map(id => el.ownerDocument.getElementById(id)?.textContent.trim())
+        if (!parts.length || parts.some(p => !p)) return false
+        labels.push(parts.join(' '))
+      }
+      return labels.every(s => label.test(s))
+    }
+    if (!exact(button, true)) return false
+    const outerControl = root.closest(interactive)
+    if (outerControl && !exact(outerControl, true)) return false
+    for (let node = button.parentElement; node && node !== root; node = node.parentElement) {
+      if (node.matches(interactive) && !exact(node, true)) return false
+      // Unmarked wrappers inside the tile footer are not controls, but an
+      // enclosing preset/payment label still contradicts the selected child.
+      if (!node.matches('.bottom-btn-section') && node.closest('.bottom-btn-section') &&
+          /(充值|支付|购买|\d+\s*个)/.test((node.innerText || '').replace(/(?:投喂|赠送|送出)1个/g, ''))) return false
+    }
+    return [...button.querySelectorAll(interactive + ',[aria-label],[aria-labelledby],[title]')]
+      .filter(visible).every(el => exact(el, el.matches(interactive)))
+  }
+  function controlCountMatches(button, requested) {
+    const owner = button.closest(giftOwner)
+    if (!owner) return false
+    // Check the selected control, any embedded quantity metadata, and its
+    // interaction ancestors. Do not discard candidates based on count: that
+    // could turn an ambiguous pair of send controls into an apparent single.
+    const evidence = [...button.querySelectorAll('[data-quantity],[data-count]')]
+    for (let el = button; el; el = el.parentElement) {
+      evidence.push(el)
+      if (el === owner) break
+    }
+    const outerControl = owner.parentElement?.closest(interactive)
+    if (outerControl) evidence.push(outerControl)
+    let count = requested
+    for (const el of evidence) for (const attr of ['data-quantity', 'data-count']) {
+      if (!el.hasAttribute(attr)) continue
+      const raw = el.getAttribute(attr).trim()
+      const value = Number(raw)
+      if (!/^[1-9]\d{0,15}$/.test(raw) || !Number.isSafeInteger(value) ||
+          (count !== undefined && count !== value)) return false
+      count = value
+    }
+    return true
+  }
+  function verifyAndClick(route, name, unit, qty, buttons, supportsQty = qty.length === 1) {
+    if ((mode && mode !== route) || !name || name.length > 32 || /[\r\n]/.test(name) ||
+        !Number.isSafeInteger(unit) || unit <= 0 || qty.length > 1 || buttons.length !== 1 ||
+        qty.some(el => !enabled(el)) || !controlCountMatches(buttons[0], qty.length ? expected?.quantity : 1)) return null
+    if (expected) {
+      if (name !== expected.name || unit !== expected.unit ||
+          (qty.length ? qty[0].value !== String(expected.quantity) : expected.quantity !== 1)) return null
       const button = buttons[0]
-      if (button.matches(':disabled,[disabled],.disabled,[aria-disabled=true]')) return null
-      const rect = button.getBoundingClientRect()
-      const onTop = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)
-      if (!onTop || !button.contains(onTop)) return null
+      if (!enabled(button) || !onTop(button)) return null
       if (commit) {
-        if (Date.now() >= expected.deadline) return null
+        if (Date.now() >= expected.deadline || docs.some(doc => [...doc.querySelectorAll(challenges)].some(visible))) return null
         button.click()
       }
-      return { name, unit, supportsQty }
     }
+    return { name, unit, supportsQty, mode: route }
+  }
+  // The global sender (or a wrapper/descendant of it) cannot opt into the
+  // weaker legacy-card route merely by also matching a card CSS class.
+  const cardCandidates = [...document.querySelectorAll(cards)].filter(visible).filter(el =>
+    !el.closest('.gift-sender-panel') && !el.querySelector('.gift-sender-panel') &&
+    /电池/.test(el.innerText || '') && /赠送|投喂|送出/.test(el.innerText || ''))
+  const innerCards = cardCandidates.filter(el => !cardCandidates.some(other => other !== el && el.contains(other)))
+  if (innerCards.length > 1) return null
+  if (innerCards.length) {
+    const card = innerCards[0]
+    const { name, giftId, invalid } = identity(card)
+    const price = extractUnit(card)
+    if (invalid || price.invalid || (preTile?.giftId && giftId && preTile.giftId !== giftId) ||
+        (preTile?.name && preTile.name !== name) || (preTile?.unit && preTile.unit !== price.unit)) return null
+    const buttons = owned(card, 'button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
+      .filter(b => validButton(b, card, /^(赠送|投喂|送出)$/))
+    return verifyAndClick('card', name, price.unit, owned(card, qtySel), buttons)
+  }
+  const tile = visibleTiles[tileIndex]
+  if (!tile || !preTile) return null
+  const live = identity(tile)
+  const unit = extractUnit(tile).unit
+  if (live.invalid || !unit || (preTile.giftId && live.giftId !== preTile.giftId) ||
+      (preTile.name && live.name && live.name !== preTile.name) || (preTile.unit && preTile.unit !== unit)) return null
+  const activeTiles = visibleTiles.filter(t => t.classList.contains('mouse-in'))
+  const selected = activeTiles.length === 1 && activeTiles[0] === tile
+  const name = live.name || (selected ? preTile.name : '')
+  const fixedOneLabel = /^(?:赠送|投喂|送出)1个$/
+  const tileButtons = owned(tile, '.bottom-btn-section .user-click-send-area,button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button]')
+    .filter(b => fixedOneLabel.test(b.innerText.trim())
+      ? validButton(b, tile, fixedOneLabel)
+      : validButton(b, tile, /^(?:赠送|投喂|送出)$/))
+  const fixedTileButtons = tileButtons.length === 1 && fixedOneLabel.test(tileButtons[0].innerText.trim()) ? tileButtons : []
+  const tileQty = owned(tile, qtySel)
 
-    // Path A: floating gift card / popover
-    const choices = [...document.querySelectorAll(cards)].filter(visible).filter(el => {
-      const text = el.innerText || ''
-      return /电池/.test(text) && /赠送|投喂|送出/.test(text)
+  function panelMatches(panel, input) {
+    const p = identity(panel, true)
+    if (p.invalid || !p.name || p.name !== name || !unit || extractUnit(panel).unit !== unit ||
+        ((preTile.giftId || live.giftId) && p.giftId !== (preTile.giftId || live.giftId))) return false
+    const stripTotal = s => s.trim().replace(/^(?:合计|总价|总计|总额)\s*[:：]?\s*/, '')
+    const totals = owned(panel, totalSel).flatMap(el => {
+      const value = el.getAttribute('data-gift-total')
+      return value ? [stripTotal(el.innerText), /^\d+$/.test(value) ? value + '电池' : stripTotal(value)] : [stripTotal(el.innerText)]
     })
-    const unique = choices.filter(el => !choices.some(other => other !== el && el.contains(other)))
-    if (unique.length === 1) {
-      const card = unique[0]
-      const find = sel => [...card.querySelectorAll(sel)].filter(visible)
-      const title = find('.gift-name,.gift-title,.gift-label,[data-gift-name],.gift-info .name,.gift-info-name,.gift-detail-name')[0]
-      const name = (title?.innerText || title?.dataset.giftName || '').trim()
-      const unit = extractUnit(card)
-      const qty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
-      const buttons = find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.gift-send,.send-button')
-        .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
-      const res = verifyAndClick(name, unit, qty, buttons)
-      if (res) return { ...res, mode: 'card' }
+    // A visible (but unmarked) total is evidence too. Unknown formats never
+    // silently turn into a missing total.
+    const text = panel.innerText || ''
+    if (text.length > 2048) return false
+    for (const line of text.split(/\r?\n/)) {
+      const pos = line.search(/合计|总价|总计|总额/)
+      if (pos !== -1) totals.push(stripTotal(line.slice(pos)))
     }
-
-    // Path B: modern Bilibili inline .gift-item tile hover panel (+ optional .gift-sender-panel)
-    if (tileIndex >= 0) {
-      const visibleTiles = [...document.querySelectorAll(rawGiftTiles)].filter(visible)
-      const tile = visibleTiles[tileIndex]
-      if (tile) {
-        const cls = String(tile.className || '')
-        const liveGiftId = cls.match(/\bgift-id-(\d+)\b/)?.[1] || ''
-        const idMatches = !preTile?.giftId || liveGiftId === preTile.giftId
-        if (idMatches) {
-          const find = sel => [...tile.querySelectorAll(sel)].filter(visible)
-          const title = find('.gift-label,.gift-name,.gift-title,[data-gift-name]')[0]
-          const liveName = (title?.innerText || title?.dataset.giftName || '').trim()
-          const isHoveredTile = /\bmouse-in\b/.test(cls)
-          const nameConflict = Boolean(liveName && preTile?.name && liveName !== preTile.name)
-          const name = nameConflict ? '' : (liveName || (isHoveredTile ? (preTile?.name || '') : ''))
-          const unit = extractUnit(tile)
-          const unitConflict = Boolean(preTile?.unit && unit !== preTile.unit)
-          if (name && unit && !unitConflict) {
-            const sendTextRe = /^(?:赠送|投喂|送出)(?:1个)?$/
-            const clickAreas = find('.bottom-btn-section .user-click-send-area')
-              .filter(b => sendTextRe.test((b.innerText || '').trim()))
-            const rawBtns = clickAreas.length === 1
-              ? clickAreas
-              : find('button,.send-btn,.gift-send-btn,.send-gift-btn,.bl-button,[role=button],.bottom-btn-section div,.bottom-btn-section span,.bottom-btn-section a')
-                  .filter(b => sendTextRe.test((b.innerText || '').trim()))
-            const tileButtons = rawBtns.filter(b => !rawBtns.some(other => other !== b && b.contains(other)))
-            const tileQty = find('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')
-
-            const activeMouseIn = visibleTiles.filter(t => /\bmouse-in\b/.test(String(t.className || '')))
-            const panelOwnedByTile = (activeMouseIn.length === 1 && activeMouseIn[0] === tile) ||
-              (Boolean(expected && expected.quantity > 1) && activeMouseIn.length === 0 && Boolean(liveName))
-            const senderPanels = [...document.querySelectorAll(senderPanelSel)].filter(visible)
-            let panelInput = null
-            let panelBtn = null
-            if (panelOwnedByTile && senderPanels.length === 1) {
-              const panel = senderPanels[0]
-              const inputs = [...panel.querySelectorAll('input.custom-feed-input')].filter(visible)
-              const btns = [...panel.querySelectorAll('.custom-feed-button')].filter(visible)
-                .filter(b => /^(赠送|投喂|送出)$/.test((b.innerText || '').trim()))
-              if (inputs.length === 1 && btns.length === 1) {
-                panelInput = inputs[0]
-                panelBtn = btns[0]
-              }
-            }
-
-            if (panelInput && panelBtn && tileQty.length === 0) {
-              if (!expected) return { name, unit, supportsQty: true, mode: 'tile-panel' }
-              if (expected.quantity === 1 && tileButtons.length === 1) {
-                const res = verifyAndClick(name, unit, [], tileButtons)
-                if (res) return { ...res, supportsQty: true, mode: 'tile-panel' }
-              } else {
-                const res = verifyAndClick(name, unit, [panelInput], [panelBtn])
-                if (res) return { ...res, mode: 'tile-panel' }
-              }
-            } else {
-              const res = verifyAndClick(name, unit, tileQty, tileButtons)
-              if (res) return { ...res, mode: 'tile' }
-            }
-          }
-        }
+    if (totals.length) {
+      if (!/^[1-9]\d{0,8}$/.test(input.value)) return false
+      const total = unit * Number(input.value)
+      if (!Number.isSafeInteger(total) || totals.some(t => parseBattery(t) !== total)) return false
+    }
+    return true
+  }
+  const panels = [...document.querySelectorAll(senderPanelSel)].filter(visible)
+  if (selected && panels.length === 1 && tileQty.length === 0) {
+    const panel = panels[0]
+    const inputs = owned(panel, 'input.custom-feed-input')
+    const buttons = owned(panel, '.custom-feed-button').filter(b => validButton(b, panel, /^(赠送|投喂|送出)$/))
+    if (inputs.length === 1 && enabled(inputs[0]) && buttons.length === 1 && panelMatches(panel, inputs[0])) {
+      if (expected?.quantity === 1 && fixedTileButtons.length === 1) {
+        return verifyAndClick('tile-panel', name, unit, [], fixedTileButtons, true)
       }
+      // A generic button never proves a fixed one. The verified panel input
+      // must already equal the requested count, including for a quantity of 1.
+      return verifyAndClick('tile-panel', name, unit, inputs, buttons)
     }
+  }
+  // No independent panel binding (including after focus/hover changes).
+  // The tile can offer only what its own explicit controls actually prove.
+  if (tileQty.length && tileButtons.some(b => fixedOneLabel.test(b.innerText.trim()))) return null
+  return verifyAndClick('tile', name, unit, tileQty, tileQty.length ? tileButtons : fixedTileButtons)
+}
 
-    return null
-  }, {cards, rawGiftTiles, senderPanelSel, expected, commit, targetUrl, tileIndex, proof, proofOnly, preTile})
+const inspect = (target, op, targetUrl, proof, args = {}) =>
+  target.evaluate(inspectOutput, { ...domOptions, op, targetUrl, proof, ...args })
+
+async function readPreTiles(target, targetUrl, proof, binding) {
+  return await inspect(target, 'tiles', targetUrl, proof, {binding}) || []
+}
+
+async function quote(target, expected, commit, targetUrl, tileIndex, proof, preTile, binding, mode) {
+  return inspect(target, 'gift', targetUrl, proof, { expected, commit, tileIndex, preTile, binding, mode })
 }
 
 export async function scan(target, active, mousePage = target, proof = null) {
   const result = []
   const url = target.url()
-  if (proof && !await quote(target, null, false, url, -1, proof, true)) return result
-  await mousePage.mouse.move(2, 2).catch(() => {})
-  await wait(120)
-  await target.locator('#gift-control-vm').first().scrollIntoViewIfNeeded({timeout: 800}).catch(() => {})
-  const preTiles = await readPreTiles(target, url, proof).catch(() => [])
-  const items = target.locator(giftTiles)
-  const count = Math.min(await items.count(), 24)
-  for (let index = 0; index < count && active(); index++) {
-    const pre = preTiles[index] || null
-    try {
-      await items.nth(index).hover({timeout:1500})
-      await wait(380)
-      const detail = await quote(target, null, false, url, index, proof, false, pre)
-      if (detail && !result.some(r => r.name === detail.name)) {
-        result.push({...detail, index, ...(pre?.giftId ? {giftId: pre.giftId} : {})})
-      }
-    } catch { /* transient or unsupported tiles cannot be offered */ }
+  if (!active() || !await inspect(target, 'proof', url, proof)) return result
+  try {
+    await mousePage.mouse.move(2, 2)
+    await wait(120)
+    if (!active()) return []
+    await target.locator('#gift-control-vm').first().scrollIntoViewIfNeeded({timeout: 800}).catch(() => {})
+    const preTiles = await readPreTiles(target, url, proof)
+    const items = target.locator(giftTiles)
+    const count = Math.min(await items.count(), preTiles.length, 24)
+    for (let index = 0; index < count && active(); index++) {
+      const pre = preTiles[index]
+      if (!pre || pre.invalid) continue
+      try {
+        await items.nth(index).hover({timeout:1500})
+        await wait(380)
+        if (!active()) return []
+        const detail = await quote(target, null, false, url, index, proof, pre)
+        if (detail && !result.some(r => r.name === detail.name)) {
+          result.push({...detail, index, ...(pre.giftId ? {giftId: pre.giftId} : {})})
+        }
+      } catch { /* transient or unsupported tiles cannot be offered */ }
+    }
+    return active() ? result : []
+  } finally {
+    await mousePage.mouse.move(2, 2).catch(() => {})
   }
-  await mousePage.mouse.move(2,2).catch(()=>{})
-  return result
 }
 
 export async function deliver(target, action, current, offers, mousePage = target, proof = null) {
-  const url = target.url()
-  let attempted = false
-  const allowed = () => current() && Number.isSafeInteger(action.deadline) &&
-    Date.now() < action.deadline && url === target.url()
-  const bound = async () => !proof || !!await quote(target, null, false, url, -1, proof, true)
-  if (!allowed()) return 'blocked'
+  let attempted = false, binding = null
   try {
-    if (!await bound() || !allowed()) return 'blocked'
+    const url = target.url()
+    const stillCurrent = () => current() && url === target.url()
+    const allowed = () => stillCurrent() && Number.isSafeInteger(action.deadline) && Date.now() < action.deadline
+    // Production must never treat a matching URL alone as room authority.
+    if (!proof || !allowed()) return 'blocked'
+    binding = await target.evaluateHandle(inspectOutput, { ...domOptions, op: 'bind', targetUrl: url, proof })
+    const ready = async () => stillCurrent() && !!await inspect(target, 'ready', url, proof, {binding}) && stillCurrent()
+    const postflight = async () => {
+      if (!await ready()) return false
+      if (await hasErrorToast(target) || (mousePage !== target && await hasErrorToast(mousePage))) return false
+      return ready()
+    }
+    if (!await ready() || !allowed()) return 'blocked'
     if (action.kind === 'chat') {
       const editor = target.locator(chatAreas).locator('textarea:visible')
-      if (await editor.count() !== 1 || (await editor.inputValue()) !== '') return 'blocked'
-      const editable = await editor.evaluate(el => !el.disabled && !el.readOnly)
-      if (!editable) return 'blocked'
+      if (await editor.count() !== 1 || await editor.inputValue() !== '') return 'blocked'
       const limit = await editor.evaluate(el => el.maxLength)
-      if (limit > 0 && action.text.length > limit) return 'blocked'
-      if (!await bound() || !allowed()) return 'blocked'
+      if ((limit > 0 && action.text.length > limit) || !await ready() || !allowed()) return 'blocked'
       await editor.fill(action.text, {timeout:1200})
       try {
-        if (await editor.inputValue() !== action.text || !allowed()) return 'blocked'
         await wait(120)
+        if (await editor.inputValue() !== action.text || !await ready() || !allowed()) return 'blocked'
         const textBtns = target.locator(chatAreas)
           .locator('button:visible, .send-btn:visible, .bl-button:visible, [role=button]:visible')
           .filter({hasText:/^\s*发送\s*$/})
-        const send = (await textBtns.count()) === 1
+        const count = await textBtns.count()
+        if (count > 1) return 'blocked'
+        const send = count === 1
           ? textBtns
           : target.locator(chatAreas).locator('.send-btn-wrapper:visible')
         if (await send.count() !== 1) return 'blocked'
-        const isDisabled = await send.evaluate(el => el.matches(':disabled,[disabled],.disabled,[aria-disabled=true]'))
-        if (isDisabled) return 'blocked'
         await send.click({trial:true,timeout:900})
-        if (!allowed()) return 'blocked'
-        attempted = true
-        const clicked = await send.evaluate((button, expected)=>{
-          if (expected.proof) {
-            try {
-              const numericId = x => /^[1-9]\d{0,18}$/.test(x ?? '')
-              const claim = (w) => {
-                const ids = new Set(), shorts = new Set()
-                const addRoom = v => { const s = String(v ?? ''); if (numericId(s)) ids.add(s) }
-                const addShort = (v, ref) => { const s = String(v ?? ''); if (numericId(s) && s !== String(ref ?? '')) shorts.add(s) }
-                const m = w.__NEPTUNE_IS_MY_WAIFU__
-                for (const row of [m?.roomInitRes?.data, m?.roomInfoRes?.data?.room_info]) {
-                  addRoom(row?.room_id); addShort(row?.short_id, row?.room_id)
-                }
-                if (w.BilibiliLive && typeof w.BilibiliLive === 'object') {
-                  addRoom(w.BilibiliLive.ROOMID); addShort(w.BilibiliLive.SHORT_ROOMID, w.BilibiliLive.ROOMID)
-                }
-                if (w.__STORE__?.baseInfoRoom && typeof w.__STORE__.baseInfoRoom === 'object') {
-                  addRoom(w.__STORE__.baseInfoRoom.roomID)
-                }
-                if (ids.size > 1 || shorts.size > 1) return { conflict: true }
-                if (!ids.size) return { missing: true }
-                return { room: [...ids][0], short: [...shorts][0] || '' }
-              }
-              const topPath = /^https:\/\/live\.bilibili\.com\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(expected.proof.topUrl || '')?.[1] || ''
-              if (!topPath || window.top.location.href !== expected.proof.topUrl) return false
-              const host = claim(window.top), source = claim(window)
-              if (!source.room || source.room !== expected.proof.roomId) return false
-              const matchesSource = id => Boolean(id) && (id === source.room || (Boolean(source.short) && id === source.short))
-              if (!matchesSource(expected.proof.target) || !matchesSource(topPath)) return false
-              if (expected.proof.activityShell) {
-                const isAct = Boolean(window.top.__BILIACT_ENV__ || window.top.__BILIACT_PAGEINFO__ || window.top.__initialState)
-                const childPath = /^https:\/\/live\.bilibili\.com\/blanc\/([1-9]\d{0,18})\/?(?:[?#]|$)/.exec(location.href)?.[1] || ''
-                if (window === window.top || !host.missing || !isAct || !matchesSource(childPath) ||
-                    !window.frameElement || window.frameElement.tagName !== 'IFRAME') return false
-              } else if (!host.room || host.room !== expected.proof.roomId ||
-                  (expected.proof.target !== host.room && expected.proof.target !== host.short) ||
-                  (host.short && source.short && host.short !== source.short)) return false
-            } catch { return false }
+        const button = await send.elementHandle({timeout:800})
+        try {
+          if (!button || !allowed()) return 'blocked'
+          attempted = true // An exception during the commit RPC cannot prove no click.
+          if (!await inspect(target, 'chat', url, proof, { binding, expected: action, button })) {
+            attempted = false // A completed guard explicitly refused before clicking.
+            return 'blocked'
           }
-          const editors = [...document.querySelectorAll('textarea')].filter(el =>
-            el.closest(expected.areas) && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
-          if (editors.length !== 1 || editors[0].disabled || editors[0].readOnly ||
-              editors[0].value !== expected.text) return false
-          if(location.href !== expected.url || Date.now() >= expected.deadline ||
-             button.matches(':disabled,[disabled],.disabled,[aria-disabled=true]') ||
-             (!button.classList.contains('send-btn-wrapper') && button.innerText.trim() !== '发送')) return false
-          button.click()
-          return true
-        }, {url, deadline:action.deadline, text:action.text, areas:chatAreas, proof}, {timeout:800})
-        if (!clicked) return 'blocked'
+        } finally { await button?.dispose().catch(() => {}) }
         await wait(450)
-        const toastErr = await hasErrorToast(target)
-        const cleared = await editor.inputValue() === ''
-        if (toastErr) return cleared ? 'unknown' : 'blocked'
-        return cleared ? 'submitted' : 'unknown'
+        const cleared = await editor.inputValue({timeout:500}) === ''
+        return cleared && await postflight() ? 'submitted' : 'unknown'
       } finally {
-        if (await bound() && await editor.inputValue({timeout:500}) === action.text) {
-          await editor.fill('',{timeout:500})
+        if (await ready() && await editor.inputValue({timeout:500}) === action.text) {
+          await editor.fill('', {timeout:500})
         }
       }
     }
-    if (action.kind !== 'gift' || !Number.isSafeInteger(action.quantity) || action.quantity < 1) return 'blocked'
+    if (action.kind !== 'gift' || !Number.isSafeInteger(action.quantity) || action.quantity < 1 ||
+        !Number.isSafeInteger(action.unit * action.quantity)) return 'blocked'
     const item = offers.find(r => r.name === action.name && r.unit === action.unit)
-    if (!item) return 'blocked'
-    if (item.supportsQty === false && action.quantity !== 1) return 'blocked'
-    await mousePage.mouse.move(2, 2).catch(() => {})
+    if (!item || (!item.supportsQty && action.quantity !== 1)) return 'blocked'
+    await mousePage.mouse.move(2, 2)
     await wait(120)
-    const preTiles = await readPreTiles(target, url, proof).catch(() => [])
-    const pre = preTiles[item.index] || null
-    if (item.mode !== 'card') {
-      if (!pre || (pre.name && pre.name !== action.name) ||
-          (pre.unit && pre.unit !== action.unit) || (item.giftId && pre.giftId !== item.giftId)) {
-        return 'blocked'
-      }
-    }
+    const pre = (await readPreTiles(target, url, proof, binding))[item.index]
+    if (!pre || pre.invalid || (pre.name && pre.name !== action.name) ||
+        (pre.unit && pre.unit !== action.unit) || (item.giftId && pre.giftId !== item.giftId)) return 'blocked'
     await target.locator(giftTiles).nth(item.index).hover({timeout:1500})
     await wait(380)
-    const price = await quote(target, null, false, url, item.index, proof, false, pre)
+    const getQuote = (expected, commit = false, mode = undefined) =>
+      quote(target, expected, commit, url, item.index, proof, pre, binding, mode)
+    const price = await getQuote(null)
     if (price?.name !== action.name || price.unit !== action.unit || !allowed()) return 'blocked'
-    if (price.supportsQty) {
-      if (price.mode === 'tile-panel') {
-        const hasTileSingleBtn = action.quantity === 1 &&
-          await target.locator(giftTiles).nth(item.index).locator('.bottom-btn-section .user-click-send-area:visible').count() === 1
-        if (!hasTileSingleBtn) {
-          const input = target.locator('#gift-control-vm .gift-sender-panel input.custom-feed-input:visible, .gift-sender-panel input.custom-feed-input:visible')
-          if (await input.count() !== 1 || !await bound() || !allowed()) return 'blocked'
-          await input.fill(String(action.quantity), {timeout:900})
-          await wait(320)
-        }
-      } else {
-        const scope = price.mode === 'card' ? target.locator(cards) : target.locator(giftTiles).nth(item.index)
-        const input = scope.locator('input:visible:not([type=checkbox]):not([type=radio])')
-        if (await input.count() !== 1 || !await bound() || !allowed()) return 'blocked'
-        await input.fill(String(action.quantity),{timeout:900})
-        await wait(320)
-      }
+    if (price.mode !== item.mode && !(item.mode === 'tile-panel' && price.mode === 'tile' && action.quantity === 1)) return 'blocked'
+    // Never reset a global panel's existing count to manufacture proof for
+    // a single. The browser callback chooses a fixed one or reads the bound 1.
+    if (price.supportsQty && !(price.mode === 'tile-panel' && action.quantity === 1)) {
+      const scope = price.mode === 'card' ? target.locator(cards) : target.locator(giftTiles).nth(item.index)
+      const input = price.mode === 'tile-panel'
+        ? target.locator('#gift-control-vm .gift-sender-panel input.custom-feed-input:visible, .gift-sender-panel input.custom-feed-input:visible')
+        : scope.locator('input:visible:not([type=checkbox]):not([type=radio])')
+      if (await input.count() !== 1 || !await ready() || !allowed()) return 'blocked'
+      await input.fill(String(action.quantity), {timeout:900})
+      await wait(320)
     }
-    if (!await quote(target, action, false, url, item.index, proof, false, pre) || !allowed()) return 'blocked'
+    if (!await getQuote(action, false, price.mode) || !allowed()) return 'blocked'
     attempted = true
-    if (!await quote(target, action, true, url, item.index, proof, false, pre)) return 'blocked'
+    if (!await getQuote(action, true, price.mode)) { attempted = false; return 'blocked' }
     await wait(700)
-    const dialog = await target.locator('[role=dialog]:visible,.bl-dialog:visible,.pay-panel:visible,.recharge-panel:visible,.geetest_captcha:visible,.login-panel-popover:visible').count()
-    const toastErr = await hasErrorToast(target)
-    return (dialog || toastErr) ? 'unknown' : 'submitted'
+    return await postflight() ? 'submitted' : 'unknown'
   } catch {
     return attempted ? 'unknown' : 'blocked'
   } finally {
-    if (action.kind === 'gift') await mousePage.mouse.move(2, 2).catch(()=>{})
+    if (binding) await binding.dispose().catch(() => {})
+    if (action.kind === 'gift') await mousePage.mouse.move(2, 2).catch(() => {})
   }
 }

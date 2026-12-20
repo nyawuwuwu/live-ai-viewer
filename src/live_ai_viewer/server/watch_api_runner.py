@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from contextlib import suppress
@@ -15,17 +16,17 @@ from typing import Any
 
 import httpx
 
-from .private_state import PrivateStateError, assert_private_state_path
+from .private_state import assert_local_state_location, assert_private_state_path
 from .watch_media import (
     MediaSettings,
     _extract_chat_content,
     _extract_gemini_content,
-    _is_loopback_url,
     checked_output,
     llm_api_configured,
     llm_api_endpoint,
     post_model,
 )
+from .watch_service_url import is_loopback_url, service_url
 from .watch_sessions import session_timestamp
 
 MAX_HISTORY_MESSAGES = 20
@@ -47,94 +48,115 @@ class ApiMemoryStore:
         self._salt = secrets.token_bytes(32)
         self._memory: dict[str, dict[str, object]] = {}
 
-    def _scope_key(self, scope: str, settings: MediaSettings) -> str:
+    def _scope_key(self, scope: str, settings: MediaSettings, *, salt: bytes | None = None) -> str:
         # A private, keyed label lets account changes isolate history without
         # persisting an API token or a possibly sensitive URL/model as a key.
         try:
             destination = _resolve_api_endpoint(settings)
-        except httpx.InvalidURL:
+        except (ValueError, httpx.InvalidURL):
             return ""
         binding = json.dumps(
             (*destination, settings.llm_api_key.strip()),
             ensure_ascii=True, separators=(",", ":"),
         )
-        digest = hmac.digest(self._salt, binding.encode("ascii"), "sha256").hex()
+        digest = hmac.digest(self._salt if salt is None else salt, binding.encode("ascii"), "sha256").hex()
         return f"{scope}:api-v2:{digest}"
 
-    def _can_access_disk(self, *, create: bool = False) -> bool:
+    def _disk_state_locked(self, *, strict: bool) -> tuple[bool, bool]:
+        """Distinguish a deliberate memory-only root from inaccessible history."""
         parent = self.path.parent
-        if not parent.exists():
-            return False
+        runtime = parent.parent
         try:
+            assert_local_state_location(runtime)
+            try:
+                runtime.lstat()
+            except FileNotFoundError:
+                return False, False  # no runtime state was ever provisioned
+            assert_local_state_location(parent)
+            if not parent.is_dir() or parent.resolve(strict=True) != parent.absolute():
+                raise OSError
             assert_private_state_path(parent, directory=True)
-            if self.path.exists():
-                if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_nlink != 1:
-                    return False
-                assert_private_state_path(self.path, directory=False)
-            elif not create:
-                return False
-        except (PrivateStateError, OSError, ValueError):
-            return False
-        return True
+            try:
+                meta = self.path.lstat()
+            except FileNotFoundError:
+                return True, False
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                raise OSError
+            assert_private_state_path(self.path, directory=False)
+            return True, True
+        except (OSError, ValueError, RuntimeError):
+            if strict:
+                raise OSError("history storage unavailable") from None
+            return False, False
+
+    def _read_locked(self, *, strict: bool) -> tuple[bytes, dict[str, dict[str, object]]] | None:
+        if not self._disk_state_locked(strict=strict)[1]:
+            return None
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+            if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 2:
+                raise ValueError
+            salt, entries = raw.get("salt"), raw.get("entries")
+            if not isinstance(salt, str) or not _SALT_RE.fullmatch(salt) or not isinstance(entries, dict):
+                raise ValueError
+            loaded: dict[str, dict[str, object]] = {}
+            for key, entry in entries.items():
+                if (not _HISTORY_KEY_RE.fullmatch(key) or not isinstance(entry, dict)
+                        or not isinstance(raw_msgs := entry.get("messages"), list)):
+                    if strict:
+                        raise ValueError
+                    continue
+                msgs: list[dict[str, str]] = []
+                for item in raw_msgs[-MAX_HISTORY_MESSAGES:]:
+                    if not isinstance(item, dict):
+                        continue
+                    role = item.get("role")
+                    content = item.get("content")
+                    if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                        with suppress(UnicodeEncodeError):
+                            content.encode("utf-8")
+                            msgs.append({"role": role, "content": content.strip()[:_MAX_MSG_CHARS]})
+                ts = session_timestamp(entry.get("updated_at"))
+                loaded[key] = {"messages": msgs, "updated_at": ts}
+            return bytes.fromhex(salt), loaded
+        except (OSError, ValueError, RecursionError):
+            if strict:
+                raise OSError("history storage unavailable") from None
+            return None
 
     def _load_locked(self) -> None:
-        if not self._can_access_disk(create=False):
-            return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            return
-        if not isinstance(raw, dict) or raw.get("version") != 2:
-            return
-        salt, entries = raw.get("salt"), raw.get("entries")
-        if not isinstance(salt, str) or not _SALT_RE.fullmatch(salt) or not isinstance(entries, dict):
-            return
-        loaded: dict[str, dict[str, object]] = {}
-        for key, entry in entries.items():
-            if not isinstance(key, str) or not _HISTORY_KEY_RE.fullmatch(key) or not isinstance(entry, dict):
-                continue
-            raw_msgs = entry.get("messages")
-            if not isinstance(raw_msgs, list):
-                continue
-            msgs: list[dict[str, str]] = []
-            for item in raw_msgs[-MAX_HISTORY_MESSAGES:]:
-                if not isinstance(item, dict):
-                    continue
-                role = item.get("role")
-                content = item.get("content")
-                if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-                    with suppress(UnicodeEncodeError):
-                        content.encode("utf-8")
-                        msgs.append({"role": role, "content": content.strip()[:_MAX_MSG_CHARS]})
-            ts = session_timestamp(entry.get("updated_at"))
-            loaded[key] = {"messages": msgs, "updated_at": ts}
-        self._salt = bytes.fromhex(salt)
-        self._memory = loaded
+        if state := self._read_locked(strict=False):
+            self._salt, self._memory = state
 
-    def _save_locked(self) -> bool:
-        if len(self._memory) > _MAX_SCOPES:
-            ordered = sorted(
-                self._memory.items(),
-                key=lambda kv: float(kv[1].get("updated_at", 0.0)) if isinstance(kv[1], dict) else 0.0,
-                reverse=True,
-            )
-            self._memory = dict(ordered[:_MAX_SCOPES])
-        if not self._can_access_disk(create=True):
-            return not self.path.exists()
+    def _save_locked(self, salt: bytes, entries: dict[str, dict[str, object]]) -> None:
+        if not self._disk_state_locked(strict=True)[0]:
+            return
         temp = self.path.parent / f"watch-api-{secrets.token_hex(8)}.new"
+        owned = False
         try:
             with open(temp, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+                owned = True
+                assert_private_state_path(temp, directory=False)
                 json.dump(
-                    {"version": 2, "salt": self._salt.hex(), "entries": self._memory},
+                    {"version": 2, "salt": salt.hex(), "entries": entries},
                     handle, ensure_ascii=True, separators=(",", ":"),
                 )
             assert_private_state_path(temp, directory=False)
+            # Same-directory replace of the verified private inode is the only
+            # commit point. A failed publication cannot change the old file.
             temp.replace(self.path)
-        except (PrivateStateError, OSError, ValueError):
-            with suppress(OSError):
-                temp.unlink(missing_ok=True)
-            return False
-        return True
+            owned = False
+        except (OSError, ValueError, RuntimeError):
+            raise OSError("history storage unavailable") from None
+        finally:
+            if owned:
+                with suppress(OSError):
+                    temp.unlink(missing_ok=True)
+
+    def preflight_clear(self) -> None:
+        """Verify explicit reset can read the current backend without mutating it."""
+        with self._lock:
+            self._read_locked(strict=True)
 
     def load(self, scope: str, settings: MediaSettings) -> list[dict[str, str]]:
         if not _ROOM_SCOPE_RE.fullmatch(scope) or not llm_api_configured(settings):
@@ -161,25 +183,35 @@ class ApiMemoryStore:
             if role in ("user", "assistant") and isinstance(content, str) and content.strip():
                 sanitized.append({"role": role, "content": content.strip()[:_MAX_MSG_CHARS]})
         with self._lock:
-            self._load_locked()
-            key = self._scope_key(scope, settings)
-            if not key:
+            try:
+                salt, previous = self._read_locked(strict=True) or (self._salt, self._memory)
+                key = self._scope_key(scope, settings, salt=salt)
+                if not key:
+                    return False
+                entries = {**previous, key: {"messages": sanitized, "updated_at": time.time()}}
+                if len(entries) > _MAX_SCOPES:
+                    entries = dict(sorted(entries.items(), key=lambda row: session_timestamp(
+                        row[1].get("updated_at"),
+                    ), reverse=True)[:_MAX_SCOPES])
+                self._save_locked(salt, entries)
+            except OSError:
+                # The runner may keep its own transient history; do not replace
+                # a file or mark that history reusable if storage is unhealthy.
                 return False
-            self._memory[key] = {"messages": sanitized, "updated_at": time.time()}
-            self._save_locked()
+            self._salt, self._memory = salt, entries
             return True
 
     def clear(self, scope: str) -> bool:
         if not _ROOM_SCOPE_RE.fullmatch(scope):
             return False
         with self._lock:
-            self._load_locked()
-            keys = [key for key in self._memory if key.startswith(f"{scope}:api-v2:")]
-            removed = {key: self._memory.pop(key) for key in keys}
-            if removed and not self._save_locked():
-                self._memory.update(removed)
-                raise OSError("cannot clear watch history")
-            return bool(removed)
+            salt, previous = self._read_locked(strict=True) or (self._salt, self._memory)
+            entries = {key: entry for key, entry in previous.items() if not key.startswith(f"{scope}:api-v2:")}
+            removed = len(entries) != len(previous)
+            if removed:
+                self._save_locked(salt, entries)
+            self._salt, self._memory = salt, entries
+            return removed
 
 
 def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
@@ -187,7 +219,7 @@ def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
     model = settings.llm_api_model.strip()
     endpoint = llm_api_endpoint(provider, settings.llm_api_base_url, model)
     # Use the same normalized wire URL for both the request and its history.
-    return provider, str(httpx.URL(endpoint)), model
+    return provider, str(service_url(endpoint)), model
 
 
 def same_llm_settings(left: MediaSettings, right: MediaSettings) -> bool:
@@ -198,13 +230,14 @@ def same_llm_settings(left: MediaSettings, right: MediaSettings) -> bool:
             and left.llm_api_vision == right.llm_api_vision
             and left.llm_api_temperature == right.llm_api_temperature
         )
-    except httpx.InvalidURL:
+    except (ValueError, httpx.InvalidURL):
         return False
 
 
 def _new_model_client(endpoint: str) -> httpx.AsyncClient:
     # A configured loopback model must not accidentally use an ambient proxy.
-    return httpx.AsyncClient(timeout=45.0, follow_redirects=False, trust_env=not _is_loopback_url(endpoint))
+    target = service_url(endpoint)
+    return httpx.AsyncClient(timeout=45.0, follow_redirects=False, trust_env=not is_loopback_url(target))
 
 
 def _extract_anthropic_content(payload: object) -> str:
@@ -235,7 +268,7 @@ async def call_llm_api(
         return "config_incomplete", ""
     try:
         provider, endpoint, model = _resolve_api_endpoint(settings)
-    except httpx.InvalidURL:
+    except (ValueError, httpx.InvalidURL):
         return "config_incomplete", ""
     key = settings.llm_api_key.strip()
 
@@ -515,22 +548,31 @@ def normalize_decision(obj: dict[str, Any] | None) -> dict[str, Any]:
     return {"action": action, "text": text, "gift": gift_obj}
 
 
+def validate_gift_decision(
+    gift: object, available_gifts: list[dict[str, Any]], max_batteries: int,
+) -> tuple[dict[str, Any] | None, str]:
+    """Reject a non-matching quantity; never synthesize a different order."""
+    if not isinstance(gift, dict):
+        return None, "礼物动作或数量无效。"
+    name, unit, quantity = gift.get("name"), gift.get("unit"), gift.get("quantity")
+    if (not isinstance(name, str) or not name or type(unit) is not int or unit <= 0
+            or type(quantity) is not int or quantity <= 0):
+        return None, "礼物动作或数量无效。"
+    matches = [entry for entry in available_gifts if isinstance(entry, dict)
+               and entry.get("name") == name and type(entry.get("unit")) is int and entry["unit"] == unit]
+    if len(matches) != 1:
+        return None, "名称或单价未唯一匹配礼物表。"
+    if matches[0].get("single_only") is True and quantity != 1:
+        return None, "该礼物仅支持单个赠送。"
+    if type(max_batteries) is not int or unit * quantity > max_batteries:
+        return None, "超出电池上限。"
+    return {"name": name, "unit": unit, "quantity": quantity}, ""
+
+
 def _match_gift(
-    gift: dict[str, Any],
-    available_gifts: list[dict[str, Any]],
-    max_batteries: int,
+    gift: dict[str, Any], available_gifts: list[dict[str, Any]], max_batteries: int,
 ) -> dict[str, Any] | None:
-    for entry in available_gifts:
-        if entry.get("name") != gift["name"] or entry.get("unit") != gift["unit"]:
-            continue
-        qty = gift["quantity"]
-        if entry.get("single_only") is True and qty != 1:
-            qty = 1
-        total = gift["unit"] * qty
-        if total <= 0 or total > max_batteries:
-            return None
-        return {"name": gift["name"], "unit": gift["unit"], "quantity": qty}
-    return None
+    return validate_gift_decision(gift, available_gifts, max_batteries)[0]
 
 
 RECOVERABLE_PAGE_STATES = frozenset({"stalled", "waiting", "opening", "room_unverified"})

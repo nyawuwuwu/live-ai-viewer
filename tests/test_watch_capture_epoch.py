@@ -35,8 +35,8 @@ def transport(tmp_path, monkeypatch):
     )
 
 
-async def start(http):
-    result = await http.post("/v1/watch/start", json={"source": "share"})
+async def start(http, **consent):
+    result = await http.post("/v1/watch/start", json={"source": "share", **consent})
     assert result.is_success
     return result.json()
 
@@ -124,7 +124,7 @@ async def test_audio_sink_change_discards_delayed_audio_but_keeps_selected_tab(t
         first = "http://127.0.0.1:18141/v1"
         second = "http://127.0.0.1:18142/v1"
         await media(http, audio_mode="api", audio_api_base_url=first, audio_api_model="fake-listener")
-        issued = await start(http)
+        issued = await start(http, allow_cloud_audio=True)
         ident = issued["id"]
         initial = {**issued, "jpeg": frame(b"A"), "wav": base64.b64encode(wav_a).decode("ascii")}
         try:
@@ -189,8 +189,11 @@ async def test_shared_managed_kind_switch_never_launches_on_previous_frames(
     if waiting_outcome == "timeout":
         monkeypatch.setattr(companion, "_FRESH_MANAGED_INPUT_TIMEOUT_SEC", .35)
 
-    async def fake_cli(_companion, _argv, **_kwargs):
-        observed = await watch.agent({"action": "watch", "client": "fake-codex", "after": 0})
+    async def fake_cli(process, _argv, _timeout, **_kwargs):
+        observed = await watch.agent({
+            "action": "watch", "client": "fake-codex", "after": 0,
+            "managed_run": process.env[companion.MANAGED_BRIDGE_ENV],
+        })
         cli_frames.append(observed["jpeg"])
         cli_started.set()
         await cli_finish.wait()
@@ -200,7 +203,7 @@ async def test_shared_managed_kind_switch_never_launches_on_previous_frames(
         api_frames.put_nowait(image_jpeg)
         return "ok", '{"action":"silence"}'
 
-    monkeypatch.setattr(companion.Companion, "_run_managed_cli", fake_cli)
+    monkeypatch.setattr(companion.HiddenClient, "run", fake_cli)
     monkeypatch.setattr(watch_api_runner, "call_llm_api", fake_api)
     async with http:
         await media(http, llm_api_base_url="http://127.0.0.1:18144/v1",

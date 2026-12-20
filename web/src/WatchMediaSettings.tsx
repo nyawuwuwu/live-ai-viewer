@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { ApiError, type OperatorApi } from './api';
 import { CatalogPicker, useModelCatalog } from './WatchCatalogPicker';
-import { catalogApiInput, nextCodexEffort, OFFLINE_CODEX_EFFORTS } from './watchModelCatalog';
+import { draftApiKeys, updateMediaDraft } from './watchMediaDraft';
+import { catalogApiInput, forgetCachedCatalog, nextCodexEffort, OFFLINE_CODEX_EFFORTS } from './watchModelCatalog';
 
 export type AudioMode = 'off' | 'api' | 'local';
 export type LlmApiProvider = 'openai_chat' | 'gemini_native' | 'anthropic_messages';
@@ -29,6 +30,7 @@ export interface MediaSettingsPublic {
   agy_effort: string;
   llm_api_provider: LlmApiProvider;
   llm_api_base_url: string;
+  allow_proxy_fake_ip: boolean;
   llm_api_model: string;
   llm_api_vision: boolean;
   llm_api_temperature: number;
@@ -60,6 +62,7 @@ type Draft = {
   agy_effort: string;
   llm_api_provider: LlmApiProvider;
   llm_api_base_url: string;
+  allow_proxy_fake_ip: boolean;
   llm_api_model: string;
   llm_api_key: string;
   llm_api_vision: boolean;
@@ -90,6 +93,7 @@ function makeDraft(value: MediaSettingsPublic): Draft {
     agy_effort: value.agy_effort ?? '',
     llm_api_provider: value.llm_api_provider ?? 'openai_chat',
     llm_api_base_url: value.llm_api_base_url ?? '',
+    allow_proxy_fake_ip: value.allow_proxy_fake_ip === true,
     llm_api_model: value.llm_api_model ?? '',
     llm_api_key: '',
     llm_api_vision: Boolean(value.llm_api_vision),
@@ -150,8 +154,10 @@ const LLM_TEST_STATUS_LABELS: Record<string, string> = {
 
 export default function WatchMediaSettings({
   api,
+  onAudioOffSaved,
 }: {
   api: OperatorApi;
+  onAudioOffSaved: () => void;
 }) {
   const [saved, setSaved] = useState<MediaSettingsPublic | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -159,7 +165,8 @@ export default function WatchMediaSettings({
     draft?.llm_api_provider ?? 'openai_chat', draft?.llm_api_base_url ?? '',
     draft?.llm_api_key ?? '', false,
   ), [draft?.llm_api_provider, draft?.llm_api_base_url, draft?.llm_api_key]);
-  const apiCatalog = useModelCatalog(api, 'api', catalogInput);
+  const [credentialRevision, setCredentialRevision] = useState(0);
+  const apiCatalog = useModelCatalog(api, 'api', catalogInput, credentialRevision);
   const codexCatalog = useModelCatalog(api, 'codex');
   const agyCatalog = useModelCatalog(api, 'agy');
   const codexEntry = codexCatalog.view.models.find(model => model.id === draft?.codex_model.trim());
@@ -203,15 +210,7 @@ export default function WatchMediaSettings({
   );
 
   function updateDraft(patch: Partial<Draft>) {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const next = { ...prev, ...patch };
-      // A newly typed credential belongs to the destination where it was entered.
-      if (next.llm_api_provider !== prev.llm_api_provider || next.llm_api_base_url !== prev.llm_api_base_url) {
-        next.llm_api_key = '';
-      }
-      return next;
-    });
+    setDraft((prev) => prev ? updateMediaDraft(prev, patch) : prev);
     setError('');
     setMessage('');
     setTestNotice('');
@@ -261,6 +260,7 @@ export default function WatchMediaSettings({
         agy_effort: '',
         llm_api_provider: draft.llm_api_provider,
         llm_api_base_url: draft.llm_api_base_url.trim(),
+        allow_proxy_fake_ip: draft.allow_proxy_fake_ip,
         llm_api_model: draft.llm_api_model.trim(),
         llm_api_vision: draft.llm_api_vision,
         llm_api_temperature: temp,
@@ -271,13 +271,8 @@ export default function WatchMediaSettings({
         audio_api_prompt: draft.audio_api_prompt.trim(),
         local_asr_engine: draft.local_asr_engine,
         local_asr_device: draft.local_asr_device,
+        ...draftApiKeys(draft),
       };
-      if (draft.llm_api_key.trim()) {
-        payload.llm_api_key = draft.llm_api_key.trim();
-      }
-      if (draft.audio_api_key.trim()) {
-        payload.audio_api_key = draft.audio_api_key.trim();
-      }
     } catch (issue) {
       setError(issue instanceof Error ? issue.message : '请检查输入参数。');
       return;
@@ -286,6 +281,11 @@ export default function WatchMediaSettings({
     setSaving(true);
     try {
       const updated = await api.post<MediaSettingsPublic>('/v1/watch/media', payload);
+      if (updated.audio_mode === 'off') onAudioOffSaved();
+      if (saved && draft.llm_api_key.trim()) {
+        forgetCachedCatalog('api', {provider: saved.llm_api_provider, base_url: saved.llm_api_base_url});
+        setCredentialRevision(value => value + 1);
+      }
       setSaved(updated);
       setDraft(makeDraft(updated));
       setMessage('设置已保存并实时生效。');
@@ -298,7 +298,7 @@ export default function WatchMediaSettings({
           : issue instanceof ApiError && issue.code === 'media_storage_unavailable'
           ? '无法写入本机设置，请检查私有数据目录权限和磁盘空间。'
           : issue instanceof ApiError && issue.status === 400
-          ? '请检查模型名称和服务地址。地址不能包含账号、密码、查询参数或片段。'
+          ? '请检查模型名称和服务地址。非本机服务必须使用 HTTPS；地址不能包含账号、密码、查询参数或片段。'
           : '保存失败，请检查工作台连接。',
       );
     } finally {
@@ -316,8 +316,11 @@ export default function WatchMediaSettings({
       const updated = await api.post<MediaSettingsPublic>('/v1/watch/media', {
         clear_llm_api_key: true,
       });
+      // The saved key can be cleared while the form is pointed at a different draft endpoint.
+      if (saved) forgetCachedCatalog('api', {provider: saved.llm_api_provider, base_url: saved.llm_api_base_url});
       setSaved(updated);
       setDraft((prev) => (prev ? { ...prev, llm_api_key: '' } : makeDraft(updated)));
+      setCredentialRevision(value => value + 1);
       setMessage('已清除已保存的主对话 API Key。');
     } catch {
       setError('清除对话密钥失败，请重试。');
@@ -656,6 +659,14 @@ export default function WatchMediaSettings({
               />
               <span>该模型支持看图（开启后随更新附带直播截图；纯文本模型如 deepseek-chat 请保持关闭）</span>
             </label>
+            <details>
+              <summary>模型列表代理设置</summary>
+              <label className="check-row">
+                <input type="checkbox" checked={draft.allow_proxy_fake_ip}
+                  onChange={e => updateDraft({ allow_proxy_fake_ip: e.target.checked })} />
+                <span>允许本机代理的 Fake-IP（198.18.0.0/15）；仅影响 HTTPS 模型列表，保存后生效。</span>
+              </label>
+            </details>
             <div className="actions">
               <button
                 type="button"
@@ -753,7 +764,8 @@ export default function WatchMediaSettings({
               <div>
                 <h2 id="audio-listening-heading">主播语音与听声转写</h2>
                 <p className="muted">
-                  「后台看直播」在无头浏览器中静音采集音频，本机扬声器不会出声；开启 API 转写后会把人声切片发往所配服务（本机或云端）。
+                  工作台的「仅预览」不会向听声 API 发送音频，单独允许外部 MCP 接入也不会开启 API 转写。
+                  选择 API 转写并启动内置观众后，人声片段可能发往所配服务（本机或云端）。后台观看时本机扬声器不会出声。
                 </p>
               </div>
               <span className={'tag ' + (draft.audio_mode === 'api' && saved.audio_ready ? 'positive' : '')}>

@@ -54,7 +54,7 @@ async def test_background_jpeg_chat_before_model_change_never_reach_replacement(
 
     def sample(marker, text):
         return {
-            "status": "playing", "exactRoom": True, "loggedIn": True,
+            "status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
             "observationEpoch": watch._reader_observation_epoch,
             "audioEpoch": watch._reader_audio_epoch,
             "jpeg": _frame(marker), "lines": [text],

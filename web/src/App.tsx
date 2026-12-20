@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, OperatorApi } from './api'
+import { stopForLogout } from './watchLogout'
 import type { DesktopStatus } from './api'
-import WatchDesk from './WatchDesk'
+import WatchDesk, {type WatchDeskControls} from './WatchDesk'
 import WatchSandboxStats from './WatchSandboxStats'
 import WatchMcpIntegrations from './WatchMcpIntegrations'
 import WatchMediaSettings from './WatchMediaSettings'
@@ -41,6 +42,9 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('watch')
   const [health, setHealth] = useState<'ready' | 'offline'>('ready')
   const main = useRef<HTMLElement>(null)
+  const [logoutState, setLogoutState] = useState<'idle' | 'stopping' | 'failed'>('idle')
+  const stopping = useRef<OperatorApi | null>(null)
+  const watchControls = useRef<WatchDeskControls | null>(null)
 
   const endSession = useCallback((current: OperatorApi) => {
     if (active.current !== current) return
@@ -63,6 +67,7 @@ export default function App() {
     setPaused(Boolean(initial?.safety?.paused))
     setTab('watch')
     setHealth('ready')
+    setLogoutState('idle')
   }, [endSession])
 
   const refreshStatus = useCallback(async () => {
@@ -147,13 +152,16 @@ export default function App() {
   }, [api, refreshStatus])
 
   async function logout() {
-    if (active.current) {
-      const current = active.current
-      try {
-        const state = await current.get<{ id: string }>('/v1/watch/state')
-        if (state.id) await current.post('/v1/watch/stop', { id: state.id })
-      } catch { /* ignore when host already stopped */ }
-      endSession(current)
+    const current = active.current
+    if (!current || stopping.current === current) return
+    stopping.current = current
+    try { watchControls.current?.holdForLogout() } catch { /* Backend emergency stop must still run. */ }
+    setLogoutState('stopping')
+    try {
+      const stopped = await stopForLogout(current, () => endSession(current))
+      if (!stopped && active.current === current) setLogoutState('failed')
+    } finally {
+      if (stopping.current === current) stopping.current = null
     }
   }
 
@@ -208,10 +216,15 @@ export default function App() {
             <span className={`status-pill ${health}`}>
               <span className="signal-dot" />{health === 'ready' ? '本机已连接' : '连接中断'}
             </span>
-            <button className="button secondary logout" type="button" onClick={logout}>退出</button>
+            <button className="button secondary logout" type="button" disabled={logoutState === 'stopping'} onClick={logout}>
+              {logoutState === 'stopping' ? '正在停止…' : '退出'}
+            </button>
           </div>
         </header>
         <main className="workspace-content" id="main-content" tabIndex={-1} ref={main}>
+          {logoutState === 'failed' && <p className="notice error" role="alert">
+            停止后端陪看失败，后台可能仍在运行（含自动送礼），请重试退出或直接关闭启动窗口。
+          </p>}
           {health !== 'ready' && (
             <p className="notice error" role="status">
               暂时连不上本地服务，页面保留的是上次读取的状态。
@@ -220,6 +233,7 @@ export default function App() {
           <div hidden={tab !== 'watch' && tab !== 'safety'}>
             <WatchDesk
               api={api}
+              controls={watchControls}
               paused={paused}
               budgetOnly={tab === 'safety'}
               visible={tab === 'watch' || tab === 'safety'}
@@ -232,7 +246,9 @@ export default function App() {
             <PersonaStudio api={api} desktop onSandbox={() => navigate('dashboard')} />
           )}
           {tab === 'dashboard' && <WatchSandboxStats api={api} onNavigate={navigate} />}
-          {tab === 'perception' && <WatchMediaSettings api={api} />}
+          {tab === 'perception' && <WatchMediaSettings api={api} onAudioOffSaved={() => {
+            if (active.current === api) watchControls.current?.audioOffSaved()
+          }} />}
           {tab === 'integrations' && <WatchMcpIntegrations api={api} />}
         </main>
         <footer className="workspace-foot">LIVE AI VIEWER <span>AI 观众 · 互动权限由你设置</span></footer>

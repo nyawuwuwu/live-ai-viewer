@@ -9,25 +9,36 @@ import pytest
 
 from live_ai_viewer.server import companion, watch_api_runner, watch_sessions
 from live_ai_viewer.server.hidden_client import HiddenClient
+from live_ai_viewer.server.private_state import ensure_private_directory
 from live_ai_viewer.server.watch import Watch
 from live_ai_viewer.server.watch_sessions import SessionStore
 
 
+def _cli_workspace_fixture(root):
+    # Match the desktop's legitimate setup, without launching it or a CLI.
+    ensure_private_directory(root / ".runtime")
+    ensure_private_directory(root / ".runtime" / "data")
+    deployment = root / ".deployment"
+    deployment.mkdir(parents=True, exist_ok=True)
+    (deployment / "watch-mcp.py").write_text("# fake bridge", encoding="utf-8")
+    (deployment / "agy-companion-settings.json").write_text('{"permissions":{}}', encoding="utf-8")
+
+
 def test_live_readiness_and_text_only(tmp_path):
     w = Watch(tmp_path)
-    w.source, w.ident = "page", "current"
+    w.source, w.ident, w.room = "page", "current", "42"
     w.ingest({"status": "waiting"})
     assert not w.ready()
-    w.ingest({"status": "chat_only", "lines": ["测试"], "exactRoom": True})
+    w.ingest({"status": "chat_only", "lines": ["测试"], "exactRoom": True, "resolvedRoomId": "42"})
     assert w.ready()
     w.authorize(True)
     assert not w.can_write()
     w.ingest({"status": "playing", "lines": ["更新"], "exactRoom": False})
     assert not w.can_write()
-    w.ingest({"status": "playing", "lines": ["再更新"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["再更新"], "exactRoom": True, "resolvedRoomId": "42"})
     assert w.can_write()
     w.outputs.chat = w.outputs.gift = True
-    w.ingest({"status": "chat_only", "lines": ["只有文字"], "exactRoom": True})
+    w.ingest({"status": "chat_only", "lines": ["只有文字"], "exactRoom": True, "resolvedRoomId": "42"})
     assert not w.can_write() and not w.outputs.chat and not w.outputs.gift
     w.last_input = time.monotonic() - 31
     assert not w.ready()
@@ -41,11 +52,10 @@ async def test_launch_revoke_and_filter_secrets(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("LIVE_AI_VIEWER_API_TOKEN", "private")
     monkeypatch.setenv("BILIBILI_KEY", "private")
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
-    (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text('{"permissions":{"allow":[]}}', encoding="utf-8")
+    _cli_workspace_fixture(tmp_path)
     w = Watch(tmp_path)
     await w.start({"source": "share"})
-    w.authorize(True)
+    w.authorize(True, mode="managed_cli")
     w.outputs.chat = w.outputs.gift = True
     commands = []
     started = asyncio.Event()
@@ -100,7 +110,9 @@ def test_prepare_agy_settings_hardens_deny_without_blocking_frame(tmp_path, monk
     from pathlib import Path
 
     (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".runtime" / "data").mkdir(parents=True, exist_ok=True)
+    runtime = tmp_path / ".runtime"
+    ensure_private_directory(runtime)
+    ensure_private_directory(runtime / "data")
     base = tmp_path / ".deployment" / "agy-companion-settings.json"
     # Even if a legacy base file includes the unsupported top-level "tools" key,
     # generated runtime settings must emit only valid "permissions".
@@ -114,14 +126,12 @@ def test_prepare_agy_settings_hardens_deny_without_blocking_frame(tmp_path, monk
         }),
         encoding="utf-8",
     )
-    monkeypatch.setattr(companion, "assert_private_state_path", lambda *_a, **_kw: None)
-
     out_path = companion._prepare_agy_settings(tmp_path, base)
     assert out_path == tmp_path / ".runtime" / "data" / "agy-companion-settings.json"
     cfg = json.loads(out_path.read_text(encoding="utf-8"))
     assert set(cfg) == {"permissions"}
     perms = cfg["permissions"]
-    frame_norm = str((tmp_path / "陪看助手" / ".live-frame.jpg").resolve()).replace("\\", "/")
+    frame_norm = str(companion.agy_frame_path(tmp_path).resolve()).replace("\\", "/")
     assert "mcp(live_companion/watch_live)" in perms["allow"]
     assert "mcp(live_companion/reply_to_live)" in perms["allow"]
     assert "mcp(live_companion/gift_to_live)" in perms["allow"]
@@ -130,9 +140,11 @@ def test_prepare_agy_settings_hardens_deny_without_blocking_frame(tmp_path, monk
     assert "command(*)" in perms["deny"]
     assert "run_command(*)" in perms["deny"]
     runtime_norm = str((tmp_path / ".runtime").resolve()).replace("\\", "/")
-    assert f"read_file({runtime_norm})" in perms["deny"]
+    assert f"read_file({runtime_norm})" not in perms["deny"]
+    assert all(f"read_file({runtime_norm}/{name})" in perms["deny"]
+               for name in ("data", "edge-watch", "watch-bridge.json"))
     companion_norm = str((tmp_path / "陪看助手").resolve()).replace("\\", "/")
-    assert f"read_file({companion_norm})" not in perms["deny"]
+    assert f"read_file({companion_norm})" in perms["deny"]
 
     repo_settings = Path(__file__).resolve().parents[1] / ".deployment" / "agy-companion-settings.json"
     repo_cfg = json.loads(repo_settings.read_text(encoding="utf-8"))
@@ -164,7 +176,7 @@ def test_sync_workspace_mcp_configs_uses_runtime_paths(tmp_path):
 @pytest.mark.asyncio
 async def test_launcher_failure_releases_access(tmp_path, monkeypatch):
     w = Watch(tmp_path)
-    w.authorize(True)
+    w.authorize(True, mode="managed_cli")
     w.outputs.gift = True
     monkeypatch.setattr(companion, "installed_cli", lambda _: None)
     w.runner.launch("agy", w)
@@ -214,11 +226,7 @@ async def test_hidden_client_on_line_before_truncation(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["codex", "agy"])
 async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path, monkeypatch, kind):
-    (tmp_path / ".runtime" / "data").mkdir(parents=True)
-    (tmp_path / ".deployment").mkdir()
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text(
-        '{"permissions":{"allow":[]}}', encoding="utf-8",
-    )
+    _cli_workspace_fixture(tmp_path)
     monkeypatch.setattr(watch_sessions, "assert_private_state_path", lambda *_a, **_kw: None)
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
 
@@ -229,8 +237,8 @@ async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path,
 
     monkeypatch.setattr(w, "_worker", noop_worker)
     await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["开播了"]})
-    w.authorize(True)
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["开播了"]})
+    w.authorize(True, mode="managed_cli")
 
     sid = "active-session-12345"
     init_line = (
@@ -257,30 +265,30 @@ async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path,
     monkeypatch.setattr(HiddenClient, "run", run)
     w.runner.launch(kind, w)
     await asyncio.wait_for(w.runner.task, 4)
-    assert w.runner.phase == "done"
+    assert w.runner.phase == "idle" and not w.allowed  # terminal state revoked the process
     assert len(runs) == 2
     assert sid not in runs[0] and sid in runs[1]
     assert reader_epochs[0] == reader_epochs[1]
     assert SessionStore(tmp_path).get(kind, "room:42") == sid
 
     # Re-launching for the same verified room defaults to resuming the persisted session.
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["又开播了"]})
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["又开播了"]})
     assert w.snapshot()["sessions"][kind] is True
-    w.authorize(True)
+    w.authorize(True, mode="managed_cli")
     w.runner.launch(kind, w)
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["重启后的新输入"]})
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["重启后的新输入"]})
     await asyncio.wait_for(w.runner.task, 2)
     assert len(runs) == 3
     assert sid in runs[2] and reader_epochs[2] != reader_epochs[1]
 
     # Explicitly clearing the saved session starts a fresh conversation.
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["清会话前"]})
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["清会话前"]})
     assert w.snapshot()["sessions"][kind] is True
     assert w.runner.sessions.clear("room:42", kind) is True
     assert w.snapshot()["sessions"][kind] is False
-    w.authorize(True)
+    w.authorize(True, mode="managed_cli")
     w.runner.launch(kind, w)
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["新会话输入"]})
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["新会话输入"]})
     await asyncio.wait_for(w.runner.task, 2)
     assert len(runs) == 4
     assert sid not in runs[3]
@@ -290,10 +298,7 @@ async def test_cli_default_resumes_persisted_session_per_verified_room(tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["codex", "agy"])
 async def test_stale_session_auto_falls_back_to_fresh_run(tmp_path, monkeypatch, kind):
-    (tmp_path / ".deployment").mkdir()
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text(
-        '{"permissions":{"allow":[]}}', encoding="utf-8",
-    )
+    _cli_workspace_fixture(tmp_path)
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
     w = Watch(tmp_path)
 
@@ -302,8 +307,8 @@ async def test_stale_session_auto_falls_back_to_fresh_run(tmp_path, monkeypatch,
 
     monkeypatch.setattr(w, "_worker", noop_worker)
     await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "exactRoom": True, "lines": ["开播了"]})
-    w.authorize(True)
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["开播了"]})
+    w.authorize(True, mode="managed_cli")
 
     sid = "stale-session-12345"
     init_line = (
@@ -332,17 +337,14 @@ async def test_stale_session_auto_falls_back_to_fresh_run(tmp_path, monkeypatch,
     await asyncio.wait_for(w.runner.task, 4)
     assert len(main_calls) == 3
     assert sid not in main_calls[0] and sid in main_calls[1] and sid not in main_calls[2]
-    assert w.runner.phase == "done"
+    assert w.runner.phase == "idle" and not w.allowed  # terminal state revoked the process
     await w.stop()
 
 
 @pytest.mark.asyncio
 async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkeypatch):
-    (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text('{"permissions":{"allow":[]}}', encoding="utf-8")
+    _cli_workspace_fixture(tmp_path)
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
-    (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text('{"permissions":{"allow":[]}}', encoding="utf-8")
     bridge_path = str(tmp_path / ".deployment/watch-mcp.py")
 
     # Case 1: disabled entry gets re-enabled without mcp add
@@ -359,7 +361,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     monkeypatch.setattr(HiddenClient, "run", run_disabled)
     w1 = Watch(tmp_path)
     await w1.start({"source": "share"})
-    w1.authorize(True)
+    w1.authorize(True, mode="managed_cli")
     w1.runner.launch("agy", w1)
     await w1.runner.task
     assert calls_1[1][1:] == ["mcp", "enable", "live_companion"]
@@ -377,7 +379,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
     monkeypatch.setattr(HiddenClient, "run", run_stale)
     w2 = Watch(tmp_path)
     await w2.start({"source": "share"})
-    w2.authorize(True)
+    w2.authorize(True, mode="managed_cli")
     w2.runner.launch("agy", w2)
     await w2.runner.task
     assert calls_2[1][1:4] == ["mcp", "add", "live_companion"]
@@ -385,8 +387,7 @@ async def test_agy_mcp_re_enables_disabled_and_fixes_stale_path(tmp_path, monkey
 
 @pytest.mark.asyncio
 async def test_unlimited_auto_continue_circuit_breaker_and_hide_cli_option(tmp_path, monkeypatch):
-    (tmp_path / ".deployment").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".deployment" / "agy-companion-settings.json").write_text('{"permissions":{"allow":[]}}', encoding="utf-8")
+    _cli_workspace_fixture(tmp_path)
     monkeypatch.setattr(companion, "installed_cli", lambda k: k)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(companion.asyncio, "sleep", lambda _s: real_sleep(0))
@@ -398,9 +399,9 @@ async def test_unlimited_auto_continue_circuit_breaker_and_hide_cli_option(tmp_p
 
     monkeypatch.setattr(w, "_worker", noop_worker)
     await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "lines": ["开播了"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["开播了"], "exactRoom": True, "resolvedRoomId": "42"})
     w.media.update({"hide_cli": False, "reply_cooldown_sec": 15, "audio_mode": "api"})
-    w.authorize(True)
+    w.authorize(True, mode="managed_cli")
 
     seen_calls: list[tuple[list[str], int | None, bool]] = []
     sid = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
@@ -487,8 +488,10 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
     monkeypatch.setattr(w, "_worker", noop_worker)
     await w.start({"source": "page", "room": "42", "note": "多接梗"})
 
-    # 1. Fails cleanly when Direct API is unconfigured
-    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"})
+    # 1. A formally verified synthetic page reaches the unconfigured-API gate.
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["合成直播输入"]})
+    assert w.ready() and w.history_scope() == "room:42"
+    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"}, mode="managed_api")
     w.runner.launch("api", w)
     await w.runner.task
     assert w.runner.phase == "error"
@@ -496,7 +499,7 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
 
 
     first_turn_persisted = asyncio.Event()
-    gift_processed = asyncio.Event()
+    vision_turn_processed = asyncio.Event()
     vision_watch_requested = asyncio.Event()
     owner_opted_in = asyncio.Event()
     real_agent = w.agent
@@ -505,12 +508,12 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
         if payload.get("action") == "watch":
             if payload.get("after", 0) > 0:
                 first_turn_persisted.set()
+                if w.media.get().llm_api_vision:
+                    vision_turn_processed.set()
             elif w.media.get().llm_api_vision:
                 vision_watch_requested.set()
                 await owner_opted_in.wait()
         result = await real_agent(payload)
-        if payload.get("action") == "gift":
-            gift_processed.set()
         return result
 
     monkeypatch.setattr(w, "agent", observe_model_loop)
@@ -542,16 +545,16 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
         watch_api_runner, "_new_model_client",
         lambda _: httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(500))),
     )
-    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"})
+    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"}, mode="managed_api")
     w.runner.launch("api", w)
-    w.ingest({"status": "playing", "jpeg": frame_b64, "lines": ["观众A: 开播啦"], "exactRoom": True})
+    w.ingest({"status": "playing", "jpeg": frame_b64, "lines": ["观众A: 开播啦"], "exactRoom": True, "resolvedRoomId": "42"})
     await asyncio.wait_for(first_turn_persisted.wait(), 2)
     assert len(w.replies) == 1
     assert w.replies[0]["text"] == "前排报道"
     assert seen_calls[0] == ("deepseek-chat", 0, "")
 
     # Turn 2 stays gated within cooldown coalescing window; stream goes offline -> clean "done" exit
-    w.ingest({"status": "playing", "lines": ["观众B: 今天玩啥"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["观众B: 今天玩啥"], "exactRoom": True, "resolvedRoomId": "42"})
     task = w.runner.task
     w.ingest({"status": "offline"})
     if task is not None:
@@ -576,9 +579,12 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
         return "ok", '{"action":"reply_and_gift","text":"支持一波","gift":{"name":"人气票","unit":1,"quantity":5}}'
 
     monkeypatch.setattr(watch_api_runner, "call_llm_api", fake_call_vision)
-    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"})
+    # Re-attest after the simulated offline state; launch then awaits fresh input.
+    w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["重新核验合成房间"]})
+    assert w.ready() and w.history_scope() == "room:42"
+    w.authorize(True, {"name": "小橘", "instructions": "毒舌可爱"}, mode="managed_api")
     w.runner.launch("api", w)
-    w.ingest({"status": "playing", "jpeg": frame_b64, "lines": ["观众C: 冲冲冲"], "exactRoom": True})
+    w.ingest({"status": "playing", "jpeg": frame_b64, "lines": ["观众C: 冲冲冲"], "exactRoom": True, "resolvedRoomId": "42"})
     await asyncio.wait_for(vision_watch_requested.wait(), 2)
     assert not w.outputs.chat and not w.outputs.gift and w.can_write()
     # Explicitly opt in on this authorized, fresh run.
@@ -586,12 +592,12 @@ async def test_api_companion_lifecycle_vision_reply_gift_and_memory(tmp_path, mo
     w.outputs.gift = True
     w.receive({"menu": [{"name": "人气票", "unit": 1, "singleOnly": True}], "revision": w.outputs.revision})
     owner_opted_in.set()
-    await asyncio.wait_for(gift_processed.wait(), 2)
+    await asyncio.wait_for(vision_turn_processed.wait(), 2)
     assert w.runner.resumed is True
     assert reused_histories == [(2, True)]  # 1 completed turn (2 messages) from prior run + attached JPEG
     assert ("chat", {"text": "支持一波"}) in submitted
-    # singleOnly caps quantity to 1
-    assert ("gift", {"name": "人气票", "unit": 1, "quantity": 1}) in submitted
+    # A five-item request for a single-only gift is rejected, not rewritten.
+    assert not any(kind == "gift" for kind, _ in submitted)
     task2 = w.runner.task
     w.authorize(False)
     if task2 is not None:

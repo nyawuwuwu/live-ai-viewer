@@ -1,73 +1,34 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import type { OperatorApi } from './api';
 import {
   catalogStorageKey,
-  loadCachedCatalog,
-  readModelCatalog,
-  saveCachedCatalog,
+  CatalogSession,
+  IDLE_CATALOG,
+  type CatalogView,
   type CatalogApiInput,
-  type CatalogModel,
-  type CatalogResult,
   type CatalogSource,
 } from './watchModelCatalog';
 
 const NAMES = { api: 'API', codex: 'Codex', agy: '反重力' };
-type CatalogView =
-  | (CatalogResult & { cached?: boolean })
-  | { status: 'idle' | 'loading'; models: CatalogModel[]; truncated: false; cached?: boolean };
-const IDLE: CatalogView = { status: 'idle', models: [], truncated: false };
-
-function initialView(source: CatalogSource, input?: CatalogApiInput): CatalogView {
-  const cached = loadCachedCatalog(source, input);
-  return cached ? { ...cached, cached: true } : IDLE;
-}
-
-// Each source has its own request. A transport may still resolve *after* abort.
-export function useModelCatalog(api: OperatorApi, source: CatalogSource, input?: CatalogApiInput) {
-  const current = useRef<AbortController | null>(null);
+export function useModelCatalog(api: OperatorApi, source: CatalogSource, input?: CatalogApiInput, credentialRevision = 0) {
+  const [session] = useState(() => new CatalogSession());
   const scopeKey = catalogStorageKey(source, input);
-  const [view, setView] = useState<CatalogView>(() => initialView(source, input));
-
+  const [view, setView] = useState<CatalogView>(IDLE_CATALOG);
   useLayoutEffect(() => {
-    setView(initialView(source, input));
-    return () => {
-      current.current?.abort();
-      current.current = null;
-    };
-    // Re-sync cached list only when API client, source, or target endpoint scope changes.
+    session.bind(api, source, input, credentialRevision, setView);
+    return () => session.cancel();
+    // Only actual credential changes matter, not a new draft object of the same value.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, scopeKey]);
-
-  async function refresh() {
-    current.current?.abort();
-    const request = new AbortController();
-    current.current = request;
-    setView(prev => ({ status: 'loading', models: prev.models, truncated: false, cached: prev.cached }));
-    const result = await readModelCatalog(api, source, input, request.signal);
-    if (current.current === request && !request.signal.aborted) {
-      current.current = null;
-      if (result.status === 'ok' || result.status === 'empty') {
-        saveCachedCatalog(source, input, result);
-        setView({ ...result, cached: false });
-      } else {
-        const cached = loadCachedCatalog(source, input);
-        setView({
-          ...result,
-          models: cached?.models ?? [],
-          truncated: cached?.truncated ?? false,
-          cached: Boolean(cached),
-        });
-      }
-    }
-  }
-  return { view, refresh };
+  }, [session, api, source, scopeKey, input?.api_key, input?.clear_key, credentialRevision]);
+  return { view, refresh: () => session.refresh() };
 }
 
 function statusText(view: CatalogView, source: CatalogSource) {
   switch (view.status) {
-    case 'idle': return '尚未获取，点击按钮获取并保存列表，或下方手填 ID。';
+    case 'idle': return '尚未获取，点击按钮获取列表，或下方手填 ID。';
     case 'loading': return '正在获取…';
     case 'ok':
+      if (view.sessionOnly) return `本次获取 ${view.models.length} 个模型${view.truncated ? '（仅显示部分结果）' : ''}。草稿密钥对应的列表仅在当前页面保留。`;
       return view.cached
         ? `已加载上次保存的 ${view.models.length} 个模型${view.truncated ? '（仅显示部分结果）' : ''}。`
         : `本次获取并保存 ${view.models.length} 个模型${view.truncated ? '（仅显示部分结果）' : ''}。`;
@@ -118,7 +79,7 @@ export function CatalogPicker({
         </option>
         {!listed && modelId !== '' && <option value="manual" disabled>当前已填：{modelId}</option>}
         {view.models.length > 0 && (
-          <optgroup label={view.cached ? '已保存的模型列表' : '本次获取的模型'}>
+          <optgroup label={view.cached ? '上次获取的模型列表' : '本次获取的模型'}>
             {view.models.map(model => <option key={model.id} value={'id:' + model.id}>
               {model.id}
             </option>)}

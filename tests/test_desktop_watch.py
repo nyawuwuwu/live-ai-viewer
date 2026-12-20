@@ -122,7 +122,7 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
     w = Watch(tmp_path)
     monkeypatch.setattr(w, "_worker", lambda: asyncio.sleep(0))
     await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "lines": ["第一条"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["第一条"], "exactRoom": True, "resolvedRoomId": "42"})
     w.authorize(True)
     read = {"action": "watch", "client": "c1"}
     first = await w.agent(read)
@@ -134,7 +134,7 @@ async def test_watch_mcp_forwards_wait_and_long_poll_ignores_spurious_signal(tmp
     await asyncio.sleep(0.05)
     assert not waiter.done()
 
-    w.ingest({"status": "playing", "lines": ["新弹幕"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["新弹幕"], "exactRoom": True, "resolvedRoomId": "42"})
     second = await asyncio.wait_for(waiter, 1)
     assert second["updated"] is True
     assert list(second["lines"])[-1] == "新弹幕"
@@ -169,7 +169,7 @@ async def test_desktop_session_reset_endpoint(tmp_path, monkeypatch):
         state = await client.get("/v1/watch/state", headers=headers)
         assert state.status_code == 200
         assert state.json()["sessions"] == {"codex": False, "agy": False, "api": False}
-        desktop.watch.ingest({"status": "playing", "exactRoom": True, "lines": ["正在直播"]})
+        desktop.watch.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["正在直播"]})
         state = await client.get("/v1/watch/state", headers=headers)
         assert state.json()["sessions"] == {"codex": True, "agy": True, "api": True}
 
@@ -199,7 +199,7 @@ async def test_desktop_session_reset_endpoint(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_adaptive_frame_diff_gate_and_audio_modes(tmp_path, monkeypatch):
     w = Watch(tmp_path)
-    await w.start({"source": "share"})
+    await w.start({"source": "share", "allow_cloud_audio": True})
     w.media.update({
         "image_fast_sec": 5,
         "image_slow_sec": 30,
@@ -386,28 +386,37 @@ async def test_share_mode_writer_and_media_http_routes(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_delta_dedup_coalescing_agy_frame_and_local_asr(tmp_path):
+    from live_ai_viewer.server.private_state import create_private_directory
+
+    # Model the deployed launcher's private state layout. The ordinary CLI
+    # workspace does not need owner-only ACLs and never receives the JPEG.
+    create_private_directory(tmp_path / ".runtime")
+    create_private_directory(tmp_path / ".runtime" / "data")
     w = Watch(tmp_path)
     await w.start({"source": "share"})
     w.runner.kind = "agy"
+    w.runner.bridge_generation = "synthetic-owned-cli"
+    w.runner._cli_stream_end_count = w.stream_end_count
+    managed = {"client": "c1", "managed_run": w.runner.bridge_generation}
     w.media.update({
         "audio_mode": "off",
         "audio_interval_sec": 6,
         "reply_cooldown_sec": 5,
     })
-    w.authorize(True, {"name": "小橘", "instructions": "人设全文"})
+    w.authorize(True, {"name": "小橘", "instructions": "人设全文"}, mode="managed_cli")
 
     # 1. Initial read returns full persona, note, frame_path (no jpeg base64 for agy), and no audio in off mode
     loud_wav = base64.b64encode(make_test_wav(0.5, 440.0)).decode("ascii")
     w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["第一句"], "wav": loud_wav})
-    first = await w.agent({"action": "watch", "client": "c1", "after": 0})
+    first = await w.agent({"action": "watch", **managed, "after": 0})
     assert first["updated"] is True
     assert first["persona"]["name"] == "小橘"
     assert first["lines"] == ["第一句"]
     assert first["jpeg"] == ""
     assert first["has_audio"] is False
     assert first["frame_path"].endswith(".live-frame.jpg")
-    frame_file = tmp_path / "陪看助手" / ".live-frame.jpg"
-    assert frame_file.is_file()
+    frame_file = tmp_path / ".runtime" / "agy-frame" / ".live-frame.jpg"
+    assert frame_file.is_file() and not (tmp_path / "陪看助手" / ".live-frame.jpg").exists()
 
     # 2. In off mode, another loud WAV must NOT bump version or wake watch_live
     v_before = w.version
@@ -416,14 +425,14 @@ async def test_delta_dedup_coalescing_agy_frame_and_local_asr(tmp_path):
 
     # 3. Delta read omits unchanged persona/note and sends only new lines; changing persona re-sends it
     w.ingest({"status": "playing", "lines": ["第二句"]})
-    second = await w.agent({"action": "watch", "client": "c1", "after": first["version"]})
+    second = await w.agent({"action": "watch", **managed, "after": first["version"]})
     assert second["updated"] is True
     assert second["lines"] == ["第二句"]
     assert "persona" not in second and "note" not in second
 
     w.persona = {"name": "小橘", "instructions": "新版人设"}
     w.ingest({"status": "playing", "lines": ["第三句"]})
-    third = await w.agent({"action": "watch", "client": "c1", "after": second["version"]})
+    third = await w.agent({"action": "watch", **managed, "after": second["version"]})
     assert third["lines"] == ["第三句"]
     assert third["persona"]["instructions"] == "新版人设"
 
@@ -476,7 +485,7 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
     monkeypatch.setattr(w, "_worker", noop_worker)
 
     ident = await w.start({"source": "page", "room": "42"})
-    w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["观众1: 大家好"], "exactRoom": True, "loggedIn": True, "chatMaxLength": 20})
+    w.ingest({"status": "playing", "jpeg": _FRAME, "lines": ["观众1: 大家好"], "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True, "chatMaxLength": 20})
     w.authorize(True, {"name": "小橘", "instructions": "初始人设"})
     assert w.can_write()
 
@@ -484,7 +493,7 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
     view1 = await w.agent({"action": "watch", "client": "c1", "after": 0})
     assert view1["chat_max_length"] == 20
     await w.agent({"action": "reply", "client": "c1", "turn": view1["turn"], "text": "这波不亏"})
-    w.ingest({"status": "playing", "lines": ["小橘: 这波不亏", "观众2: 666"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["小橘: 这波不亏", "观众2: 666"], "exactRoom": True, "resolvedRoomId": "42"})
     view2 = await w.agent({"action": "watch", "client": "c1", "after": view1["version"]})
     assert view2["lines"] == ["小橘: 这波不亏", "观众2: 666"]
 
@@ -495,15 +504,15 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
 
     # 3. Persona hot-sync updates running companion on next watch_live read
     w.sync_persona({"name": "小橘", "instructions": "热更新人设"})
-    w.ingest({"status": "playing", "lines": ["观众3: 再来"], "exactRoom": True})
+    w.ingest({"status": "playing", "lines": ["观众3: 再来"], "exactRoom": True, "resolvedRoomId": "42"})
     view3 = await w.agent({"action": "watch", "client": "c1", "after": view2["version"]})
     assert view3["persona"]["instructions"] == "热更新人设"
 
     # 4. Guest mode (loggedIn=False) immediately disables outputs and blocks can_write()
     w.outputs.chat = True
-    w.ingest({"status": "playing", "lines": ["游客弹幕"], "exactRoom": True, "loggedIn": False})
+    w.ingest({"status": "playing", "lines": ["游客弹幕"], "exactRoom": True, "resolvedRoomId": "42", "loggedIn": False})
     assert not w.logged_in and not w.can_write() and not w.outputs.chat
-    w.ingest({"status": "playing", "lines": ["登录弹幕"], "exactRoom": True, "loggedIn": True})
+    w.ingest({"status": "playing", "lines": ["登录弹幕"], "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True})
     assert w.logged_in and w.can_write()
 
     # 5. HTTP endpoints: whitelist, rescan, and preflight
@@ -541,7 +550,7 @@ async def test_p0_p1_echo_guest_keepalive_persona_sync_whitelist_and_preflight(t
         assert rp.status_code == 200
         assert set(rp.json().keys()) == {
             "node", "playwright", "edge", "codex", "agy",
-            "audio_mode", "audio_ready", "llm_api_ready", "llm_api_model",
+            "audio_mode", "audio_ready", "llm_api_ready", "llm_api_model", "probe_errors",
         }
 
         async def fake_test_llm(_ms):
@@ -652,7 +661,7 @@ async def test_quick_launch_checks_room_source_and_config_before_grant(tmp_path,
         payload = {"id": ident, "room": "42", "kind": "api"}
         result = await client.post("/v1/watch/client", json=payload)
         assert result.status_code == 409 and result.json()["error"] == "room_unverified"
-        w.ingest({"status": "playing", "jpeg": _FRAME, "exactRoom": True})
+        w.ingest({"status": "playing", "jpeg": _FRAME, "exactRoom": True, "resolvedRoomId": "42"})
         result = await client.post("/v1/watch/client", json={**payload, "room": "43"})
         assert result.status_code == 409 and result.json()["error"] == "room_unverified"
         for kind in ("api", "agy", "codex"):

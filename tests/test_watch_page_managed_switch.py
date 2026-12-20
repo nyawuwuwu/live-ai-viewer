@@ -62,7 +62,7 @@ async def test_switch_from_codex_to_api_waits_for_fresh_verified_page_input(tmp_
 
     def sample(marker, label, **extra):
         return {
-            "status": "playing", "exactRoom": True, "loggedIn": True,
+            "status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
             "observationEpoch": watch._reader_observation_epoch,
             "audioEpoch": watch._reader_audio_epoch,
             "jpeg": _frame(marker), "lines": [label], **extra,

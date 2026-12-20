@@ -60,6 +60,7 @@ class OwnerInbox:
         self.run = self.ident = self.reason = self.notice = ""
         self.sequence = 0
         self.state = "idle"
+        self.delivered_to_cli = False
         self._pending: OwnerMessage | None = None
         self._history: deque[dict[str, str | int]] = deque(maxlen=MAX_RECEIPT_HISTORY)
         self._echo_guards: deque[tuple[float, _QuoteKey]] = deque(maxlen=MAX_ECHO_GUARDS)
@@ -113,6 +114,10 @@ class OwnerInbox:
         self.expire(now)
         message, self._pending = self._pending, None
         if message is not None:
+            if not api:
+                # Survives end()/revoke: CLI history is reusable only for runs
+                # that never received the operator's private note.
+                self.delivered_to_cli = True
             next_state = "sending" if api else "forwarded"
             self.state = next_state
             if record := self._find_record(message.ident):

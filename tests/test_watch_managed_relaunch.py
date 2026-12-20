@@ -72,7 +72,7 @@ async def test_new_managed_run_after_stop_never_uses_prior_observation(tmp_path,
             if source == "share":
                 return {"id": ident, "capture_epoch": watch.capture_epoch, "jpeg": _image(mark)}
             return {
-                "status": "playing", "exactRoom": True, "loggedIn": True,
+                "status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
                 "observationEpoch": watch._reader_observation_epoch,
                 "audioEpoch": watch._reader_audio_epoch, "jpeg": _image(mark),
                 "lines": ["当前图文：" + mark.decode()],

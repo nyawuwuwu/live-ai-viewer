@@ -16,7 +16,7 @@ from live_ai_viewer.server.private_state import assert_private_state_path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = secrets.token_urlsafe(24)
-RUN = os.environ.get("LIVE_AI_VIEWER_BRIDGE_RUN", "")
+RUN = os.environ.get("LIVE_AI_VIEWER_BRIDGE_RUN")
 mcp = FastMCP(
     "live_companion",
     log_level="ERROR",
@@ -37,7 +37,9 @@ async def call(action, **kwargs):
         if settings["port"] != 8765 or not valid_token(settings["token"]):
             raise ValueError
         payload = {"client": CLIENT, "action": action, **kwargs}
-        if RUN:
+        # An absent marker denotes an external bridge. A malformed/empty
+        # managed marker must not silently become an external request.
+        if RUN is not None:
             payload["managed_run"] = RUN
         async with httpx.AsyncClient(trust_env=False, timeout=32, follow_redirects=False) as client:
             response = await client.post(

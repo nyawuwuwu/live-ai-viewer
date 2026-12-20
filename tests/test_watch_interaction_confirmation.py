@@ -34,7 +34,7 @@ async def test_pending_confirmation_cannot_arm_preview_or_reuse_previous_room_ru
     ) as http:
         ident = (await http.post("/v1/watch/start", json={"source": "page", "room": "42"})).json()["id"]
         try:
-            w.ingest({"status": "playing", "exactRoom": True, "loggedIn": True, "jpeg": FRAME})
+            w.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True, "jpeg": FRAME})
             assert (await http.post("/v1/watch/access", json={"id": ident, "allow": True})).is_success
             assert w.can_write() and not w.outputs.chat and not w.outputs.gift
             confirmation = {"room": "42", "run": "not-started", "room_epoch": w.room_verification_epoch,
@@ -74,8 +74,14 @@ async def test_pending_confirmation_cannot_arm_preview_or_reuse_previous_room_ru
             review = await activate()
             assert review.status_code == 409 and review.json()["error"] == "gift_review_required"
             assert not w.outputs.chat and not w.outputs.gift
-            # This is a separate fixture state with no unresolved receipt.
-            w.outputs.gift_history.clear()
+            # An acknowledgement is review only: no action, no settlement and
+            # no armed permission before an independent fresh confirmation.
+            offer = (await http.get("/v1/watch/state")).json()["outputs"]["review_receipt"]
+            ack = await http.post("/v1/watch/gift-review/ack", json={
+                "id": ident, "revision": w.outputs.revision, "review_token": offer["token"],
+            })
+            assert ack.is_success and ack.json()["unknown_reviewed"] and not ack.json()["gift"]
+            assert caps["used"] == 3 and w.outputs.gift_history[-1]["delivery"] == "unknown"
             answer = await activate()
             assert answer.is_success and answer.json()["chat"] and answer.json()["gift"]
             assert not w.outputs.menu and not w.pending and caps["used"] == 3

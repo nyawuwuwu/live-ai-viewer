@@ -63,6 +63,51 @@ test('wait timeout has no client launch or writer permission side effect', async
   assert.deepEqual(f.posts.map(([path]) => path), ['/v1/watch/start'])
 })
 
+
+test('logout hold aborts the ready read, never launches, and retains an explicit stop', async () => {
+  const f = fixture()
+  let readEntered!: (signal: AbortSignal) => void
+  let release!: (state: typeof ready) => void
+  const reading = new Promise<AbortSignal>(resolve => {readEntered = resolve})
+  const lateResponse = new Promise<typeof ready>(resolve => {release = resolve})
+  const api = {...f.api, get: <T>(_path: string, signal?: AbortSignal) => {
+    readEntered(signal!)
+    return lateResponse as Promise<T> // Deliberately ignores transport cancellation
+  }}
+  const stages: string[] = []
+  const job = beginQuickWatch(api, request, stage => stages.push(stage))
+  const signal = await reading
+  job.holdForLogout()
+  assert.equal(signal.aborted, true)
+  release(ready)
+  let finished = false
+  void job.done.then(() => {finished = true})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  assert.deepEqual(stages, ['waiting', 'held'])
+  assert.deepEqual(f.posts, [['/v1/watch/start', {source:'page', room}]])
+  job.holdForLogout()
+  job.cancel()
+  await job.done
+  assert.deepEqual(f.posts.slice(1), [['/v1/watch/stop', {id}]])
+  assert.deepEqual(stages, ['waiting', 'held', 'cancelling'])
+})
+
+test('logout before the start acknowledgement never polls or launches, but can stop the exact late watch', async () => {
+  let started!: (value: {id:string}) => void
+  const result = new Promise<{id:string}>(resolve => {started = resolve})
+  const f = fixture([ready], {'/v1/watch/start': () => result})
+  const job = beginQuickWatch(f.api, request, () => {})
+  job.holdForLogout()
+  started({id})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.polls(), 0)
+  assert.deepEqual(f.posts.map(([path]) => path), ['/v1/watch/start'])
+  job.cancel()
+  await job.done
+  assert.deepEqual(f.posts.slice(1), [['/v1/watch/stop', {id}]])
+})
+
 test('stop before the start acknowledgement cleans up only that late session', async () => {
   let complete!: (id: {id: string}) => void
   const deferred = new Promise<{id: string}>(resolve => { complete = resolve })
@@ -99,6 +144,23 @@ test('a lost client response clears its owned session instead of claiming succes
   const f = fixture([ready], {'/v1/watch/client': () => { throw new ApiError(0, 'request_timeout') }})
   await assert.rejects(beginQuickWatch(f.api, request, () => {}).done, /已停止本次观看/)
   assert.deepEqual(f.posts.at(-1), ['/v1/watch/stop', {id}])
+})
+
+test('unconfirmed shutdown blocks quick start and advises checking the old viewer', async () => {
+  const fail = () => { throw new ApiError(503, 'stop_unconfirmed') }
+  const f = fixture([ready], {'/v1/watch/start': fail})
+  await assert.rejects(beginQuickWatch(f.api, request, () => {}).done, /请先确认窗口已关闭/)
+  assert.deepEqual(f.posts, [['/v1/watch/start', {source:'page', room}]])
+  assert.equal(f.polls(), 0)
+})
+
+test('unconfirmed cleanup after a lost client launch cannot report a stopped result', async () => {
+  const f = fixture([ready], {
+    '/v1/watch/client': () => { throw new ApiError(0, 'request_timeout') },
+    '/v1/watch/stop': () => { throw new ApiError(503, 'stop_unconfirmed') },
+  })
+  await assert.rejects(beginQuickWatch(f.api, request, () => {}).done, /尚未确认旧的后台观看窗口已关闭/)
+  assert.deepEqual(f.posts.map(([route]) => route), ['/v1/watch/start', '/v1/watch/client', '/v1/watch/stop'])
 })
 
 test('timeout reports specific last diagnostic state and login stops immediately', async () => {

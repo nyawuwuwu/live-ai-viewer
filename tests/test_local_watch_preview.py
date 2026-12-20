@@ -70,7 +70,7 @@ async def test_unverified_visual_is_private_ephemeral_and_never_launches_a_model
         watch.receive({"status": "room_unverified", "exactRoom": False, "roomRejection": "navigation_changed"})
         assert not (await state())["local_preview_jpeg"]
         watch.receive(frame)
-        watch.receive({"status": "playing", "exactRoom": True, "loggedIn": True,
+        watch.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
                        "observationEpoch": 0, "jpeg": VERIFIED})
         live = await state()
         assert live["ready"] and live["jpeg"] == VERIFIED and not live["local_preview_jpeg"]
@@ -118,7 +118,7 @@ async def test_verified_iframe_supplement_preserves_read_while_suspending_existi
     ident = await watch.start({"source": "page", "room": "42"})
     try:
         watch.authorize(True)
-        normal = {"status": "playing", "exactRoom": True, "loggedIn": True,
+        normal = {"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "loggedIn": True,
                   "observationEpoch": 0, "jpeg": VERIFIED, "lines": ["primary chat"]}
         watch.receive(normal)
         assert watch.can_write()

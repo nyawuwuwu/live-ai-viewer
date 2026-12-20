@@ -6,16 +6,19 @@ export const companionModes: [CompanionMode, string][] = [
   ['agy', '反重力 CLI'],
   ['api', '自定义 API'],
 ]
-export type QuickStage = 'opening' | 'waiting' | 'launching' | 'cancelling'
+export type QuickStage = 'opening' | 'waiting' | 'launching' | 'held' | 'cancelling'
 
 export const quickStages: Record<QuickStage, string> = {
   opening: '正在启动后台观看…',
   waiting: '等待指定房间的画面或弹幕…',
   launching: '正在启动观众…',
+  held: '已暂停自动启动。可手动停止观看，或重试退出。',
   cancelling: '正在取消并停止本次观看…',
 }
 
 export class QuickStartError extends Error {}
+
+export const unconfirmedStopHint = '尚未确认旧的后台观看窗口已关闭。请先确认窗口已关闭，再重新启动。';
 
 type WatchApi = Pick<OperatorApi, 'get' | 'post'>
 
@@ -48,7 +51,7 @@ const blockedStatus: Record<string, string> = {
   denied: '后台拒绝访问。请检查直播间和登录状态。',
   error: '后台采集失败。请检查 Edge 和本机依赖。',
   closed: '后台窗口已关闭，没有启动观众。',
-  cleanup_unknown: '无法确认后台连接是否已关闭，请检查后台服务。',
+  cleanup_unknown: unconfirmedStopHint,
 }
 
 export function watchRoomNumber(value: string): string {
@@ -81,6 +84,8 @@ export function beginQuickWatch(
   } = {},
 ) {
   const wait = new AbortController()
+  const stopRequested = new AbortController()
+  let held = false
   let id = ''
   let cancelled = false
   let finished = false
@@ -93,6 +98,9 @@ export function beginQuickWatch(
     if (!stopRequest) {
       stopRequest = api.post('/v1/watch/stop', { id }).then(() => {}, error => {
         // The matching session already ended. Do not stop its replacement.
+        if (error instanceof ApiError && error.status === 503 && error.code === 'stop_unconfirmed') {
+          throw new QuickStartError(unconfirmedStopHint)
+        }
         if (!(error instanceof ApiError && error.status === 409 && error.code === 'stale')) {
           throw new QuickStartError('未能确认本次观看是否停止，请检查当前直播状态。')
         }
@@ -111,7 +119,7 @@ export function beginQuickWatch(
       // Keep the POST response even if cancelled, so we can stop only its returned session.
       const started = await api.post<{id: string}>('/v1/watch/start', {source: 'page', room})
       id = started.id
-      if (cancelled) return
+      if (held || cancelled) return
       onWatchStarted?.(id)
       onStage('waiting')
       timer = globalThis.setTimeout(() => { timedOut = true; wait.abort() }, deadlineMs)
@@ -135,21 +143,17 @@ export function beginQuickWatch(
         }
         await pauseFor(pollMs, wait.signal)
       }
-      if (cancelled) return
+      if (held || cancelled) return
       if (timedOut) {
         throw new QuickStartError(`等待指定房间就绪超时${timeoutDetail(lastStatus, lastRejection)}，没有启动观众。可检查预览或停止观看重试。`)
       }
       globalThis.clearTimeout(timer)
       onStage('launching')
-      if (cancelled) return
+      if (held || cancelled) return
       launching = true
-      await api.post('/v1/watch/client', {id, room, kind})
+      await api.post('/v1/watch/client', {id, room, kind}, wait.signal)
     } catch (issue) {
-      if (cancelled) {
-        // A failed start without a returned id cannot be stopped by guessing from current state.
-        if (!id) throw new QuickStartError('已取消自动启动，但未能确认采集是否启动，请检查当前直播状态。')
-        return
-      }
+      if (held || cancelled) return
       if (timedOut) {
         throw new QuickStartError(`等待指定房间就绪超时${timeoutDetail(lastStatus, lastRejection)}，没有启动观众。可检查预览或停止观看重试。`)
       }
@@ -158,23 +162,40 @@ export function beginQuickWatch(
         throw new QuickStartError('无法确认观众是否启动，已停止本次观看。请重试。')
       }
       if (issue instanceof ApiError) {
+        if (issue.status === 503 && issue.code === 'stop_unconfirmed') throw new QuickStartError(unconfirmedStopHint)
         if (issue.code === 'model_unavailable') throw new QuickStartError('所选模型未配置或客户端未检测到，没有启动观众。')
         if (issue.code === 'room_unverified') throw new QuickStartError('房间状态已变化，没有启动观众。')
       }
       throw issue
     } finally {
-      finished = true
       globalThis.clearTimeout(timer)
-      if (cancelled) await stopMatchingWatch()
+      // Keep the original watch and its Stop control while logout is unconfirmed.
+      // It cannot resume automatically even if a stale ready response arrives.
+      if (held && !cancelled) {
+        await new Promise<void>(resolve => stopRequested.signal.addEventListener('abort', () => resolve(), {once:true}))
+      }
+      finished = true
+      if (cancelled) {
+        // Without the start acknowledgement we cannot guess which watch to stop.
+        if (!id) throw new QuickStartError('已取消自动启动，但未能确认采集是否启动，请检查当前直播状态。')
+        await stopMatchingWatch()
+      }
     }
   })()
 
   return {
     done,
+    holdForLogout() {
+      if (finished || cancelled || held) return
+      held = true
+      wait.abort()
+      onStage('held')
+    },
     cancel() {
       if (finished || cancelled) return
       cancelled = true
       wait.abort()
+      stopRequested.abort()
       onStage('cancelling')
       // Start stopping immediately, even if the launch POST is still in flight.
       if (id) void stopMatchingWatch()

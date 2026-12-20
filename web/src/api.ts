@@ -13,6 +13,7 @@ const WATCH_TIMEOUT_MS: Record<string, number> = {
   '/v1/watch/model-catalog/codex': 12_000,
   '/v1/watch/model-catalog/agy': 12_000,
   '/v1/watch/stop': 20_000,
+  '/v1/watch/emergency-stop': 25_000,
 }
 
 export class ApiError extends Error {
@@ -85,6 +86,7 @@ export function apiErrorMessage(error: unknown): string {
 
 export class OperatorApi {
   #token: string
+  #stopUnconfirmed = false
   readonly #lifecycle = new AbortController()
   readonly #fetch: typeof fetch
   readonly #authorityListeners = new Set<() => void>()
@@ -108,6 +110,12 @@ export class OperatorApi {
 
   #checkAuthority(response: Response): void {
     if (response.status !== 401 && response.status !== 403) return
+    // A rejected request (including a concurrent status poll) does not prove
+    // the backend stopped. Keep the session and its controls available to retry.
+    if (this.#stopUnconfirmed) {
+      void response.body?.cancel().catch(() => undefined)
+      throw new ApiError(response.status, 'stop_unconfirmed')
+    }
     const listeners = [...this.#authorityListeners]
     this.close()
     void response.body?.cancel().catch(() => undefined)
@@ -140,6 +148,7 @@ export class OperatorApi {
     if (!this.#token || this.#lifecycle.signal.aborted || signal?.aborted) {
       throw new ApiError(0, 'request_cancelled')
     }
+    if (method === 'POST' && path === '/v1/watch/emergency-stop') this.#stopUnconfirmed = true
     const controller = new AbortController()
     const cancel = () => controller.abort()
     this.#lifecycle.signal.addEventListener('abort', cancel, { once: true })

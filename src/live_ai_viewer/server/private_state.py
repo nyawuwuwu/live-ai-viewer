@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import secrets
 import stat
 import sys
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -235,3 +237,58 @@ def create_private_directory(path: Path) -> None:
     except Exception:
         raise PrivateStateError("private directory creation failed") from None
     assert_private_state_path(path, directory=True, creates_subdirectories=True)
+
+
+def require_private_artifact(path: Path, *, directory: bool) -> None:
+    """Accept only the expected local object; never follow links or fix permissions."""
+    assert_local_state_location(path)
+    if path.resolve(strict=True) != path.absolute():
+        raise PrivateStateError("linked private state")
+    meta = path.lstat()
+    expected = stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+    if not expected or (not _IS_WINDOWS and (meta.st_uid != os.getuid() or meta.st_mode & 0o077)):
+        raise PrivateStateError("unverified private state")
+    assert_private_state_path(path, directory=directory)
+
+
+def ensure_private_directory(path: Path) -> None:
+    """Create only a missing child; an existing directory is verified, never repaired."""
+    assert_local_state_location(path)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if path.parent.resolve(strict=True) != path.parent.absolute():
+            raise PrivateStateError("linked private state")
+        create_private_directory(path)
+    require_private_artifact(path, directory=True)
+
+
+def write_private_file_atomic(path: Path, data: bytes) -> None:
+    """Write through a new owner-only file and return only after validating publication."""
+    require_private_artifact(path.parent, directory=True)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        require_private_artifact(path, directory=False)
+    temp = path.with_name(f".{path.name}-{secrets.token_hex(12)}.tmp")
+    owned = False
+    try:
+        with open(temp, "xb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+            owned = True
+            require_private_artifact(temp, directory=False)
+            f.write(data)
+        require_private_artifact(temp, directory=False)
+        temp.replace(path)
+        owned = False
+        try:
+            require_private_artifact(path, directory=False)
+        except (OSError, ValueError, RuntimeError):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+            raise
+    finally:
+        if owned:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)

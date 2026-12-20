@@ -38,7 +38,7 @@ def virtual_watch_clock(monkeypatch):
 @pytest.mark.parametrize("mode", ["api", "local"])
 async def test_full_minute_keeps_every_sample_once_in_order(tmp_path, monkeypatch, mode):
     w = Watch(tmp_path)
-    await w.start({"source": "share"})
+    await w.start({"source": "share", "allow_cloud_audio": mode == "api"})
     w.media.update({"audio_mode": mode, "audio_interval_sec": 60})
     clock = virtual_watch_clock(monkeypatch)
     calls = []
@@ -67,7 +67,7 @@ async def test_full_minute_keeps_every_sample_once_in_order(tmp_path, monkeypatc
 @pytest.mark.asyncio
 async def test_slow_asr_is_serial_and_overflow_is_accounted(tmp_path, monkeypatch):
     w = Watch(tmp_path)
-    await w.start({"source": "share"})
+    await w.start({"source": "share", "allow_cloud_audio": True})
     w.media.update({"audio_mode": "api", "audio_interval_sec": 3})
     clock = virtual_watch_clock(monkeypatch)
     gate = asyncio.Event()
@@ -104,7 +104,7 @@ async def test_slow_asr_is_serial_and_overflow_is_accounted(tmp_path, monkeypatc
 @pytest.mark.parametrize("action", ["revoke", "mute", "stop"])
 async def test_cancel_discards_ready_tail_and_late_success(tmp_path, monkeypatch, action):
     w = Watch(tmp_path)
-    await w.start({"source": "share"})
+    await w.start({"source": "share", "allow_cloud_audio": True})
     w.media.update({"audio_mode": "api", "audio_interval_sec": 60})
     w.authorize(True)
     clock = virtual_watch_clock(monkeypatch)
@@ -179,12 +179,12 @@ async def test_echo_requires_possible_submission_and_verified_own_row(tmp_path, 
 async def test_page_capture_from_before_regrant_never_reaches_asr(tmp_path, monkeypatch):
     w = Watch(tmp_path)
     await w.start({"source": "share"})
-    w.source = "page"  # Stub the reader protocol only; don't launch a browser.
+    w.source, w.room = "page", "42"  # Stub the reader protocol only; don't launch a browser.
     w.media.update({"audio_mode": "api", "audio_interval_sec": 3})
-    w.authorize(True)
+    w.authorize(True, mode="managed_api")
     old = w._reader_audio_epoch
     w.authorize(False)
-    w.authorize(True)
+    w.authorize(True, mode="managed_api")
     current = w._reader_audio_epoch
     assert current > old
     calls = []
@@ -195,7 +195,7 @@ async def test_page_capture_from_before_regrant_never_reaches_asr(tmp_path, monk
 
     monkeypatch.setattr(watch_module, "transcribe_audio", fake)
     samples = pcm(1000, 1)
-    event = {"status": "playing", "exactRoom": True,
+    event = {"status": "playing", "exactRoom": True, "resolvedRoomId": "42",
              "wav": base64.b64encode(build_wav_header(len(samples)) + samples).decode()}
     for invalid in (None, old, True):
         w.ingest({**event, "audioEpoch": invalid})
@@ -204,3 +204,43 @@ async def test_page_capture_from_before_regrant_never_reaches_asr(tmp_path, monk
     await w._audio_api_task
     assert calls == [samples]
     await w.stop()
+
+
+@pytest.mark.asyncio
+async def test_page_ring_loss_adds_only_current_verified_delta_to_asr_drops(tmp_path, monkeypatch):
+    w = Watch(tmp_path)
+    await w.start({"source": "share"})  # No Reader child or browser.
+    w.source, w.room = "page", "6"
+    w.media.update({"audio_mode": "local"})
+    monkeypatch.setattr(w, "_queue_audio", lambda *_: None)  # PCM is synthetic; no transcriber.
+    data = pcm(1, 1)
+    report = {
+        "status": "playing", "exactRoom": True, "resolvedRoomId": "7734200", "resolvedShortId": "6",
+        "audioEpoch": w._reader_audio_epoch, "observationEpoch": w._reader_observation_epoch,
+        "wav": base64.b64encode(build_wav_header(len(data)) + data).decode(),
+    }
+    try:
+        w.receive({**report, "audioOverflowSamples": 16_000})
+        w.receive(report)  # Ordinary drains are not cumulative.
+        w.receive({**report, "audioOverflowSamples": 8_000})
+        w._asr_queue.dropped_bytes = PCM_BYTES_PER_SECOND
+        assert w.snapshot()["audio_dropped_ms"] == 2500
+        for invalid in (True, 0, -1, 2**53, "1600", 16.0):
+            w.receive({**report, "audioOverflowSamples": invalid})
+        for stale in ({"audioEpoch": w._reader_audio_epoch + 1},
+                      {"observationEpoch": w._reader_observation_epoch + 1},
+                      {"observationEpoch": True},
+                      {"resolvedRoomId": "invalid"}, {"wav": None}):
+            w.receive({**report, "audioOverflowSamples": 2000, **stale})
+        input_before = w.last_input
+        w.receive({**report, "resolvedShortId": "7", "audioOverflowSamples": 2000,
+                   "lines": ["不接受冲突别名附带的内容"]})
+        assert w.last_input == input_before and not w.lines and w.history_scope() == "room:7734200"
+        assert w.snapshot()["audio_dropped_ms"] == 2500
+        w.receive({**report, "exactRoom": False, "audioOverflowSamples": 16_000})
+        assert w.snapshot()["audio_dropped_ms"] == 0  # Losing the room clears both queues.
+        w.source = "share"
+        w.ingest({**report, "audioOverflowSamples": 16_000})
+        assert w.snapshot()["audio_dropped_ms"] == 0  # Uploaded/shared input cannot claim Reader loss.
+    finally:
+        await w.stop()

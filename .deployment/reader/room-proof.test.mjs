@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-async function runReader(caseData) {
+async function runReader(caseData, expectedCode = 0) {
   const realTemp = await realpath(tmpdir());
   const folder = await mkdtemp(join(realTemp, 'viewer-room-proof-'));
   try {
@@ -18,17 +18,36 @@ async function runReader(caseData) {
     for (const file of ['reader.mjs', 'outputs.mjs']) {
       await writeFile(join(folder, file), await readFile(new URL(file, import.meta.url)));
     }
+    if (caseData.afterDelivery || caseData.scanProbe) {
+      // Stub only the output boundary: this runs the actual Reader polling,
+      // proof and receipt code. No browser, platform or live action is used.
+      await writeFile(join(folder, 'outputs.mjs'),
+        'export const deliver = frame => frame.syntheticDelivery();\n' +
+        'export const scan = (frame, active) => frame.syntheticScan(active);\n');
+    }
     const child = spawn(process.execPath, ['reader.mjs','./unused', String(caseData.target || '42'),...(caseData.writer ? ['writer'] : [])], {
       cwd: folder, env: { PATH: process.env.PATH, ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}),
         SYNTHETIC_ROOM: JSON.stringify(caseData) }, stdio: ['pipe', 'pipe', 'pipe'],
     });
     const closed = once(child, 'close');
     const rows = [], events = [];
-    let navigated = false, triedWrite = false;
-    createInterface({ input: child.stderr }).on('line', line => events.push(JSON.parse(line)));
+    let navigated = false, triedWrite = false, triedScan = false;
+    createInterface({ input: child.stderr }).on('line', line => {
+      const e = JSON.parse(line);
+      events.push(e);
+      if (caseData.closeDuringLaunch && e.type === 'launch-pending') child.stdin.end();
+      if (caseData.revokeScan && e.type === 'scan-start')
+        child.stdin.write(JSON.stringify({kind:'permissions', revision:38, scan:false}) + '\n');
+    });
     createInterface({ input: child.stdout }).on('line', line => {
       const row = JSON.parse(line);
       rows.push(row);
+      if (caseData.closeMode && (row.status === 'opening' || row.writerStatus === 'opening')) child.stdin.end();
+      if (caseData.scanProbe && row.status === 'playing' && !triedScan) {
+        triedScan = true;
+        child.stdin.write(JSON.stringify({kind:'media', audioEpoch:2, observationEpoch:0, audio:true}) + '\n');
+        child.stdin.write(JSON.stringify({kind:'permissions', revision:37, scan:true}) + '\n');
+      }
       if (caseData.writeProbe && row.status === 'playing' && !triedWrite) {
         triedWrite = true;
         child.stdin.write(JSON.stringify({kind:'permissions', revision:37, scan:false}) + '\n');
@@ -43,11 +62,11 @@ async function runReader(caseData) {
       if (caseData.next && navigated && (row.status === 'chat_only' || row.roomRejection === 'room_mismatch')) child.stdin.end();
     });
     // Give a denial time to survive the next poll; close only this synthetic process.
-    const limit = setTimeout(() => child.stdin.end(), caseData.next ? 950 : 900);
-    const hard = setTimeout(() => child.kill(), 3800);
+    const limit = setTimeout(() => child.stdin.end(), caseData.scanProbe ? 1700 : (caseData.next ? 950 : 900));
+    const hard = setTimeout(() => child.kill(), caseData.closeMode || caseData.closeDuringLaunch ? 6500 : 3800);
     try {
       const [code] = await closed;
-      assert.equal(code, 0);
+      assert.equal(code, expectedCode, JSON.stringify(rows));
     } finally {
       clearTimeout(limit); clearTimeout(hard);
     }
@@ -149,6 +168,7 @@ test('activity wrapper room proves embedded /blanc/ room via BilibiliLive and de
   const row = rows.find(r => r.status === 'playing' && r.exactRoom && r.jpeg);
   assert.ok(row, JSON.stringify(rows));
   assert.equal(row.loggedIn, true);
+  assert.equal(row.resolvedRoomId, '31421411');
   assert.equal(row.readOnlyVideo, undefined);
   assert.deepEqual(row.lines, ['activity child chat']);
 });
@@ -188,4 +208,119 @@ test('short room id switching to canonical room id re-attests without room_misma
   assert.ok(rows.some(r => r.status === 'chat_only' && r.exactRoom && r.lines.includes('verified before navigation')), JSON.stringify(rows));
   assert.ok(rows.some(r => r.status === 'chat_only' && r.exactRoom && r.lines.includes('verified after navigation')), JSON.stringify(rows));
   assert.ok(!rows.some(r => r.roomRejection === 'room_mismatch'), JSON.stringify(rows));
+  const reports = rows.filter(r => r.exactRoom);
+  assert.ok(reports.length >= 2);
+  assert.ok(reports.every(r => r.resolvedRoomId === '7734200' && r.resolvedShortId === '6'));
+});
+
+test('writer reports canonical and short room IDs only with current exact proof', async () => {
+  const {rows} = await runReader({writer:true, target:'6', shortId:'6', canonicalId:'7734200'});
+  assert.ok(rows.some(r => r.writerReady && r.exactRoom && r.resolvedRoomId === '7734200' && r.resolvedShortId === '6'));
+  assert.ok(!rows.some(r => !r.exactRoom && ('resolvedRoomId' in r || 'resolvedShortId' in r)));
+});
+
+test('a textarea alone cannot prove login; an ambiguous, disabled or blocked account cannot write', async t => {
+  const cases = [
+    ['positive profile and editable input', {}, true],
+    ['missing profile', {noProfile:true}, false], ['hidden profile', {hiddenProfile:true}, false],
+    ['conflicting profiles', {conflictingProfiles:true}, false], ['two editors', {twoEditors:true}, false],
+    ['disabled editor', {disabled:true}, false], ['readonly editor', {readOnly:true}, false],
+    ['inert editor', {inert:true}, false], ['visible visitor notice', {visitor:true}, false],
+    ['top-level visitor notice', {topVisitor:true}, false], ['top-level payment dialog', {topPayment:true}, false],
+  ];
+  for (const [label, values, expected] of cases) await t.test(label, async () => {
+    const {rows} = await runReader({activity:true, childLoggedIn:true, ...values});
+    const row = rows.find(r => r.status === 'playing' && r.exactRoom);
+    assert.ok(row);
+    assert.equal(row.loggedIn, expected);
+  });
+});
+
+for (const afterDelivery of ['changed', 'navigated']) {
+  test('a synthetic submitted result becomes unknown after proof loss: ' + afterDelivery, async () => {
+    const {rows, events} = await runReader({preview:true, writeProbe:true, afterDelivery});
+    assert.equal(events.filter(e => e.type === 'synthetic-delivery').length, 1);
+    const receipts = rows.filter(r => r.receipt === 'dry-write');
+    assert.deepEqual(receipts.map(r => r.outcome), ['unknown']);
+    assert.ok(rows.some(r => r.status === 'room_unverified'));
+  });
+}
+
+test('activity wrapper checks other candidates before selecting; every acquired handle is disposed even on a scroll error', async () => {
+  const {rows,events} = await runReader({activity:true, peers:['43','44'], failScroll:true});
+  assert.ok(rows.some(r => r.status === 'playing' && r.exactRoom && r.resolvedRoomId === '42'));
+  for (const actor of ['peer0','peer1','child']) assert.ok(events.some(e => e.type === 'identity' && e.actor === actor));
+  const handles = events.filter(e => e.type === 'frame-handle');
+  assert.ok(handles.some(e => e.event === 'acquired'));
+  assert.ok(handles.every(e => e.actor === 'child'));
+  assert.equal(handles.filter(e => e.event === 'acquired').length, handles.filter(e => e.event === 'disposed').length);
+});
+
+for (const [peers, reason] of [[['42'],'metadata_conflict'], [Array(8).fill('43'),'document_unverified']]) {
+  test('activity wrapper refuses ambiguous or unexamined candidates: ' + reason, async () => {
+    const {rows,events} = await runReader({activity:true, peers});
+    assert.ok(rows.some(r => r.roomRejection === reason));
+    assert.ok(!rows.some(r => r.exactRoom || r.jpeg || r.lines || r.resolvedRoomId));
+    assert.ok(!events.some(e => e.type === 'frame-handle'));
+    assert.ok(events.filter(e => e.type === 'identity').length <= 8);
+  });
+}
+
+test('audio is drained during a long read-only scan, and overflow is a per-drain delta', async () => {
+  const {rows,events} = await runReader({preview:true, scanProbe:true});
+  assert.ok(events.some(e => e.type === 'audio-drained-during-scan'));
+  assert.equal(events.filter(e => e.type === 'scan-start').length, 1);
+  const audio = rows.filter(r => r.wav && r.audioEpoch === 2);
+  assert.ok(audio.length >= 2);
+  assert.deepEqual(audio.filter(r => r.audioOverflowSamples).map(r => r.audioOverflowSamples), [20*4096 - 64000]);
+  assert.deepEqual(rows.filter(r => r.menu).map(r => [r.revision, r.menu.length]), [[37, 1]]);
+});
+
+test('revocation during an in-flight read-only scan suppresses late menu publication', async () => {
+  const {rows,events} = await runReader({preview:true, scanProbe:true, revokeScan:true});
+  assert.ok(events.some(e => e.type === 'scan-end' && !e.current));
+  assert.ok(!rows.some(r => r.menu));
+});
+
+const terminalRows = rows => rows.filter(r =>
+  ['closed', 'cleanup_unknown'].includes(r.writerStatus ?? r.status));
+
+test('clean Reader exit waits until the persistent browser disconnects', async () => {
+  const {rows,events} = await runReader({closeMode:'late-disconnect'});
+  assert.deepEqual(terminalRows(rows), [{status:'closed'}]);
+  assert.deepEqual(rows.at(-1), {status:'closed'});
+  assert.equal(events.filter(e => e.type === 'context-close-request').length, 1);
+  assert.ok(events.some(e => e.type === 'context-closed'));
+  assert.ok(events.some(e => e.type === 'browser-disconnected'));
+});
+
+test('writer close refusal revokes authority and reports cleanup_unknown, never closed', async () => {
+  const {rows,events} = await runReader({writer:true, closeMode:'refused'}, 1);
+  assert.deepEqual(terminalRows(rows), [
+    {writer:true, writerReady:false, exactRoom:false, writerStatus:'cleanup_unknown'},
+  ]);
+  assert.equal(events.filter(e => e.type === 'context-close-request').length, 1);
+});
+
+test('Reader must not claim closure after a missing close acknowledgement', async t => {
+  for (const closeMode of ['pending', 'no-context-event', 'no-disconnect']) {
+    await t.test(closeMode, async () => {
+      const {rows,events} = await runReader({closeMode}, 1);
+      assert.deepEqual(terminalRows(rows), [{status:'cleanup_unknown'}]);
+      assert.equal(events.filter(e => e.type === 'context-close-request').length, 1);
+    });
+  }
+});
+
+test('stopping during launch prevents navigation and still awaits cleanup', async () => {
+  const {rows,events} = await runReader({closeDuringLaunch:'resolves'});
+  assert.deepEqual(rows, [{status:'closed'}]);
+  assert.ok(events.some(e => e.type === 'context-close-request'));
+  assert.ok(!events.some(e => e.type === 'synthetic-navigation'));
+});
+
+test('an unacknowledged launch at stop cannot report a clean exit', async () => {
+  const {rows,events} = await runReader({closeDuringLaunch:'unresolved'}, 1);
+  assert.deepEqual(rows, [{status:'cleanup_unknown'}]);
+  assert.ok(!events.some(e => e.type === 'synthetic-navigation'));
 });

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -9,7 +10,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from .private_state import PrivateStateError, assert_private_state_path
+from .private_state import PrivateStateError, assert_local_state_location, assert_private_state_path
 
 KINDS = ("codex", "agy", "api")
 MAX_SCOPES_PER_KIND = 64
@@ -36,6 +37,30 @@ def scope_for(source: str, room: str, *, verified: bool = False) -> str:
     return ""
 
 
+def _unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate history field")
+        fields[key] = value
+    return fields
+
+
+def _validate_reset_payload(raw: dict) -> None:
+    """Don't clear ambiguous/corrupt files by silently discarding bad records."""
+    for kind, entries in raw.items():
+        if kind not in KINDS or not isinstance(entries, dict):
+            raise ValueError
+        for scope, entry in entries.items():
+            if (not _SCOPE_RE.fullmatch(scope) or not isinstance(entry, dict)
+                    or not set(entry) <= {"id", "updated_at"} or not valid_session_id(entry.get("id"))):
+                raise ValueError
+            if "updated_at" in entry:
+                ts = entry["updated_at"]
+                if type(ts) not in (float, int) or not 0 <= ts <= 2**53:
+                    raise ValueError
+
+
 class SessionStore:
     """Stores reusable CLI session IDs per (kind, scope) in private local state."""
 
@@ -46,28 +71,53 @@ class SessionStore:
 
     def _can_access_disk(self, *, create: bool = False) -> bool:
         parent = self.path.parent
-        if not parent.exists():
-            return False
         try:
-            assert_private_state_path(parent, directory=True)
-            if self.path.exists():
-                if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_nlink != 1:
-                    return False
-                assert_private_state_path(self.path, directory=False)
-            elif not create:
+            assert_local_state_location(parent)
+            if not parent.is_dir() or parent.resolve(strict=True) != parent.absolute():
                 return False
-        except (PrivateStateError, OSError, ValueError):
+            assert_private_state_path(parent, directory=True)
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                return create
+            if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_nlink != 1:
+                return False
+            assert_private_state_path(self.path, directory=False)
+        except (PrivateStateError, OSError, RuntimeError, ValueError):
             return False
         return True
 
-    def _load_locked(self) -> None:
-        if not self._can_access_disk(create=False):
+    def _write_available_locked(self) -> bool:
+        if self._can_access_disk(create=True):
+            return True
+        # A deliberately volatile instance has no runtime directory at all.
+        # An existing but inaccessible store is never a successful memory-only reset.
+        try:
+            self.path.parent.parent.lstat()
+        except FileNotFoundError:
+            return False
+        raise OSError("history storage unavailable")
+
+    def _load_locked(self, *, strict: bool = False, reset: bool = False) -> None:
+        if strict or reset:
+            if not self._write_available_locked():
+                return
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                return
+        elif not self._can_access_disk(create=False):
             return
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(self.path.read_text(encoding="utf-8"),
+                             object_pairs_hook=_unique_fields if reset else None)
+            if not isinstance(raw, dict):
+                raise ValueError
+            if reset:
+                _validate_reset_payload(raw)
         except (OSError, ValueError, RecursionError):
-            return
-        if not isinstance(raw, dict):
+            if strict or reset:
+                raise OSError("history storage unavailable") from None
             return
         loaded: dict[str, dict[str, dict[str, object]]] = {kind: {} for kind in KINDS}
         for kind in KINDS:
@@ -98,17 +148,26 @@ class SessionStore:
 
     def _save_locked(self) -> None:
         self._trim_locked()
-        if not self._can_access_disk(create=True):
+        if not self._write_available_locked():
             return
         temp = self.path.parent / f"watch-sessions-{secrets.token_hex(8)}.new"
+        owned = False
         try:
-            with temp.open("x", encoding="ascii") as handle:
+            with open(temp, "x", encoding="ascii", opener=lambda p, flags: os.open(p, flags, 0o600)) as handle:
+                owned = True
+                assert_private_state_path(temp, directory=False)
                 json.dump(self._memory, handle, ensure_ascii=True, separators=(",", ":"))
+            # The verified inode moves within the same directory. Nothing
+            # fallible follows the replace: it is the transaction commit point.
+            assert_private_state_path(temp, directory=False)
             temp.replace(self.path)
-            assert_private_state_path(self.path, directory=False)
-        except (PrivateStateError, OSError, ValueError):
-            with suppress(OSError):
-                temp.unlink(missing_ok=True)
+            owned = False
+        except (OSError, ValueError):
+            raise OSError("history storage unavailable") from None
+        finally:
+            if owned:
+                with suppress(OSError):
+                    temp.unlink(missing_ok=True)
 
     def get(self, kind: str, scope: str) -> str:
         if kind not in KINDS or not _SCOPE_RE.fullmatch(scope):
@@ -123,10 +182,37 @@ class SessionStore:
         if kind not in KINDS or not _SCOPE_RE.fullmatch(scope) or not sid:
             return False
         with self._lock:
-            self._load_locked()
+            self._load_locked(strict=True)
+            previous = {k: entries.copy() for k, entries in self._memory.items()}
             self._memory[kind][scope] = {"id": sid, "updated_at": time.time()}
-            self._save_locked()
+            try:
+                self._save_locked()
+            except OSError:
+                self._memory = previous
+                raise
             return True
+
+    def _remove_locked(
+        self, scope: str, targets: tuple[str, ...], *, reset: bool = False,
+    ) -> dict[str, dict[str, object]]:
+        self._load_locked(strict=True, reset=reset)
+        previous = {k: entries.copy() for k, entries in self._memory.items()}
+        removed = {k: self._memory[k].pop(scope) for k in targets if scope in self._memory[k]}
+        if removed:
+            try:
+                self._save_locked()
+            except OSError:
+                self._memory = previous
+                raise
+        return removed
+
+    def take_for_run(self, kind: str, scope: str) -> str:
+        """Durably detach a reusable ID before the process may receive private input."""
+        if kind not in ("codex", "agy") or not _SCOPE_RE.fullmatch(scope):
+            return ""
+        with self._lock:
+            removed = self._remove_locked(scope, (kind,))
+            return str(removed[kind]["id"]) if kind in removed else ""
 
     def clear(self, scope: str, kind: str | None = None) -> bool:
         if not _SCOPE_RE.fullmatch(scope):
@@ -135,15 +221,7 @@ class SessionStore:
         if not targets:
             return False
         with self._lock:
-            self._load_locked()
-            removed = False
-            for target in targets:
-                if scope in self._memory[target]:
-                    del self._memory[target][scope]
-                    removed = True
-            if removed:
-                self._save_locked()
-            return removed
+            return bool(self._remove_locked(scope, targets, reset=True))
 
     def status(self, scope: str) -> dict[str, bool]:
         if not _SCOPE_RE.fullmatch(scope):

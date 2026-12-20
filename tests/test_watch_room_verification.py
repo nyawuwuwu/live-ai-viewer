@@ -22,7 +22,7 @@ def _samples(marker):
 
 def _event(watch, *, exact, text, marker):
     samples = _samples(marker)
-    return {"status": "playing", "exactRoom": exact, "jpeg": _FRAME, "lines": [text],
+    return {"status": "playing", "exactRoom": exact, "resolvedRoomId": "42", "jpeg": _FRAME, "lines": [text],
             "audioEpoch": watch._reader_audio_epoch,
             "wav": base64.b64encode(build_wav_header(len(samples)) + samples).decode()}
 
@@ -59,10 +59,11 @@ async def test_unverified_page_never_reaches_preview_mcp_or_asr(tmp_path, monkey
     w.media.update({"audio_mode": mode, "audio_interval_sec": 3})
 
     async with client:
-        started = await client.post("/v1/watch/start", json={"source": "page", "room": "42"},
-                                    headers=_OWNER_HEADERS)
+        started = await client.post("/v1/watch/start", headers=_OWNER_HEADERS, json={
+            "source": "page", "room": "42", "allow_cloud_audio": mode == "api",
+        })
         ident = started.json()["id"]
-        w.receive({"status": "playing", "exactRoom": True, "lines": ["原房间"]})
+        w.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["原房间"]})
         assert (await client.post("/v1/watch/access", json={"id": ident, "allow": True},
                                   headers=_OWNER_HEADERS)).status_code == 200
         query = {"action": "watch", "client": "fixture"}
@@ -124,14 +125,14 @@ async def test_inflight_model_turn_cannot_survive_loss_and_regain_of_room_proof(
     async with client:
         ident = (await client.post("/v1/watch/start", headers=_OWNER_HEADERS,
                                    json={"source": "page", "room": "42"})).json()["id"]
-        w.receive({"status": "playing", "exactRoom": True, "lines": ["首次已核验"]})
+        w.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["首次已核验"]})
         launched = await client.post("/v1/watch/client", headers=_OWNER_HEADERS,
                                      json={"id": ident, "kind": "api"})
         assert launched.status_code == 200
         try:
             await asyncio.wait_for(waiting.wait(), 1)
             w.receive({"status": "playing", "exactRoom": False, "lines": ["错误房间"]})
-            w.receive({"status": "playing", "exactRoom": True, "lines": ["恢复后新采集"]})
+            w.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["恢复后新采集"]})
             release.set()
             await asyncio.wait_for(second.wait(), 1)
             assert not w.replies
@@ -189,7 +190,7 @@ async def test_room_reason_is_allowlisted_owner_only_and_cleared_after_fresh_pro
     async with client:
         resp = await client.post("/v1/watch/start", json={"source": "page", "room": "42"}, headers=_OWNER_HEADERS)
         ident = resp.json()["id"]
-        w.receive({"status": "playing", "exactRoom": True, "lines": ["已核实"]})
+        w.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["已核实"]})
         permission = await client.post("/v1/watch/access", json={"id": ident, "allow": True},
                                        headers=_OWNER_HEADERS)
         assert permission.status_code == 200
@@ -209,7 +210,7 @@ async def test_room_reason_is_allowlisted_owner_only_and_cleared_after_fresh_pro
             assert "room_rejection_reason" not in agent.json()
             denied = await client.get("/v1/watch/state", headers={"Authorization": f"Bearer {desk.agent}"})
             assert denied.status_code in {401, 403}
-            w.receive({"status": "playing", "exactRoom": True, "lines": ["已核实"]})
+            w.receive({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["已核实"]})
             after = (await client.get("/v1/watch/state", headers=_OWNER_HEADERS)).json()
             assert after["room_rejection_reason"] == ""
             assert after["exact_room"] and not after["outputs"]["chat"] and not after["outputs"]["gift"]

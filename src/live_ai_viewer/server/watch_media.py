@@ -16,11 +16,13 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
 from .private_state import PrivateStateError, assert_private_state_path
+from .watch_service_url import HttpsRequired, service_url
+from .watch_service_url import is_loopback_url as _is_loopback_url
 
 AUDIO_MODES = ("off", "api", "local")
 AUDIO_API_PROVIDERS = ("openai_transcriptions", "openai_audio_chat", "gemini_native", "deepseek_asr")
@@ -83,26 +85,19 @@ def _valid_float(value: object, lo: float, hi: float) -> float:
 
 
 def _valid_url(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError("invalid url")
-    if any(ch in "\r\n\t\x00" for ch in value):
+    if not isinstance(value, str) or not value.isprintable():
         raise ValueError("invalid url")
     trimmed = value.strip()
     if not trimmed:
         return ""
-    if len(trimmed) > 512 or any(ch.isspace() for ch in trimmed):
+    if len(trimmed) > 512:
         raise ValueError("invalid url")
-    parsed = urlsplit(trimmed)
-    if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
-            or parsed.port == 0 or parsed.username is not None
-            or any(c in trimmed for c in ("?", "#", "\\"))):
-        raise ValueError("invalid url")
-    trimmed.encode("utf-8")
+    service_url(trimmed)
     return trimmed.rstrip("/")
 
 
 def api_base(provider: str, base_url: str) -> str:
-    return base_url.strip().rstrip("/") or {
+    return _valid_url(base_url) or {
         "gemini_native": _DEFAULT_GEMINI_BASE,
         "anthropic_messages": _DEFAULT_ANTHROPIC_BASE,
         "deepseek_asr": _DEFAULT_DEEPSEEK_BASE,
@@ -147,7 +142,7 @@ def credential_destination(settings: MediaSettings, prefix: str) -> tuple[str, h
         raise ValueError("invalid API settings group")
     # An empty model placeholder retains the full base path, but changing models
     # on the same service must not require replacing its key (notably for Gemini).
-    return provider, httpx.URL(endpoint)
+    return provider, service_url(endpoint)
 
 
 def _valid_single_line(value: object, limit: int) -> str:
@@ -203,6 +198,8 @@ class MediaSettings:
     audio_api_prompt: str = ""
     local_asr_engine: str = "sensevoice"
     local_asr_device: str = "cuda"
+    # Model listing only: opt in to TLS-pinned DNS answers from a local TUN proxy.
+    allow_proxy_fake_ip: bool = False
 
     def validate(self) -> MediaSettings:
         fast = _valid_int(self.image_fast_sec, 3, 60)
@@ -215,6 +212,8 @@ class MediaSettings:
         interval = _valid_int(self.audio_interval_sec, 3, 60)
         rms = _valid_float(self.audio_silence_rms, 0.001, 0.20)
         cooldown = _valid_int(self.reply_cooldown_sec, 5, 300)
+        if type(self.allow_proxy_fake_ip) is not bool:
+            raise ValueError("invalid allow_proxy_fake_ip")
         if type(self.hide_cli) is not bool:
             raise ValueError("invalid hide_cli")
         codex_model = _valid_cli_model(self.codex_model)
@@ -277,6 +276,7 @@ class MediaSettings:
             audio_api_prompt=prompt,
             local_asr_engine=self.local_asr_engine,
             local_asr_device=self.local_asr_device,
+            allow_proxy_fake_ip=self.allow_proxy_fake_ip,
         )
 
     @property
@@ -300,19 +300,27 @@ class MediaSettings:
 
 
 def llm_api_configured(settings: MediaSettings) -> bool:
-    if not settings.llm_api_model.strip():
+    if settings.llm_api_provider not in LLM_API_PROVIDERS or not settings.llm_api_model.strip():
         return False
-    base = api_base(settings.llm_api_provider, settings.llm_api_base_url)
-    return bool(settings.llm_api_key.strip()) or _is_loopback_url(base)
+    try:
+        local = _is_loopback_url(api_base(settings.llm_api_provider, settings.llm_api_base_url))
+    except ValueError:
+        return False
+    return bool(settings.llm_api_key.strip()) or local
 
 
 def audio_api_configured(settings: MediaSettings) -> bool:
     provider = settings.audio_api_provider
-    if provider != "deepseek_asr" and not settings.audio_api_model.strip():
+    if provider not in AUDIO_API_PROVIDERS or (
+        provider != "deepseek_asr" and not settings.audio_api_model.strip()
+    ):
+        return False
+    try:
+        local = _is_loopback_url(api_base(provider, settings.audio_api_base_url))
+    except ValueError:
         return False
     return bool(settings.audio_api_key.strip()) or (
-        provider not in {"gemini_native", "deepseek_asr"}
-        and _is_loopback_url(api_base(provider, settings.audio_api_base_url))
+        provider not in {"gemini_native", "deepseek_asr"} and local
     )
 
 
@@ -362,7 +370,18 @@ class MediaSettingsStore:
                 else "off"
             )
         try:
-            self._memory = MediaSettings(**filtered).validate()
+            # Older versions accepted cleartext remote URLs. Keep these visible for
+            # correction, never use them (including with a stored key), and do not
+            # replace their addresses with the provider default or discard other settings.
+            inactive = {}
+            for field in ("llm_api_base_url", "audio_api_base_url"):
+                if field in filtered:
+                    try:
+                        _valid_url(filtered[field])
+                    except HttpsRequired:
+                        inactive[field] = filtered[field].strip().rstrip("/")
+                        filtered[field] = ""
+            self._memory = replace(MediaSettings(**filtered).validate(), **inactive)
             self._loaded = True
         except (TypeError, ValueError):
             return
@@ -422,14 +441,25 @@ class MediaSettingsStore:
                 current["audio_api_key"] = ""
             if clear_llm_key:
                 current["llm_api_key"] = ""
-            validated = MediaSettings(**current).validate()
+            if (clear_key or clear_llm_key) and patch.keys() <= {"clear_audio_api_key", "clear_llm_api_key"}:
+                # Erasure must work even before the owner fixes a legacy HTTP URL.
+                validated = replace(self._memory, audio_api_key=current["audio_api_key"],
+                                    llm_api_key=current["llm_api_key"])
+            else:
+                validated = MediaSettings(**current).validate()
             for prefix in ("llm_api", "audio_api"):
                 key = prefix + "_key"
                 if not getattr(validated, key) or patch.get(key, "").strip():
                     continue
+                if all(getattr(self._memory, prefix + field) == getattr(validated, prefix + field)
+                       for field in ("_provider", "_base_url")):
+                    continue
                 try:
                     old_destination = credential_destination(self._memory, prefix)
                     new_destination = credential_destination(validated, prefix)
+                except HttpsRequired:
+                    # Moving away from an inactive legacy service still needs a *new* key.
+                    raise KeyDestinationChanged(prefix) from None
                 except httpx.InvalidURL:
                     raise ValueError("invalid service URL") from None
                 if old_destination != new_destination:
@@ -521,13 +551,6 @@ def clean_transcript(text: str) -> str:
     if collapsed.lower() in _SILENCE_MARKERS:
         return ""
     return collapsed[:240]
-
-
-def _is_loopback_url(url: str) -> bool:
-    if not url:
-        return False
-    host = (urlsplit(url).hostname or "").lower()
-    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 async def post_model(client: httpx.AsyncClient, url: str, *, seconds: int, **kwargs) -> httpx.Response:
@@ -651,16 +674,21 @@ async def transcribe_audio(
     client: httpx.AsyncClient | None = None,
 ) -> tuple[str, str]:
     """Transcribe a WAV clip using the configured external audio API."""
-    model = settings.audio_api_model.strip()
-    provider = settings.audio_api_provider
-    endpoint = _audio_api_endpoint(provider, settings.audio_api_base_url, model)
-    key = settings.audio_api_key.strip()
     if not audio_api_configured(settings):
         return "config_incomplete", ""
+    model = settings.audio_api_model.strip()
+    provider = settings.audio_api_provider
+    try:
+        endpoint = str(service_url(_audio_api_endpoint(provider, settings.audio_api_base_url, model)))
+    except ValueError:
+        return "config_incomplete", ""
+    key = settings.audio_api_key.strip()
 
     instruction = settings.audio_api_prompt.strip() or _TRANSCRIBE_PROMPT
     own_client = client is None
-    active_client = client or httpx.AsyncClient(timeout=20.0, follow_redirects=False)
+    active_client = client or httpx.AsyncClient(
+        timeout=20.0, follow_redirects=False, trust_env=not _is_loopback_url(endpoint),
+    )
     try:
         if provider == "openai_transcriptions":
             headers = {"Authorization": f"Bearer {key}"} if key else {}

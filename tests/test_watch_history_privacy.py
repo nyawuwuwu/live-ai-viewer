@@ -111,7 +111,7 @@ async def test_first_model_request_has_only_its_authorized_history(
         reply = await panel.post("/v1/watch/start", json={"source": source, "room": "42"})
         ident = reply.json()["id"]
         assert watch.runner.api_memory.save("room:42", settings, _HISTORY)
-        watch.ingest({"status": "playing", "exactRoom": True, "lines": ["本轮测试输入"]})
+        watch.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["本轮测试输入"]})
         launch = await panel.post("/v1/watch/client", json={"id": ident, "kind": "api"})
         assert launch.status_code == 200
         try:
@@ -146,7 +146,7 @@ async def test_destination_change_does_not_act_on_inflight_reply(tmp_path, monke
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765",
                                  headers=_HEADERS) as panel:
         ident = (await panel.post("/v1/watch/start", json={"source": "page", "room": "42"})).json()["id"]
-        watch.ingest({"status": "playing", "exactRoom": True, "lines": ["旧模型该轮"]})
+        watch.ingest({"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["旧模型该轮"]})
         assert (await panel.post("/v1/watch/client", json={"id": ident, "kind": "api"})).status_code == 200
         task = watch.runner.task
         await asyncio.wait_for(received.wait(), 1)
@@ -162,7 +162,7 @@ async def test_destination_change_does_not_act_on_inflight_reply(tmp_path, monke
             assert not watch.replies and not watch.allowed and not watch.lines
             assert not watch.runner.api_memory.load("room:42", watch.media.get())
 
-            preview = {"status": "playing", "exactRoom": True, "lines": ["只供本地预览"],
+            preview = {"status": "playing", "exactRoom": True, "resolvedRoomId": "42", "lines": ["只供本地预览"],
                        "observationEpoch": watch._reader_observation_epoch}
             watch.receive(preview)
             assert (await panel.post("/v1/watch/client", json={"id": ident, "kind": "api"})).status_code == 200
