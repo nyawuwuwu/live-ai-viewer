@@ -8,7 +8,11 @@ import httpx
 import pytest
 
 from live_ai_viewer.server import watch_api_runner as api_runner
-from live_ai_viewer.server.watch_chat_limits import LOCAL_CHAT_MAX_LIMIT, SANDBOX_CHAT_LIMIT, limit_chat_text
+from live_ai_viewer.server.watch_chat_limits import (
+    LOCAL_CHAT_MAX_LIMIT,
+    SANDBOX_CHAT_LIMIT,
+    limit_chat_text,
+)
 from live_ai_viewer.server.watch_media import MediaSettings
 
 

@@ -31,7 +31,11 @@ from .companion import (
     sync_workspace_mcp_configs,
 )
 from .http_api import _bounded_json, _error, _json_body, _while_connected
-from .private_state import assert_private_state_path, require_private_artifact, write_private_file_atomic
+from .private_state import (
+    assert_private_state_path,
+    require_private_artifact,
+    write_private_file_atomic,
+)
 from .watch_api_runner import (
     API_INPUT_UNAVAILABLE_HINT,
     api_input_unavailable,

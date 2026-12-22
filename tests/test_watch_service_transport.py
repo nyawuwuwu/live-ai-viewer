@@ -7,7 +7,11 @@ import pytest
 from live_ai_viewer.server import watch_api_runner as runner
 from live_ai_viewer.server import watch_media as media
 from live_ai_viewer.server import watch_model_catalog as catalog
-from live_ai_viewer.server.watch_media import KeyDestinationChanged, MediaSettings, MediaSettingsStore
+from live_ai_viewer.server.watch_media import (
+    KeyDestinationChanged,
+    MediaSettings,
+    MediaSettingsStore,
+)
 from live_ai_viewer.server.watch_service_url import is_loopback_url
 
 NEW = "fixture-new"
