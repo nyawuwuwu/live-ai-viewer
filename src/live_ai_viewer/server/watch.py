@@ -93,6 +93,17 @@ ROOM_REJECTION_REASONS = {
 }
 
 
+def _resolve_node_exe(root: Path) -> str | None:
+    """Prefer the bundled portable Node runtime when present, else fall back to PATH."""
+    bundled = Path(root) / "runtime" / "node" / "node.exe"
+    try:
+        if bundled.is_file() and not bundled.is_symlink() and bundled.resolve() == bundled.absolute():
+            return str(bundled)
+    except OSError:
+        pass
+    return shutil.which("node.exe")
+
+
 def room_number(value: str) -> str:
     if not isinstance(value, str) or len(value) > 2048:
         raise ValueError
@@ -1258,7 +1269,7 @@ class Watch:
             return self.ident
 
     def _command(self):
-        node = shutil.which("node.exe")
+        node = _resolve_node_exe(self.root)
         if not node:
             raise FileNotFoundError
         profile = self.root / ".runtime/edge-watch"
@@ -2297,7 +2308,7 @@ class Desktop:
 
             ms = probe("media", watch.media.get, None)
             return _bounded_json({
-                "node": probe("node", lambda: bool(shutil.which("node.exe"))),
+                "node": probe("node", lambda: bool(_resolve_node_exe(self.root))),
                 "playwright": probe("playwright", lambda: (
                     self.root / ".deployment/reader/node_modules/playwright-core").is_dir()),
                 "edge": probe("edge", edge_installed),

@@ -257,3 +257,13 @@ async def test_preflight_partial_failure_keeps_other_checks_and_can_refresh(pane
             assert data["llm_api_model"] == ("" if error == "media" else "fixture")
             assert "diagnostic" not in resp.text
             failing.clear()
+
+
+def test_resolve_node_exe_prefers_bundled_portable_runtime(tmp_path, monkeypatch):
+    bundled = tmp_path / "runtime" / "node" / "node.exe"
+    monkeypatch.setattr(watch_module.shutil, "which", lambda exe: "C:/system/node.exe" if exe == "node.exe" else None)
+    assert watch_module._resolve_node_exe(tmp_path) == "C:/system/node.exe"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"fixture")
+    assert watch_module._resolve_node_exe(tmp_path) == str(bundled)
+
