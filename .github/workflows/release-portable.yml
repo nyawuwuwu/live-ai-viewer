@@ -2,6 +2,12 @@ name: Build Windows portable ZIP
 
 'on':
   workflow_dispatch:
+    inputs:
+      upload_tag:
+        description: Optional existing tag (e.g. v0.1.1) to publish release assets to
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -11,6 +17,8 @@ jobs:
     if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
     runs-on: windows-2025
     timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,7 +34,7 @@ jobs:
       - name: Build and smoke-test portable Windows x64 ZIP
         run: python scripts/build_portable_win64.py --npm-registry official --out-dir dist
 
-      - name: Upload portable package
+      - name: Upload portable package artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: live-ai-viewer-win64-portable
@@ -34,3 +42,70 @@ jobs:
             dist/live-ai-viewer-v*-win64-portable.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+
+      - name: Prepare release notes
+        if: inputs.upload_tag != ''
+        shell: python
+        env:
+          UPLOAD_TAG: ${{ inputs.upload_tag }}
+        run: |
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["UPLOAD_TAG"].strip()
+          if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", tag):
+              raise SystemExit(f"Invalid release tag: {tag}")
+          zips = sorted(Path("dist").glob("live-ai-viewer-v*-win64-portable.zip"))
+          if not zips:
+              raise SystemExit("Portable ZIP not found in dist/")
+          zp = zips[0]
+          sha = Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()[0].split()[0]
+          size_mib = zp.stat().st_size / (1024 * 1024)
+          lines = [
+              "Windows 64 位绿色便携版：解压到本机固定磁盘普通目录（路径不要含 `*?[](){}`），双击 `启动工作台.cmd` 即可运行（无需提前安装 Python / Node.js，后台看直播复用系统桌面版 Microsoft Edge）。",
+              "",
+              "## 下载",
+              "",
+              f"- **`{zp.name}`**（约 {size_mib:.1f} MiB）：绿色便携包，内置 Python 3.14.11、服务端依赖、Node.js v24.24.0 与 `playwright-core`",
+              f"- **`SHA256SUMS.txt`**：校验值（`{sha}`）",
+              "",
+              "> 首次使用默认关闭「发弹幕」「送礼物」；开启送礼后在上限与白名单内自主消费，不逐笔弹窗确认。离开前请点「停止观看」或「退出」。",
+              "",
+              "## 更新内容（相对 `v0.1.0`）",
+              "",
+              "- 新增 Windows 便携运行时支持：优先使用内置 `runtime\\python\\python.exe` 与 `runtime\\node\\node.exe`（源码运行模式保持回退兼容）",
+              "- 新增可复现打包脚本 `scripts/build_portable_win64.py` 与手动构建 workflow（`Build Windows portable ZIP`）",
+              "- 包含 `dcd2510` 的 `ruff check` 格式修复（3 处 `I001` import 换行）及 `v0.1.0` 的全部 6 项功能修复",
+              "- 版本号更新至 `0.1.1`",
+              "",
+          ]
+          out_dir = Path(os.environ["RUNNER_TEMP"])
+          (out_dir / "release-notes.md").write_text("\n".join(lines), encoding="utf-8")
+          (out_dir / "release-title.txt").write_text(f"{tag} — Windows 便携打包版", encoding="utf-8")
+
+      - name: Publish assets to GitHub Release
+        if: inputs.upload_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPLOAD_TAG: ${{ inputs.upload_tag }}
+        run: |
+          $tag = $env:UPLOAD_TAG.Trim()
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "Invalid tag: $tag" }
+          $zip = Get-ChildItem dist\live-ai-viewer-v*-win64-portable.zip | Select-Object -First 1
+          if (-not $zip) { throw 'Portable ZIP not found' }
+          $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $title = [System.IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP 'release-title.txt'), [System.Text.Encoding]::UTF8).Trim()
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($exists) {
+            gh release upload $tag $zip.FullName dist\SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --draft=false --latest --title $title --notes-file $notesPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag $zip.FullName dist\SHA256SUMS.txt --verify-tag --title $title --notes-file $notesPath --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
