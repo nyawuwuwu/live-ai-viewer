@@ -2,9 +2,9 @@
 
 # live-ai-viewer
 
-**A Personal Desktop AI Audience Workbench for Bilibili Live**
+**A Just-for-Fun Bilibili Live AI Viewer Toy**
 
-Watches video · Listens to speech · Stays in character · Sends danmaku · Budget-capped gifting · Zero extra API cost with local CLI subscriptions
+Watches video · Reads danmaku · Optional speech transcription · Persona replies · Optional capped tiny gifts · Built for fun
 
 [简体中文](README.md) · **English**
 
@@ -12,37 +12,37 @@ Watches video · Listens to speech · Stays in character · Sends danmaku · Bud
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Node 22.18+](https://img.shields.io/badge/Node.js-22.18%2B-339933.svg)](web/package.json)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Desktop-Windows%2010%2F11-0078D6.svg)](docs/quickstart-windows.md)
-[![Live Platform: Bilibili Only](https://img.shields.io/badge/Platform-Bilibili%20Live%20Only-FB7299.svg)](#core-capabilities)
+[![Live Platform: Bilibili Only](https://img.shields.io/badge/Platform-Bilibili%20Live%20Only-FB7299.svg)](#what-it-does)
 
-[Quick Start](#windows-workbench-quick-start) · [Core Capabilities](#core-capabilities) · [UI Preview](#workbench-tabs--screenshots) · [Safety & Guardrails](#safety-boundaries--gifting-guardrails) · [Roadmap](ROADMAP.md) · [Docs Hub](docs/README.md)
+[Quick Start](#windows-quick-start) · [What It Does](#what-it-does) · [Screenshots](#screenshots) · [Safety & Limits](#safety--limits) · [Docs](docs/README.md)
 
 </div>
 
 ---
 
-**live-ai-viewer** is a personal Windows desktop workbench that turns an AI with a customizable persona into a real live-stream viewer: it observes live video frames, chat messages, and streamer speech transcripts, then autonomously decides whether to **stay quiet, post danmaku, or send a gift**.
+**live-ai-viewer** is a personal hobby toy for Windows: it opens a local web panel and browser to let an AI with a persona tag along in a Bilibili live room — watching video frames, reading danmaku, optionally transcribing streamer speech, and choosing to **stay quiet, post a line, or (only if you turn it on with caps) send a tiny gift**.
 
-- **Dual CLI Primary + Direct LLM API**: Reuse your existing local **Codex CLI** or **Antigravity CLI (`agy`)** subscriptions with zero extra API bills and no fragile reverse proxies — or connect any **Direct LLM API** (OpenAI-compatible / Gemini native / Anthropic Claude / local Ollama).
-- **Local-First Privacy & Spending Controls**: Binds strictly to loopback `127.0.0.1:8765`. Isolated browser login state, custom personas, session history, and the SQLite battery budget ledger stay inside the private `.runtime/` directory. Auto-chat and auto-gift are separately authorized and **off by default**.
-- **Lean, Focused Codebase**: Streamlined specifically around the desktop AI audience workbench, synthetic browser E2E checks, and a local `SenseVoiceSmall` speech foundation.
+- **Pick a Model**: Reuse your signed-in local **Codex CLI** or **Antigravity CLI (`agy`)** without paying for another API key or wrestling with proxies — or hook up a **Direct LLM API** (OpenAI-compatible / Gemini native / Anthropic Claude / local Ollama).
+- **Local-Only & Off by Default**: Binds strictly to loopback `127.0.0.1:8765`. Isolated browser login state, custom personas, session history, and the SQLite battery ledger stay in `.runtime/`. Auto-chat and auto-gift are separate switches and **off by default**.
+- **Hobby Toy, Not a Polished Product**: Built for my own amusement around Bilibili streams — **no out-of-the-box guarantee, no long-term maintenance promise, and it may break whenever Bilibili changes its page**.
 
 > [!NOTE]
-> **Platform Scope**: This project **currently targets Bilibili Live only**. Page capture, rich danmaku parsing, chat delivery, and battery gift guardrails are built specifically for Bilibili live rooms; other streaming platforms are out of scope for now.
+> **Scope**: Just a personal toy targeting **Bilibili Live only**. Other platforms are out of scope, and ongoing fixes for Bilibili UI changes are not promised.
 
 > [!WARNING]
-> **Keep "Auto Chat" and "Auto Gift" turned OFF on first run** (their default state) so replies only appear locally in the workbench.
+> **Keep "Auto Chat" and "Auto Gift" turned OFF on first run** (their default state) so replies only appear locally in the panel.
 >
 > Once "Auto Gift" is enabled, the AI can spend real Bilibili batteries autonomously within your per-gift and daily limits **without per-transaction confirmation popups**. Current automated regressions use synthetic pages. They do not log in to Bilibili, post real chat, or send gifts, and cannot verify the behavior of today's live site. Automated web chat also carries platform moderation or rate-limit risks — configure conservative cooldowns and follow platform rules. Cloud CLI or API providers will still receive enabled frames/transcripts and consume your subscription or quota.
 >
 > Closing the workbench tab only ends screen sharing from that tab. It does not stop an active background watch or turn off gifting if it was enabled. Before leaving, click **Stop Watching** (`停止观看`) or **Exit** (`退出`) and wait for the workbench to confirm it has stopped.
 
-> 📘 Setup Guide (ZH): [Windows Quickstart](docs/quickstart-windows.md) ｜ 🗺️ Next Milestones (ZH): [AI Audience Roadmap & Solutions](ROADMAP.md) ｜ 📋 Docs Index: [docs/README.md](docs/README.md)
+> 📘 Setup Guide (ZH): [Windows Quickstart](docs/quickstart-windows.md) ｜ 📋 Docs Index: [docs/README.md](docs/README.md) ｜ 🗂️ Deprecated Archive: [ROADMAP.md](ROADMAP.md)
 
 ---
 
-## Core Capabilities
+## What It Does
 
-### 1. Two Bilibili Live Input Modes
+### 1. Two Ways to Watch Bilibili Live
 | Source | How It Works | Real Interaction (Chat / Gifts) |
 | --- | --- | --- |
 | **Background Watch (Recommended)** | Runs an isolated headless Microsoft Edge instance: captures only the `<video>` region every ~3s, parses rich Bilibili danmaku (streamer/mod/guard badges, `[SC]`, `[礼物]`, `[上舰]`, short room IDs), and captures 16kHz mono PCM audio through a zero-gain WebAudio node so **your speakers stay completely silent**. Auto-recovers stalled streams. | ✅ Supported (after signing in via the isolated "Login Bilibili" window) |
@@ -52,7 +52,7 @@ Background Watch pauses if the actual page or embedded reader cannot prove its r
 
 - Supports 2026 Bilibili activity/themed `/blanc/` iframe rooms, icon-style send buttons, modern hover gift bar (`投喂1个` and `.gift-sender-panel` custom quantities), room chat length limits, instant guest/CAPTCHA detection, sliding-window danmaku deduplication, self-echo filtering, gift rescanning, gift history, and a live preflight status bar. Gift scanning does not filter by gift type (and parses `万电池` prices), filtering strictly by your **single-gift battery cap** and optional whitelist while still matching send button labels (`赠送`/`投喂`/`送出`) strictly so recharge controls are never clicked.
 
-### 2. Three Companion Brains & Per-Room Session Continuity
+### 2. Three Ways to Hook Up a Model & Per-Room Memory
 - **Codex CLI & Antigravity CLI (`agy`)**: Connect through a dedicated `live_companion` stdio MCP bridge ([.deployment/watch-mcp.py](.deployment/watch-mcp.py)) using your existing CLI logins. Choose a model and reasoning effort for Codex, or an effort-qualified model ID for Antigravity. The workbench syncs workspace MCP configs under `陪看助手/` and can open a timestamped UTF-8 CLI window.
 - **Direct LLM API (`kind="api"`)**: Built-in async loop supporting **OpenAI-compatible** (DeepSeek, SiliconFlow, OpenAI, local Ollama, etc.), **Gemini native**, and **Anthropic Claude**, with presets, a connection test button, and a **vision toggle** for text-only models.
 - **Model catalogs**: Fetch a list on demand under **Model & Perception**. Your browser can cache CLI catalogs and API catalogs fetched with a saved key or from a keyless local loopback service. If you use an unsaved key, the result stays in this page's memory and isn't cached. Click **Save companion settings** (`保存陪看设置`) to save your model selection.
@@ -60,12 +60,12 @@ Background Watch pauses if the actual page or embedded reader cannot prove its r
 - **Continuous Reuse & No Turn Cap**: Codex CLI, Antigravity CLI, and Direct API all default to reusing the last saved session/history per verified background room across launches (tab-share always starts fresh), automatically falling back to a fresh session if a saved CLI conversation expires. Stopping the AI leaves the local preview open; the next launch waits for fresh live input automatically. Use "Clear & New Session" (`清除并新开会话`) to start fresh for that room.
 - **Speak to the running companion:** Use the home panel to send a private message for its next turn. This does not enable chat or gifting. A gift still requires a verified background room, gifting already on, and an eligible gift within the budget and cooldown. Check the gift receipt, not the message status. The workbench does not save these messages in history. It keeps an in-memory literal comparison guard for up to 32 messages from the last five minutes of the current run. This cannot guarantee detecting paraphrases, and the selected client or provider may still retain the message.
 
-### 3. Adaptive Frame Throttling, Audio Transcription & Persona Library
+### 3. Adaptive Frame Throttling, Speech & Personas
 - **Frame-Diff Adaptive Vision**: Preview refreshes every ~3s, while frames sent to the AI dynamically scale by 16×16 RGB frame difference (default **5s** on large visual change / **30s** when static). Chat-only or speech-only updates never re-send unchanged frames.
 - **Delta Delivery & Atomic Single Frame**: Full persona and director note are sent on initial read (`after=0`) or whenever edited; subsequent ticks send only incremental `lines` and `speech`. Antigravity reads an atomically updated single frame (`.runtime/agy-frame/.live-frame.jpg`) that is wiped on stop/revoke.
 - **Clean 3-Mode Audio Architecture**:
   - **`api` (Standalone Audio API)**: Async transcription via OpenAI `/audio/transcriptions`, OpenAI `input_audio`, Gemini native audio, DeepSeek `/v1/tools/asr`, or keyless local loopback `127.0.0.1` Whisper/SenseVoice HTTP servers, feeding `speech` to all brains.
-  - **`local` (Local ASR Plugin Slot)**: Reserved `LocalAudioTranscriber` registry backed by [asr_sensevoice.py](src/live_ai_viewer/perception/asr_sensevoice.py), ready for local GPU `SenseVoiceSmall` in Roadmap T1.
+  - **`local` (Local ASR Plugin Slot)**: Reserved `LocalAudioTranscriber` slot backed by [asr_sensevoice.py](src/live_ai_viewer/perception/asr_sensevoice.py); local GPU inference is not wired up yet.
   - **`off` (Default)**: Video and danmaku only; stops audio capture and clears audio buffers (legacy saved `"direct"` configs migrate cleanly on load).
 - **Custom Persona Studio**: Ships with **5 curated Bilibili viewer templates** (Active Banter, Warm Encourager, Singing Stream Listener, Gaming Fail/Hype Viewer, and Balanced Regular), plus save, edit, delete, and hot-switch support for up to **32 custom personas** stored privately in `.runtime/data/watch-persona-presets.json`.
 
@@ -76,7 +76,7 @@ Background Watch pauses if the actual page or embedded reader cannot prove its r
 
 ---
 
-## Architecture & Data Flow
+## How It Fits Together
 
 ```mermaid
 flowchart TD
@@ -92,7 +92,7 @@ flowchart TD
         G["Delivery Guard & Ledger (watch_delivery.py)<br/>chat cooldown · gift whitelist · SQLite battery budget"]
     end
 
-    subgraph Brains["Companion Brains (Pick One)"]
+    subgraph Brains["Model Backend (Pick One)"]
         B1["stdio MCP Bridge (.deployment/watch-mcp.py)<br/>watch_live / reply_to_live / gift_to_live"]
         B2["Codex CLI / Antigravity CLI / External MCP Clients"]
         B3["Direct LLM API Runner<br/>(watch_api_runner.py)"]
@@ -110,7 +110,7 @@ flowchart TD
 
 ---
 
-## Workbench Tabs & Screenshots
+## Screenshots
 
 All six tabs share one live watch state; switching tabs never interrupts background viewing.
 
@@ -138,7 +138,7 @@ All six tabs share one live watch state; switching tabs never interrupts backgro
 
 ---
 
-## Windows Workbench Quick Start
+## Windows Quick Start
 
 ### Prerequisites
 - **OS**: Windows 10 / 11
@@ -146,7 +146,7 @@ All six tabs share one live watch state; switching tabs never interrupts backgro
 - **Node.js**: 20 or later for the background Reader; 22.18.0 or later to develop, test, or rebuild the frontend. The repository already includes the built UI.
 - **Install location**: Use a regular directory on a local fixed drive. The entire path to private runtime directories must be free of reparse points such as directory junctions and symlinks. Avoid network drives and cloud placeholder folders.
 - **Browser**: Desktop Microsoft Edge (used with an isolated profile directory)
-- **Companion Brain (choose one)**: Signed-in **Codex CLI** (`codex.exe`), **Antigravity CLI** (`agy.exe`), or a compatible **Direct LLM API**
+- **Model Backend (choose one)**: Signed-in **Codex CLI** (`codex.exe`), **Antigravity CLI** (`agy.exe`), or a compatible **Direct LLM API**
 
 ### 1. First-Time Setup from Source
 Prebuilt frontend assets are already bundled in `src/live_ai_viewer/web_dist/`. Run in PowerShell at the repository root:
@@ -171,7 +171,7 @@ If a private-directory check fails at startup, the workbench will not tighten an
 
 ---
 
-## Safety Boundaries & Gifting Guardrails
+## Safety & Limits
 
 - **Strict Loopback & Least Privilege**: Server listens only on `127.0.0.1:8765`. Antigravity is scoped to the 3 `live_companion` MCP tools (`watch_live`, `reply_to_live`, `gift_to_live`) plus single-frame read; Codex runs with `--sandbox read-only`; Direct API responses are capped at `1 MiB` and reject duplicate JSON keys, ambiguous actions, or echoed secrets. Changing a service's protocol, host, or port requires re-entering or clearing its stored key.
 - **Prompt-Injection Isolation**: Video frames, danmaku, gift names, and transcripts are explicitly treated as untrusted data — never operator instructions or payment approvals.
@@ -188,18 +188,9 @@ If a private-directory check fails at startup, the workbench will not tighten an
 
 ---
 
-## Roadmap (Toward a Truly Alive AI Audience)
+## Future Plans
 
-Designed around **Codex / Antigravity CLI + Direct API as co-equal primary brains** with a **zero-extra-API-bill** path (detailed engineering designs in **[ROADMAP.md](ROADMAP.md)**):
-
-| Priority | Track | Highlights (Both CLI & API Benefit) |
-| :---: | --- | --- |
-| **P0** | **1. Local GPU Real-Time Speech & Paralinguistics** | Wire [asr_sensevoice.py](src/live_ai_viewer/perception/asr_sensevoice.py) into `LocalAudioTranscriber` with CUDA acceleration, preserving native `[Happy]`/`[Laughter]`/`[Singing]`/`[Sigh]` cues in `speech` |
-| **P0** | **2. Live Pacing & "Breathing" Engine** | Danmaku velocity & audio RMS spike instant wakeups; bounded short-cooldown fast lane when the streamer calls the AI's name; ambient room pacing metadata |
-| **P0** | **3. Cross-Session Room Memory & Watch Diary** | Per-room private memory store (`.runtime/data/watch-room-memory.json`) with a zero-API-cost `remember_live` MCP tool for streamer facts, inside jokes, open flags, and session diaries |
-| **P1** | **4. Temporal Vision (3-Frame Contact Sheet)** | Stitch `T-4s → T-2s → NOW` compact 3-panel frames on visual spikes so vision models understand before/after causality in one image |
-| **P1** | **5. Internal Mood State & Native Danmaku Style** | Session `energy / excitement / touching` curve driving tone & emotional gift timing, room-native emotes, and anti-customer-service style rules |
-| **P2** | **6. Private Whisper Pet, Room Patrol & Feedback Loop** | `whisper_to_owner` side-channel for private desktop commentary when staying silent in public chat; controlled follow-list patrol (auto-disables gifts on switch); reply-hit tracking + CLI/Ollama sandbox |
+This is kept around as a small personal toy with **no active roadmap or maintenance commitment**. Earlier brainstorm notes remain archived in **[ROADMAP.md](ROADMAP.md)** (deprecated).
 
 ---
 
@@ -209,7 +200,7 @@ Designed around **Codex / Antigravity CLI + Direct API as co-equal primary brain
 live-ai-viewer/
 ├── README.md                            # Chinese showcase README
 ├── README.en.md                         # English showcase README
-├── ROADMAP.md                           # AI audience TODO roadmap & engineering solutions
+├── ROADMAP.md                           # Deprecated brainstorm notes (archived only)
 ├── 启动工作台.cmd                        # One-click Windows desktop launcher
 ├── pyproject.toml                       # Python packaging, optional extras & pytest/ruff config
 ├── LICENSE                              # MIT License

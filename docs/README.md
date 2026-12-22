@@ -1,9 +1,9 @@
 # live-ai-viewer 文档中心
 
-本目录汇集 **live-ai-viewer** 桌面 AI 观众工作台的上手指南、本地语音模型校验参考、开发验收规范，以及历史阶段归档报告。
+本目录存放 **live-ai-viewer**（个人自娱自乐的 B 站直播 AI 观众小玩具）的上手指南、本地语音模型校验参考、开发验收说明，以及历史阶段归档报告。
 
-- 项目总览与快速开始：[README.md（简体中文）](../README.md) · [README.en.md（English）](../README.en.md)
-- 演进待办与技术方案（CLI + API 双主力，零额外 API 账单优先）：[ROADMAP.md](../ROADMAP.md)
+- 项目总览与快速上手：[README.md（简体中文）](../README.md) · [README.en.md（English）](../README.en.md)
+- 早期思路存档（已废弃，不再维护）：[ROADMAP.md](../ROADMAP.md)
 
 ---
 
@@ -12,7 +12,7 @@
 | 文档 | 内容说明 |
 | --- | --- |
 | [Windows 桌面工作台快速上手](quickstart-windows.md) | 从源码安装、一键启动、登录看播、CLI/API/听声/人设配置与安全开关核对 |
-| [本地语音模型与校验说明](local-models.md) | SenseVoiceSmall / Silero VAD 权重来源、协议与 SHA-256 校验值（Roadmap T1 基础） |
+| [本地语音模型与校验说明](local-models.md) | SenseVoiceSmall / Silero VAD 权重来源、协议与 SHA-256 校验值 |
 | [开发与离线验收指南](contributing.md) | 代码规范、本地回归测试命令与离线/真号验收边界 |
 
 ## 阶段报告与历史归档

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "live-ai-viewer"
 version = "0.1.0"
-description = "Desktop AI live-stream audience workbench with Codex CLI, Antigravity CLI, and direct LLM API support"
+description = "A small Windows hobby toy for Bilibili Live with an AI viewer (Codex CLI, Antigravity CLI, or direct LLM API)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
