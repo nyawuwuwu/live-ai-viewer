@@ -1,11 +1,13 @@
 """Private custom persona preset library for desktop watch sessions."""
 from __future__ import annotations
 
+import hmac
 import json
 import re
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 
@@ -22,6 +24,30 @@ def valid_preset_id(value: object) -> str:
     if isinstance(value, str) and _ID_RE.fullmatch(value):
         return value
     raise ValueError("invalid persona preset id")
+
+
+def persona_version_tag(key: bytes, *, source: str, persona: Mapping[str, object]) -> str:
+    """Return an opaque process-local comparison tag for a saved persona or preset."""
+    if source == "active":
+        payload = (
+            "active",
+            str(persona.get("name") or "").strip(),
+            str(persona.get("instructions") or ""),
+            persona.get("revision"),
+        )
+    elif source == "preset":
+        payload = (
+            "preset",
+            str(persona.get("id") or ""),
+            str(persona.get("label") or ""),
+            str(persona.get("name") or "").strip(),
+            str(persona.get("instructions") or ""),
+            persona.get("updated_at"),
+        )
+    else:
+        raise ValueError("invalid persona version source")
+    binding = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hmac.digest(key, binding, "sha256")[:16].hex()
 
 
 def _clean_single_line(value: object, max_chars: int) -> str:

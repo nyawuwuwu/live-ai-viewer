@@ -24,8 +24,9 @@ interface State {
   runner: {kind:string, phase:string, detail:string, resumed?:boolean}
   sessions?: SessionFlags
   resolved_room?: string
-  media?: MediaSettingsPublic & { llm_api_ready?: boolean }
+  media?: MediaSettingsPublic & { llm_api_ready?: boolean; audio_ready?: boolean }
   id: string, status: string, source: Source | 'login' | '', allowed: boolean, room: string
+  share_has_audio?: boolean
   cloud_audio_allowed?: boolean
   capture_epoch?: string
   local_preview_jpeg?: string
@@ -407,6 +408,7 @@ export default function WatchDesk({api, controls, paused, visible, budgetOnly, o
       if (!alive.current || ended || logoutHolding.current) return
       const result = await api.post<{id: string; capture_epoch?: string}>('/v1/watch/start', {
         source: mode, room: (mode === 'share' ? shareRoom : room).trim(), allow_cloud_audio: false,
+        ...(tab ? { has_audio: tab.hasAudio } : {}),
       })
       id = result.id
       if (!alive.current || ended) { await stop(id); return }

@@ -39,6 +39,7 @@ from .watch_api_runner import (
     test_llm_api,
 )
 from .watch_audio_queue import PCM_BYTES_PER_SECOND, ListenQueue
+from .watch_chat_limits import LOCAL_CHAT_MAX_LIMIT
 from .watch_cli_catalog import cli_catalog
 from .watch_delivery import (
     BudgetLimitError,
@@ -66,7 +67,7 @@ from .watch_media import (
 from .watch_model_catalog import api_catalog
 from .watch_model_catalog import result as catalog_result
 from .watch_owner_message import MAX_SEQUENCE, OwnerInbox
-from .watch_personas import PersonaPresetStore
+from .watch_personas import PersonaPresetStore, persona_version_tag
 from .watch_sandbox import SandboxTurn, run_sandbox_turn
 from .watch_sessions import scope_for
 
@@ -219,6 +220,8 @@ class Watch:
         self.outputs = Delivery(root)
         self.media = MediaSettingsStore(root)
         self.personas = PersonaPresetStore(root)
+        self._persona_version_key = secrets.token_bytes(32)
+        self.share_has_audio = False
         self.runner = Companion(root)
         self.pending = {}
         self._receipt_owner: asyncio.Task | None = None
@@ -329,6 +332,9 @@ class Watch:
         raw_max = item.get("chatMaxLength")
         if type(raw_max) is int and 0 <= raw_max <= 200:
             self.chat_max_length = raw_max
+
+    def persona_version(self, source: str, persona: dict) -> str:
+        return persona_version_tag(self._persona_version_key, source=source, persona=persona)
 
     def sync_persona(self, persona: dict) -> None:
         if self.allowed and isinstance(persona, dict) and persona:
@@ -1105,6 +1111,7 @@ class Watch:
                     runner=self.runner.snapshot(capture_ready=self._capture_ready_for_runner()),
                     sessions=self.session_status(ms), media=self.media.public_dict(ms),
                     capture_epoch=self.capture_epoch if self.source == "share" else "",
+                    share_has_audio=self.share_has_audio if self.source == "share" else False,
                     auth_mode=self.auth_mode, external=self.auth_mode == "external" and bool(self.client),
                     allowed=self.allowed, version=self.version, age=age,
                     jpeg=self.jpeg if trusted_input and now - self.last_frame <= 12 else "",
@@ -1188,6 +1195,15 @@ class Watch:
                 raise ValueError
         else:
             room = ""
+        if source == "share":
+            raw_has_audio = data.get("has_audio", False)
+            if type(raw_has_audio) is not bool:
+                raise ValueError
+            share_has_audio = raw_has_audio
+        elif "has_audio" in data:
+            raise ValueError
+        else:
+            share_has_audio = False
         note = data.get("note") or ""
         if note:
             note = _text(note, 300)
@@ -1203,6 +1219,7 @@ class Watch:
             self.runner = Companion(self.root)
             self.owner_inbox = OwnerInbox()
             self.source, self.room, self.resolved_room, self.note = source, room, "", note
+            self.share_has_audio = share_has_audio
             self.ident = secrets.token_urlsafe(18)
             self._reader_observation_epoch = 0
             self.renew_capture_epoch()
@@ -1517,7 +1534,7 @@ class Watch:
             if action == "reply":
                 if turn[0] <= self.last_reply:
                     raise RuntimeError
-                text = _text(data.get("text"), 160)
+                text = _text(data.get("text"), LOCAL_CHAT_MAX_LIMIT)
                 if self.owner_inbox.echo_matches(text, now):
                     self.block_owner_quote(handle)
                     raise ValueError
@@ -1752,6 +1769,9 @@ class Desktop:
         async def get_media():
             return _bounded_json(watch.media.public_dict())
 
+        def project_preset(item: dict) -> dict:
+            return {**item, "persona_version": watch.persona_version("preset", item)}
+
         @app.post("/v1/watch/sandbox/chat")
         async def sandbox_chat(request: Request):
             data = await _json_body(request, maximum=32768)
@@ -1761,6 +1781,15 @@ class Desktop:
                 if not secrets.compare_digest(turn.llm_config_version, watch.media.llm_config_version(settings)):
                     return _error(409, "llm_config_changed")
                 persona = turn.resolve(lambda: console.persona(owner), watch.personas.list)
+                if turn.persona_source in ("active", "preset"):
+                    if turn.persona_version is None:
+                        return _error(400, "invalid_sandbox_request")
+                    if not secrets.compare_digest(
+                        turn.persona_version, watch.persona_version(turn.persona_source, persona)
+                    ):
+                        return _error(409, "persona_changed")
+                elif turn.persona_version is not None:
+                    return _error(400, "invalid_sandbox_request")
                 for text in turn.secret_texts(persona):
                     reject_watch_secrets(text, settings)
             except ValueError:
@@ -1808,8 +1837,10 @@ class Desktop:
                 or (kind == "agy" and (updated.agy_model, updated.agy_effort)
                     != (previous.agy_model, previous.agy_effort))
             )
-            api_inputs_lost = (watch.auth_mode == "managed_api"
-                               and api_input_unavailable(watch.source, watch.room, updated))
+            api_inputs_lost = (
+                watch.auth_mode == "managed_api"
+                and api_input_unavailable(watch.source, watch.room, updated, has_audio=watch.share_has_audio)
+            )
             if watch.runner.task and (active_cli_changed or (kind == "api" and api_changed) or api_inputs_lost):
                 # Stop the old client before using the replacement profile, or
                 # if a text-only shared view has no supported input remaining.
@@ -1905,7 +1936,7 @@ class Desktop:
 
         @app.get("/v1/watch/personas")
         async def list_custom_personas():
-            return _bounded_json({"presets": watch.personas.list()}, maximum=262144)
+            return _bounded_json({"presets": [project_preset(p) for p in watch.personas.list()]}, maximum=262144)
 
         @app.post("/v1/watch/personas")
         async def save_custom_persona(request: Request):
@@ -1930,7 +1961,10 @@ class Desktop:
                 return _error(409, "persona_preset_limit")
             except OSError:
                 return _error(503, "persona_storage_unavailable")
-            return _bounded_json({"preset": saved, "presets": watch.personas.list()}, maximum=262144)
+            return _bounded_json(
+                {"preset": project_preset(saved), "presets": [project_preset(p) for p in watch.personas.list()]},
+                maximum=262144,
+            )
 
         @app.delete("/v1/watch/personas/{preset_id}")
         async def delete_custom_persona(preset_id: str):
@@ -1940,7 +1974,10 @@ class Desktop:
                 return _error(400, "invalid_persona_preset")
             except OSError:
                 return _error(503, "persona_storage_unavailable")
-            return _bounded_json({"deleted": deleted, "presets": watch.personas.list()}, maximum=262144)
+            return _bounded_json(
+                {"deleted": deleted, "presets": [project_preset(p) for p in watch.personas.list()]},
+                maximum=262144,
+            )
 
         @app.post("/v1/watch/start")
         async def start(request: Request):
@@ -2015,7 +2052,9 @@ class Desktop:
                 if ((watch.source == "page" and not watch.history_scope())
                         or ("room" in data and (watch.source != "page" or data["room"] != watch.room))):
                     return _error(409, "room_unverified")
-                if kind == "api" and api_input_unavailable(watch.source, watch.room, watch.media.get()):
+                if kind == "api" and api_input_unavailable(
+                    watch.source, watch.room, watch.media.get(), has_audio=watch.share_has_audio
+                ):
                     return _bounded_json({"error": "api_input_unavailable", "detail": API_INPUT_UNAVAILABLE_HINT},
                                          status_code=409)
                 if kind == "agy" and agy_path_issue(self.root):

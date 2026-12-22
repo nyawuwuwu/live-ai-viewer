@@ -54,7 +54,7 @@
 - **画面帧差采样**：本地预览固定约每 3 秒刷新；发给 AI 的图片按 16×16 帧差自动变速，默认变化大时最短 **5 秒**一帧、变化小时最短 **30 秒**一帧，纯弹幕/转写唤醒不重复发送旧图。
 - **主播语音与听声（3 种模式）**：
   1. `独立听声 API`：过滤静音 RMS 阈值后，按设定语音频率（默认 6 秒）将音频切片交给外部 ASR / 原生音频模型（OpenAI `/audio/transcriptions`、`/chat/completions` `input_audio`、Gemini 原生音频、DeepSeek `/v1/tools/asr`，或本机 `127.0.0.1` 的 Whisper/SenseVoice HTTP 服务免密钥直连），转写写入 `speech` 字段，支持「测试听声 API」。
-  2. `本地听声接口（预留）`：已预留引擎/设备配置与 `LocalAudioTranscriber` 插件接口，后续里程碑将直连本机 GPU 跑免费 `SenseVoiceSmall`（详见 [ROADMAP.md](../ROADMAP.md)）。
+  2. `本地听声接口（预留）`：已预留引擎/设备配置与 `LocalAudioTranscriber` 插件接口，当前尚未接入，无后续开发承诺（旧思路存档见已废弃的 [ROADMAP.md](../ROADMAP.md)）。
   3. `关闭音频`（默认）：停止采集、取消在途转写并清空缓存，仅看画面与文字弹幕。
 - **AI 发言最短间隔**：默认 **60 秒**（可调 5–300 秒）。
 

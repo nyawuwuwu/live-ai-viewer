@@ -107,8 +107,10 @@ async def test_trial_never_looks_up_replacement_settings_after_validating_histor
 
         monkeypatch.setattr(watch_mod.SandboxTurn, "resolve", resolve_and_replace)
         monkeypatch.setattr(watch_mod, "run_sandbox_turn", trial)
+        persona_version = (await client.get("/v1/persona")).json()["persona_version"]
         payload = {
-            "persona_source": "active", "llm_config_version": old["llm_config_version"],
+            "persona_source": "active", "persona_version": persona_version,
+            "llm_config_version": old["llm_config_version"],
             "history": [{"role": "user", "content": "earlier trial context"}],
         }
         assert (await client.post(SANDBOX, json=payload)).json() == {"ok": True}

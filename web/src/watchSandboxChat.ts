@@ -7,8 +7,23 @@ export type SandboxMedia = {
   llm_config_version: string
 }
 
-export type SandboxPersonaSource = {persona_source:'active'}
-  | {persona_source:'preset',preset_id:string}
+export type SandboxActivePersona = {
+  name: string
+  instructions: string
+  revision: number
+  persona_version: string
+}
+
+export type SandboxPresetPersona = {
+  id: string
+  label: string
+  name: string
+  instructions: string
+  persona_version: string
+}
+
+export type SandboxPersonaSource = {persona_source:'active',persona_version:string}
+  | {persona_source:'preset',preset_id:string,persona_version:string}
   | {persona_source:'custom',persona:{name:string,instructions:string}}
 
 export type SandboxInput = SandboxPersonaSource & {
@@ -27,7 +42,9 @@ type Decision = {action:'silence'|'reply'|'gift'|'reply_and_gift',text:string,
 export type SandboxResult = {ok:true,model:string,provider:string,user_summary:string,
   decision:Decision,warnings:string[],latency_ms:number}
 type Result = SandboxResult | {ok:false,message:string}
-type Outcome = {kind:'result',result:Result} | {kind:'config_changed',media?:SandboxMedia}
+type Outcome = {kind:'result',result:Result}
+  | {kind:'config_changed',media?:SandboxMedia}
+  | {kind:'persona_changed',active?:SandboxActivePersona,presets?:SandboxPresetPersona[]}
 type Transport = Pick<OperatorApi,'get'|'post'>
 
 function validVersion(version: unknown): version is string {
@@ -43,12 +60,45 @@ export async function readSandboxMedia(api: Pick<OperatorApi,'get'>, signal: Abo
   return media
 }
 
+export async function readSandboxActivePersona(
+  api: Pick<OperatorApi,'get'>, signal: AbortSignal,
+): Promise<SandboxActivePersona> {
+  const persona = await api.get<SandboxActivePersona>('/v1/persona',signal)
+  if (typeof persona?.name !== 'string' || typeof persona.instructions !== 'string'
+      || typeof persona.revision !== 'number' || !validVersion(persona.persona_version)) {
+    throw new Error('invalid_sandbox_persona')
+  }
+  return persona
+}
+
+export async function readSandboxPresets(
+  api: Pick<OperatorApi,'get'>, signal: AbortSignal,
+): Promise<SandboxPresetPersona[]> {
+  const library = await api.get<{presets: SandboxPresetPersona[]}>('/v1/watch/personas',signal)
+  if (!Array.isArray(library?.presets) || library.presets.some(p =>
+      typeof p?.id !== 'string' || typeof p.label !== 'string'
+      || typeof p.name !== 'string' || typeof p.instructions !== 'string'
+      || !validVersion(p.persona_version))) {
+    throw new Error('invalid_sandbox_persona')
+  }
+  return library.presets
+}
+
+function inputPersonaKey(input: SandboxPersonaSource): string | undefined {
+  if (input.persona_source === 'custom') return 'custom'
+  if (!validVersion(input.persona_version)) return undefined
+  return input.persona_source === 'active'
+    ? `active:${input.persona_version}`
+    : `preset:${input.preset_id}:${input.persona_version}`
+}
+
 const clip = (text:string) => Array.from(text).slice(0,400).join('')
 
-// Only trial messages are retained, in memory and scoped to one model configuration.
+// Only trial messages are retained, in memory and scoped to one model and persona version.
 export function createSandboxChat() {
   let history: Message[] = []
   let version: string | undefined
+  let personaKey: string | undefined
   let active: AbortController | undefined
 
   return {
@@ -57,12 +107,21 @@ export function createSandboxChat() {
       active = undefined
       history = []
       version = undefined
+      personaKey = undefined
     },
-    begin(api: Transport, media: SandboxMedia | undefined, input: SandboxInput, onConfigChanged: () => void) {
-      if (active || !media?.llm_api_ready || !validVersion(media.llm_config_version)) return
-      if (version !== media.llm_config_version) {
+    begin(
+      api: Transport,
+      media: SandboxMedia | undefined,
+      input: SandboxInput,
+      onConfigChanged: () => void,
+      onPersonaChanged: () => void = () => {},
+    ) {
+      const nextPersonaKey = inputPersonaKey(input)
+      if (active || !media?.llm_api_ready || !validVersion(media.llm_config_version) || !nextPersonaKey) return
+      if (version !== media.llm_config_version || personaKey !== nextPersonaKey) {
         history = []
         version = media.llm_config_version
+        personaKey = nextPersonaKey
       }
       const controller = new AbortController()
       active = controller
@@ -85,15 +144,31 @@ export function createSandboxChat() {
           return {kind:'result',result}
         } catch (error) {
           if (!current()) return
-          if (!(error instanceof ApiError && error.status === 409 && error.code === 'llm_config_changed')) throw error
-          // Discard the rejected scope before fetching settings. Never replay its POST.
+          if (!(error instanceof ApiError && error.status === 409
+              && (error.code === 'llm_config_changed' || error.code === 'persona_changed'))) throw error
+          // Discard the rejected scope before fetching updates. Never replay its POST.
           history = []
           version = undefined
-          onConfigChanged()
+          personaKey = undefined
+          if (error.code === 'llm_config_changed') {
+            onConfigChanged()
+            if (!current()) return
+            let fresh: SandboxMedia | undefined
+            try { fresh = await readSandboxMedia(api,signal) } catch { /* Leave sending disabled until reloaded. */ }
+            if (current()) return {kind:'config_changed',media:fresh}
+            return
+          }
+          onPersonaChanged()
           if (!current()) return
-          let fresh: SandboxMedia | undefined
-          try { fresh = await readSandboxMedia(api,signal) } catch { /* Leave sending disabled until reloaded. */ }
-          if (current()) return {kind:'config_changed',media:fresh}
+          let freshActive: SandboxActivePersona | undefined
+          let freshPresets: SandboxPresetPersona[] | undefined
+          try {
+            [freshActive, freshPresets] = await Promise.all([
+              readSandboxActivePersona(api,signal),
+              readSandboxPresets(api,signal),
+            ])
+          } catch { /* Leave sending disabled until reloaded. */ }
+          if (current()) return {kind:'persona_changed',active:freshActive,presets:freshPresets}
         }
       }
 

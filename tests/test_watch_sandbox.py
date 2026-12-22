@@ -56,7 +56,13 @@ def configure(watch):
 async def trial_body(client, **fields):
     response = await client.get("/v1/watch/media")
     assert response.status_code == 200
-    return {**BASE, "llm_config_version": response.json()["llm_config_version"], **fields}
+    body = {**BASE, "llm_config_version": response.json()["llm_config_version"], **fields}
+    source = body["persona_source"]
+    if source == "active" and "persona_version" not in body:
+        active = await client.get("/v1/persona")
+        assert active.status_code == 200
+        body["persona_version"] = active.json()["persona_version"]
+    return body
 
 
 @pytest.mark.parametrize("source", ["active", "preset", "custom"])
@@ -70,7 +76,9 @@ async def test_trial_persona_and_no_live_effects(desk, monkeypatch, source):
     if source == "custom":
         data["persona"] = persona
     if source == "preset":
-        data["preset_id"] = watch.personas.save(**persona)["id"]
+        saved_preset = watch.personas.save(**persona)
+        data["preset_id"] = saved_preset["id"]
+        data["persona_version"] = watch.persona_version("preset", saved_preset)
 
     async def reply(settings, system, history, user):
         assert ("测试角色" if source == "active" else "小橘") in system and "接梗" in system

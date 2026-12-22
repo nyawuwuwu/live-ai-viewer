@@ -1,7 +1,7 @@
 import { ApiError } from "./api.ts"
 import { watchRoomNumber, type CompanionMode } from "./watchQuickStart.ts"
 
-export const API_INPUT_UNAVAILABLE_HINT = "共享标签页没有可供直连 API 使用的直播输入。请启用视觉、绑定弹幕房间或开启语音转写。"
+export const API_INPUT_UNAVAILABLE_HINT = "共享标签页没有可供直连 API 使用的直播输入。请启用视觉、绑定弹幕房间，或同时共享标签页声音并开启语音转写（须已就绪）。"
 
 export const AGY_PATH_HINT = "仓库路径包含反重力不支持的字符，请改用不含括号等特殊字符的目录。"
 
@@ -34,12 +34,16 @@ type WatchInput = {
   source: string
   room: string
   audio_mode?: string
-  media?: { llm_api_vision: boolean, audio_mode?: string }
+  share_has_audio?: boolean
+  media?: { llm_api_vision: boolean, audio_mode?: string, audio_ready?: boolean }
 }
 
 export function isApiInputUnavailable(kind: CompanionMode, state?: WatchInput): boolean {
-  return kind === "api" && state?.source === "share" && !state.room
-    && state.media?.llm_api_vision === false && (state.audio_mode ?? state.media.audio_mode) === "off"
+  if (kind !== "api" || state?.source !== "share" || state.room || !state.media || state.media.llm_api_vision) {
+    return false
+  }
+  const mode = state.audio_mode ?? state.media.audio_mode ?? "off"
+  return mode === "off" || state.media.audio_ready !== true || state.share_has_audio !== true
 }
 
 export type SessionResetOption = "" | "saved" | "room"

@@ -555,7 +555,8 @@ def create_desktop_app(
 
     @app.get("/v1/persona")
     async def get_persona() -> Response:
-        return _bounded_json(console.persona())
+        current = console.persona()
+        return _bounded_json({**current, "persona_version": desktop.watch.persona_version("active", current)})
 
     @app.put("/v1/persona")
     async def put_persona(request: Request) -> Response:
@@ -566,7 +567,7 @@ def create_desktop_app(
         except ValueError:
             return _error(400, "invalid_persona")
         desktop.watch.sync_persona({k: saved[k] for k in ("name", "instructions") if k in saved})
-        return _bounded_json(saved)
+        return _bounded_json({**saved, "persona_version": desktop.watch.persona_version("active", saved)})
 
     if mount_ui:
         mount_web_ui(app, directory=ui_dir)

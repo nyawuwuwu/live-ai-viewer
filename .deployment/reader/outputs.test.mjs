@@ -482,7 +482,7 @@ try {
     for (const [i, tile] of [...document.querySelectorAll('.gift-item')].entries()) {
       tile.addEventListener('mouseenter', () => {
         const mode = window.__p0Card;
-        card.querySelector('input').hidden = mode === 'fixed' || mode === 'no-input';
+        card.querySelector('input').hidden = mode === 'fixed' || mode === 'no-input' || mode === 'hide-qty';
         if (mode === 'fixed') card.querySelector('button').textContent = '赠送1个';
         if (mode === 'with-id') card.dataset.giftId = String(510 + i);
         else delete card.dataset.giftId;
@@ -566,6 +566,53 @@ try {
   assert.deepEqual(await scan(page, () => true), []);
   await cardCase('fixed');
   await blockedWithoutClick('scan had a count; pre-fill quote is now fixed-one', () => legacyOne(page, legacy), legacyClicks);
+
+  // P0-1: Hidden/replaced legacy qty input with an unrelated editable input must never match.
+  await cardCase('hide-qty');
+  for (const extraHtml of [
+    '<input class="p0-other" type="text" value="1" />',
+    '<input class="p0-other" type="number" value="1" />',
+    '<input class="p0-other gift-note-input" type="text" placeholder="留言" value="1" />',
+    '<input class="p0-other" type="text" name="account" value="1" />',
+    '<input class="p0-other gift-qty-input" type="search" value="1" />',
+    '<input class="p0-other gift-qty-input" type="text" placeholder="备注" value="1" />',
+  ]) {
+    await page.evaluate(html => {
+      const card = document.querySelector('.gift-card');
+      card.querySelector('.gift-qty-input').hidden = true;
+      card.insertAdjacentHTML('beforeend', html);
+    }, extraHtml);
+    assert.deepEqual(await scan(page, () => true), [], 'unrelated input must not pass scan: ' + extraHtml);
+    await blockedWithoutClick('unrelated input replaces hidden qty: ' + extraHtml,
+      () => legacyOne(page, legacy, 2), legacyClicks);
+    await page.evaluate(() => {
+      const card = document.querySelector('.gift-card');
+      card.querySelector('.p0-other')?.remove();
+    });
+  }
+  await cardCase('editable');
+  await page.evaluate(() => {
+    const card = document.querySelector('.gift-card');
+    card.querySelector('.gift-qty-input').hidden = false;
+    card.querySelector('button').textContent = '赠送';
+  });
+  await acceptedOnce('verified legacy qty input accepts quantity 2', () => legacyOne(page, legacy, 2), legacyClicks);
+  await blockedAtCommit('swapped qty DOM element between fill and commit', page, t => legacyOne(t, legacy, 2),
+    legacyClicks, () => {
+      const card = document.querySelector('.gift-card');
+      const oldInput = card.querySelector('.gift-qty-input');
+      const replacement = oldInput.cloneNode(true);
+      replacement.value = oldInput.value;
+      window.__savedQtyInput = oldInput;
+      oldInput.replaceWith(replacement);
+    });
+  await page.evaluate(() => {
+    const card = document.querySelector('.gift-card');
+    if (window.__savedQtyInput) {
+      card.querySelector('.gift-qty-input').replaceWith(window.__savedQtyInput);
+      delete window.__savedQtyInput;
+    }
+  });
 
   await cardCase('with-id');
   const cardIdOnly = await scan(page, () => true);

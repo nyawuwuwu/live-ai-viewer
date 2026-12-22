@@ -45,7 +45,10 @@ async def desk(tmp_path, monkeypatch):
         version = response.json()["llm_config_version"]
         assert re.fullmatch(r"[0-9a-f]{32}", version)
         assert (await client.get(MEDIA)).json()["llm_config_version"] == version
-        yield client, desktop.watch, version
+        active = (await client.get("/v1/persona")).json()
+        persona_version = active["persona_version"]
+        assert re.fullmatch(r"[0-9a-f]{32}", persona_version)
+        yield client, desktop.watch, version, persona_version
 
 
 @pytest.mark.parametrize("patch", [
@@ -58,14 +61,27 @@ async def desk(tmp_path, monkeypatch):
     {"llm_config_version": "g" * 32},
 ])
 async def test_sandbox_model_version_has_strict_required_shape(desk, patch):
-    client, _, _ = desk
-    response = await client.post(CHAT, json={**BASE, **patch})
+    client, _, _, persona_version = desk
+    response = await client.post(CHAT, json={**BASE, "persona_version": persona_version, **patch})
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid_sandbox_request"}
+
+
+@pytest.mark.parametrize("patch", [
+    {"persona_version": None},
+    {"persona_version": "0" * 31},
+    {"persona_version": "A" * 32},
+    {"persona_source": "custom", "persona": {"name": "临时", "instructions": "示例"}, "persona_version": "0" * 32},
+])
+async def test_sandbox_persona_version_has_strict_shape(desk, patch):
+    client, _, version, _ = desk
+    response = await client.post(CHAT, json={**BASE, "llm_config_version": version, **patch})
     assert response.status_code == 400
     assert response.json() == {"error": "invalid_sandbox_request"}
 
 
 async def test_old_trial_history_is_not_sent_to_changed_model(desk, monkeypatch):
-    client, _, version = desk
+    client, _, version, persona_version = desk
     history = [{"role": "user", "content": "上一个模型的对话"}]
     changed = await client.post(MEDIA, json={"llm_api_model": "fixture-b"})
     assert changed.status_code == 200
@@ -73,7 +89,9 @@ async def test_old_trial_history_is_not_sent_to_changed_model(desk, monkeypatch)
     assert new_version != version
     assert new_version == (await client.get(MEDIA)).json()["llm_config_version"]
 
-    stale = await client.post(CHAT, json={**BASE, "llm_config_version": version, "history": history})
+    stale = await client.post(CHAT, json={
+        **BASE, "llm_config_version": version, "persona_version": persona_version, "history": history,
+    })
     assert stale.status_code == 409
     assert stale.json() == {"error": "llm_config_changed"}
 
@@ -82,14 +100,57 @@ async def test_old_trial_history_is_not_sent_to_changed_model(desk, monkeypatch)
     async def reply(settings, system, prior, user):
         calls.append(settings.llm_api_model)
         assert prior == []
-        for value in (version, new_version, "llm_config_version", history[0]["content"]):
+        for value in (version, new_version, persona_version, "llm_config_version", "persona_version",
+                      history[0]["content"]):
             assert value not in system and value not in user
         return "ok", '{"action":"silence"}'
 
     monkeypatch.setattr(watch_sandbox, "call_llm_api", reply)
-    fresh = await client.post(CHAT, json={**BASE, "llm_config_version": new_version})
+    fresh = await client.post(CHAT, json={**BASE, "llm_config_version": new_version, "persona_version": persona_version})
     assert fresh.status_code == 200 and fresh.json()["ok"]
     assert calls == ["fixture-b"]
+
+
+async def test_stale_active_or_preset_persona_returns_persona_changed(desk, monkeypatch):
+    client, watch, version, persona_version = desk
+    active = (await client.get("/v1/persona")).json()
+    updated = await client.put("/v1/persona", json={
+        "name": "新昵称", "instructions": "新指令", "revision": active["revision"],
+    })
+    assert updated.status_code == 200
+    new_active_version = updated.json()["persona_version"]
+    assert new_active_version != persona_version
+
+    stale_active = await client.post(CHAT, json={
+        **BASE, "llm_config_version": version, "persona_version": persona_version,
+        "history": [{"role": "user", "content": "旧人设历史"}],
+    })
+    assert stale_active.status_code == 409
+    assert stale_active.json() == {"error": "persona_changed"}
+
+    created = (await client.post(PRESETS, json=PERSONA)).json()["preset"]
+    old_preset_version = created["persona_version"]
+    edited = (await client.post(PRESETS, json={**PERSONA, "id": created["id"], "name": "改名角色"})).json()["preset"]
+    assert edited["persona_version"] != old_preset_version
+
+    stale_preset = await client.post(CHAT, json={
+        **BASE, "persona_source": "preset", "preset_id": created["id"],
+        "llm_config_version": version, "persona_version": old_preset_version,
+    })
+    assert stale_preset.status_code == 409
+    assert stale_preset.json() == {"error": "persona_changed"}
+
+    async def reply(_settings, system, prior, _user):
+        assert prior == [] and "改名角色" in system
+        return "ok", '{"action":"silence"}'
+
+    monkeypatch.setattr(watch_sandbox, "call_llm_api", reply)
+    fresh = await client.post(CHAT, json={
+        **BASE, "persona_source": "preset", "preset_id": created["id"],
+        "llm_config_version": version, "persona_version": edited["persona_version"],
+    })
+    assert fresh.status_code == 200 and fresh.json()["ok"]
+    assert watch.personas.list()[0]["name"] == "改名角色"
 
 
 @pytest.mark.parametrize(("patch", "rejected_text"), [
@@ -104,8 +165,9 @@ async def test_old_trial_history_is_not_sent_to_changed_model(desk, monkeypatch)
     ({"persona": {"name": "未选中的自定义角色", "instructions": AUDIO_FIXTURE}}, AUDIO_FIXTURE),
 ])
 async def test_sandbox_rejects_secret_in_each_text_input(desk, patch, rejected_text):
-    client, _, version = desk
-    response = await client.post(CHAT, json={**BASE, "llm_config_version": version, **patch})
+    client, _, version, persona_version = desk
+    extra = {} if patch.get("persona_source") == "custom" else {"persona_version": persona_version}
+    response = await client.post(CHAT, json={**BASE, "llm_config_version": version, **extra, **patch})
     assert response.status_code == 400
     assert response.json() == {"error": "invalid_sandbox_request"}
     assert rejected_text not in response.text
@@ -114,7 +176,7 @@ async def test_sandbox_rejects_secret_in_each_text_input(desk, patch, rejected_t
 @pytest.mark.parametrize("field", ["label", "name", "instructions"])
 @pytest.mark.parametrize("rejected_text", [AUTH_MARKER, AUDIO_FIXTURE])
 async def test_preset_save_rejects_secret_before_mutating_library(desk, field, rejected_text):
-    client, watch, _ = desk
+    client, watch, _, _ = desk
     initial = watch.personas.save(**PERSONA)
     response = await client.post(PRESETS, json={**PERSONA, "id": initial["id"], field: rejected_text})
     assert response.status_code == 400
@@ -125,10 +187,12 @@ async def test_preset_save_rejects_secret_before_mutating_library(desk, field, r
 
 @pytest.mark.parametrize("field", ["label", "name", "instructions"])
 async def test_sandbox_validates_selected_legacy_preset_before_model_dispatch(desk, field):
-    client, watch, version = desk
+    client, watch, version, _ = desk
     old = watch.personas.save(**{**PERSONA, field: LLM_FIXTURE})
+    old_version = watch.persona_version("preset", old)
     response = await client.post(CHAT, json={
-        **BASE, "persona_source": "preset", "preset_id": old["id"], "llm_config_version": version,
+        **BASE, "persona_source": "preset", "preset_id": old["id"],
+        "llm_config_version": version, "persona_version": old_version,
     })
     assert response.status_code == 400
     assert response.json() == {"error": "invalid_sandbox_request"}

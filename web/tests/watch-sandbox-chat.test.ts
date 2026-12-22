@@ -9,8 +9,11 @@ const result: SandboxResult = {
   ok:true, model:'fixture-a', provider:'openai_chat', user_summary:'合成输入',
   decision:{action:'reply',text:'合成回答',gift:null}, warnings:[], latency_ms:1,
 }
+const personaA = {name:'角色甲',instructions:'甲指令',revision:1,persona_version:'1'.repeat(32)}
+const personaB = {name:'角色乙',instructions:'乙指令',revision:2,persona_version:'2'.repeat(32)}
 const input: SandboxInput = {
-  persona_source:'active', lines:['合成弹幕'], speech:[], note:'示例',
+  persona_source:'active', persona_version:personaA.persona_version,
+  lines:['合成弹幕'], speech:[], note:'示例',
   auto_chat:true, auto_gift:false, max_batteries:0,
 }
 const chatPath = '/v1/watch/sandbox/chat'
@@ -160,4 +163,41 @@ test('unrelated conflicts do not trigger a cross-configuration refresh', async (
   await assert.rejects(conflict.done,{status:409,code:'other_conflict'})
   conflict.finish()
   assert.deepEqual(calls.map(call => call.path),[chatPath])
+})
+
+test('persona conflict discards history, refetches active and presets, and never replays POST', async () => {
+  const {api,calls,state} = fixture()
+  const conversation = createSandboxChat()
+  const initial = conversation.begin(api,first,input,unexpected)!
+  assert.deepEqual(await initial.done,{kind:'result',result})
+  initial.finish()
+
+  const origGet = api.get.bind(api)
+  const getCalls: string[] = []
+  const wrappedApi = {
+    async get<T>(path: string, signal?: AbortSignal): Promise<T> {
+      getCalls.push(path)
+      if (path === '/v1/persona') return personaB as T
+      if (path === '/v1/watch/personas') return {presets: []} as T
+      return await origGet<T>(path, signal)
+    },
+    post: api.post.bind(api),
+  }
+  state.post = async () => { throw new ApiError(409,'persona_changed') }
+  let cleared = false
+  const conflict = conversation.begin(wrappedApi,first,input,unexpected,() => { cleared = true })!
+  const outcome = await conflict.done
+  conflict.finish()
+  assert.equal(cleared,true)
+  assert.deepEqual(getCalls.sort(),['/v1/persona','/v1/watch/personas'])
+  assert.deepEqual(outcome,{kind:'persona_changed',active:personaB,presets:[]})
+  assert.equal(calls.length,2)
+
+  state.post = async () => result
+  const next = conversation.begin(wrappedApi,first,{...input,persona_version:personaB.persona_version},unexpected)!
+  await next.done
+  next.finish()
+  assert.deepEqual(calls[2]?.body,{
+    ...input,persona_version:personaB.persona_version,llm_config_version:first.llm_config_version,history:[],
+  })
 })

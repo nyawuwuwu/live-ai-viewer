@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, type OperatorApi } from './api'
 import { utf8Length } from './operatorFormValues'
-import { createSandboxChat, readSandboxMedia, type SandboxPersonaSource, type SandboxMedia, type SandboxResult } from './watchSandboxChat'
+import {
+  createSandboxChat, readSandboxActivePersona, readSandboxMedia, readSandboxPresets,
+  type SandboxActivePersona, type SandboxMedia, type SandboxPersonaSource,
+  type SandboxPresetPersona, type SandboxResult,
+} from './watchSandboxChat'
 import WatchStats from './WatchStats'
 
 type Persona = { name:string, instructions:string }
-type Active = Persona & { revision:number }
-type Preset = Persona & { id:string, label:string }
+type Active = SandboxActivePersona
+type Preset = SandboxPresetPersona
 const actions = {silence:'安静观察',reply:'拟发弹幕',gift:'拟送礼物',reply_and_gift:'拟发弹幕并送礼'}
 type Round = SandboxResult & {persona:string, chat:boolean}
 const scenes = [
@@ -56,13 +60,13 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
     const controller = new AbortController()
     const signal = controller.signal
     void Promise.all([
-      api.get<Active>('/v1/persona',signal),
-      api.get<{presets:Preset[]}>('/v1/watch/personas',signal),
+      readSandboxActivePersona(api,signal),
+      readSandboxPresets(api,signal),
       readSandboxMedia(api,signal),
     ]).then(([persona,library,settings]) => {
       if (signal.aborted) return
       setActive(persona); setDraft(persona); setSelection('active')
-      setPresets(library.presets); setMedia(settings); setError('')
+      setPresets(library); setMedia(settings); setError('')
     }).catch(() => { if (!signal.aborted) setError('未能加载人设或模型设置，请重试。') })
     return () => {controller.abort();conversation.reset()}
   }, [api,conversation,reload])
@@ -106,14 +110,27 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
       if (!/^\d+$/.test(limit) || Number(limit)>10000) { setError('虚拟上限为 0 到 10000 的整数。'); return }
       try {available = giftMenu(menu)} catch(e) {setError((e as Error).message); return}
     }
-    const persona: SandboxPersonaSource = selection === 'active' ? {persona_source:'active'}
-      : selection === 'custom' ? {persona_source:'custom', persona:{name:draft.name,instructions:draft.instructions}}
-      : {persona_source:'preset',preset_id:selection}
+    let persona: SandboxPersonaSource
+    if (selection === 'active') {
+      persona = {persona_source:'active',persona_version:active.persona_version}
+    } else if (selection === 'custom') {
+      persona = {persona_source:'custom',persona:{name:draft.name,instructions:draft.instructions}}
+    } else {
+      const chosen = presets.find(p => p.id === selection)
+      if (!chosen) { setError('没有找到这套人设，请重新加载。'); return }
+      persona = {persona_source:'preset',preset_id:selection,persona_version:chosen.persona_version}
+    }
+    const sentPersonaName = draft.name
+    const sentSelection = selection
     const trial = conversation.begin(api,media,{...persona,lines:newLines,speech:voices,note,
       auto_chat:chat,auto_gift:gift,max_batteries:gift?Number(limit):0,available_gifts:available},() => {
       setMedia(undefined)
       setRounds([])
       setNotice('主对话 API 配置已变更，已清空试聊记录。请手动重新发送。')
+    },() => {
+      setActive(undefined)
+      setRounds([])
+      setNotice('人设已变更，已清空试聊记录并正在刷新。请手动重新发送。')
     })
     if (!trial) return
     setBusy(true)
@@ -125,9 +142,30 @@ function Sandbox({api,onSettings}:{api:OperatorApi,onSettings:()=>void}) {
         else setError('未能重新读取主对话设置，请重新加载。')
         return
       }
+      if (outcome.kind === 'persona_changed') {
+        if (outcome.active && outcome.presets) {
+          setActive(outcome.active)
+          setPresets(outcome.presets)
+          if (sentSelection === 'active') {
+            setDraft({name:outcome.active.name,instructions:outcome.active.instructions})
+          } else {
+            const refreshedPreset = outcome.presets.find(p => p.id === sentSelection)
+            if (refreshedPreset) {
+              setDraft({name:refreshedPreset.name,instructions:refreshedPreset.instructions})
+            } else {
+              setSelection('active')
+              setDraft({name:outcome.active.name,instructions:outcome.active.instructions})
+              setNotice('所选预设已被删除，已切回当前人设并清空试聊记录。')
+            }
+          }
+        } else {
+          setError('未能重新读取人设，请重新加载。')
+        }
+        return
+      }
       const {result} = outcome
       if (!result.ok) {setError(result.message);return}
-      setRounds(prev => [...prev,{...result,persona:draft.name,chat}])
+      setRounds(prev => [...prev,{...result,persona:sentPersonaName,chat}])
     } catch(e) {
       if (!trial.current()) return
       setError(e instanceof ApiError && e.status === 404 ? '没有找到这套人设，请重新加载。'

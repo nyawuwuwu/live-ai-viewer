@@ -63,6 +63,7 @@ try {
   let receiptArrivesDuringGrant = false
   let staleAck = ''
   let tokenEpoch = 0
+  let holdWhitelist = null
   let ledgerUnavailable = false
   const ledgerRows = []
   const acknowledged = new Set()
@@ -175,6 +176,10 @@ try {
         }
         if (body.revision !== o.revision) return conflict('stale')
         if (path.endsWith('/gift-whitelist')) {
+          if (holdWhitelist) {
+            holdWhitelist.started()
+            await holdWhitelist.promise
+          }
           o.whitelist = body.names
           o.menu = o.all_menu.filter(entry => !body.names.length || body.names.includes(entry.name))
         } else if (path.endsWith('/ack')) {
@@ -338,8 +343,16 @@ try {
   assert.deepEqual(actions.at(-1), ['/v1/watch/rescan', {id: watchId}])
   assert.equal(await giftSwitch.getAttribute('aria-checked'), 'false')
   const scanRevision = state.outputs.revision
+  let wlStarted, wlRelease
+  const wlStartedPromise = new Promise(r => { wlStarted = r })
+  holdWhitelist = { started: wlStarted, promise: new Promise(r => { wlRelease = r }) }
   await flower.click()
+  await wlStartedPromise
+  assert.equal(await giftSwitch.isDisabled(), true, 'gift toggle must stay disabled while whitelist saves')
+  wlRelease()
+  holdWhitelist = null
   await page.getByRole('button', {name: /合成花/, pressed: true}).waitFor()
+  assert.equal(await giftSwitch.isDisabled(), false)
   assert.deepEqual(actions.at(-1), ['/v1/watch/gift-whitelist', {id: watchId, revision: scanRevision, names: ['合成花']}])
   assert.equal(actions.some(([path]) => path === '/v1/watch/permissions'), false)
 
@@ -363,6 +376,15 @@ try {
   await page.getByRole('switch', {name: '发弹幕', checked: false}).waitFor()
   assert.deepEqual(actions.at(-1), ['/v1/watch/permissions/revoke', {id: watchId, chat: false}])
   assert.equal(await giftSwitch.getAttribute('aria-checked'), 'true')
+  let wlOffStarted, wlOffRelease
+  const wlOffStartedPromise = new Promise(r => { wlOffStarted = r })
+  holdWhitelist = { started: wlOffStarted, promise: new Promise(r => { wlOffRelease = r }) }
+  await page.getByRole('button', {name: /合成星/}).click()
+  await wlOffStartedPromise
+  assert.equal(await giftSwitch.isDisabled(), false, 'disabling gift must stay available during whitelist save')
+  wlOffRelease()
+  holdWhitelist = null
+  await page.getByRole('button', {name: /合成星/, pressed: true}).waitFor()
   await giftSwitch.click()
   await page.getByRole('switch', {name: '送礼物', checked: false}).waitFor()
   assert.deepEqual(actions.at(-1), ['/v1/watch/permissions/revoke', {id: watchId, gift: false}])

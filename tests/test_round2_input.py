@@ -13,6 +13,7 @@ import pytest
 
 from live_ai_viewer.server import watch as watch_module
 from live_ai_viewer.server import watch_api_runner as api_runner
+from live_ai_viewer.server import watch_media as media_module
 from live_ai_viewer.server.http_api import create_desktop_app
 from live_ai_viewer.server.watch import Desktop
 from live_ai_viewer.server.watch_media import MediaSettings, make_test_wav
@@ -54,8 +55,8 @@ def panel(tmp_path, monkeypatch):
     )
 
 
-async def open_preview(client, *, room=""):
-    opened = await client.post("/v1/watch/start", json={"source": "share", "room": room})
+async def open_preview(client, *, room="", has_audio=False):
+    opened = await client.post("/v1/watch/start", json={"source": "share", "room": room, "has_audio": has_audio})
     assert opened.is_success
     issued = opened.json()
     assert (await client.post("/v1/watch/frame", json={**issued, "jpeg": image(b"A")})).is_success
@@ -86,18 +87,23 @@ async def test_runner_refuses_impossible_input_before_leasing_history_or_model(m
 
 @pytest.mark.asyncio
 async def test_runner_rechecks_input_after_poll_before_contacting_provider(monkeypatch):
-    settings = MediaSettings(**_SETTINGS, audio_mode="local")
+    settings = MediaSettings(
+        **_SETTINGS,
+        audio_mode="api",
+        audio_api_base_url="http://127.0.0.1:18145/v1",
+        audio_api_model="synthetic-transcriber",
+    )
     never_send = AsyncMock(side_effect=AssertionError("no model request after losing last input"))
     monkeypatch.setattr(api_runner, "call_llm_api", never_send)
 
     async def poll(data):
         nonlocal settings
         assert data["action"] == "watch"
-        settings = replace(settings, audio_mode="off")
+        settings = replace(settings, audio_mode="local")
         return {"status": "playing", "updated": True, "turn": "synthetic-observation"}
 
     watch = SimpleNamespace(
-        source="share", room="", ident="synthetic-share", stream_end_count=0, allowed=True,
+        source="share", room="", share_has_audio=True, ident="synthetic-share", stream_end_count=0, allowed=True,
         media=SimpleNamespace(get=lambda: settings), agent=poll, history_scope=lambda: "",
         persona={}, note="",
     )
@@ -134,17 +140,21 @@ async def test_unbound_text_api_refuses_grant_but_leaves_share_available(panel):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("room", "options"), [
-    ("42", {}),
-    ("", {"llm_api_vision": True}),
-    ("", {"audio_mode": "local"}),
-    ("", _AUDIO),
-], ids=["bound-room-without-chat-yet", "vision", "local-asr", "api-asr"])
-async def test_route_only_refuses_when_all_three_inputs_are_absent(panel, monkeypatch, room, options):
+@pytest.mark.parametrize(("room", "options", "has_audio", "register_local"), [
+    ("42", {}, False, False),
+    ("", {"llm_api_vision": True}, False, False),
+    ("", {"audio_mode": "local"}, True, True),
+    ("", _AUDIO, True, False),
+], ids=["bound-room-without-chat-yet", "vision", "ready-local-asr-with-audio", "api-asr-with-audio"])
+async def test_route_only_refuses_when_all_three_inputs_are_absent(
+    panel, monkeypatch, room, options, has_audio, register_local,
+):
     watch, client = panel
+    if register_local:
+        monkeypatch.setattr(media_module, "get_local_transcriber", lambda _engine: object())
     async with client:
         assert (await client.post("/v1/watch/media", json={**_SETTINGS, **options})).is_success
-        issued = await open_preview(client, room=room)
+        issued = await open_preview(client, room=room, has_audio=has_audio)
         launch = Mock()
         monkeypatch.setattr(watch.runner, "launch", launch)
         try:
@@ -152,6 +162,29 @@ async def test_route_only_refuses_when_all_three_inputs_are_absent(panel, monkey
             assert result.is_success, result.text
             launch.assert_called_once_with("api", watch)
             assert watch.auth_mode == "managed_api" and not watch.can_write()
+        finally:
+            await watch.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("options", "has_audio"), [
+    ({"audio_mode": "local"}, True),
+    ({"audio_mode": "local"}, False),
+    (_AUDIO, False),
+], ids=["unregistered-local-asr", "local-asr-no-audio-track", "api-asr-no-audio-track"])
+async def test_unbound_text_api_refuses_unready_or_silent_audio_share(panel, options, has_audio):
+    watch, client = panel
+    async with client:
+        assert (await client.post("/v1/watch/media", json={**_SETTINGS, **options})).is_success
+        issued = await open_preview(client, has_audio=has_audio)
+        try:
+            assert (await state(client))["share_has_audio"] is has_audio
+            result = await client.post("/v1/watch/client", json={"id": issued["id"], "kind": "api"})
+            assert result.status_code == 409
+            assert result.json() == {
+                "error": "api_input_unavailable", "detail": api_runner.API_INPUT_UNAVAILABLE_HINT,
+            }
+            assert not watch.runner.task and not watch.allowed
         finally:
             await watch.stop()
 
@@ -187,7 +220,7 @@ async def test_removing_last_input_cancels_active_api_and_queued_owner_message(p
     async with client:
         config = {"llm_api_vision": True} if last_input == "vision" else _AUDIO
         assert (await client.post("/v1/watch/media", json={**_SETTINGS, **config})).is_success
-        issued = await open_preview(client)
+        issued = await open_preview(client, has_audio=(last_input == "audio"))
         ident = issued["id"]
         launch = {"id": ident, "kind": "api"}
         try:

@@ -5,14 +5,28 @@ export async function checkSandboxModelCutover(page, origin, navigate) {
   const config = suffix => ({
     llm_api_ready: true, llm_api_model: 'sandbox-model-' + suffix, llm_config_version: suffix.repeat(32),
   })
+  const personaA = {
+    name: '原昵称', instructions: '原正文', revision: 7,
+    persona_version: '3'.repeat(32), persistence: 'process_only', applied: false,
+  }
+  const personaB = {
+    name: '新昵称', instructions: '新正文', revision: 8,
+    persona_version: '5'.repeat(32), persistence: 'process_only', applied: false,
+  }
   const a = config('a'), b = config('b')
   let media = a
+  let activePersona = personaA
   const reads = []
   const posts = []
   const mediaPath = origin + '/v1/watch/media'
+  const personaPath = origin + '/v1/persona'
   let releaseRefresh
   const pendingRefresh = new Promise(resolve => { releaseRefresh = resolve })
   const firstDecision = {action:'reply',text:'A 模型的合成回复',gift:null}
+  await page.route(personaPath, route => {
+    if (route.request().method() !== 'GET') return route.fallback()
+    return route.fulfill({json:activePersona})
+  })
   await page.route(mediaPath, async route => {
     if (route.request().method() !== 'GET') return route.fallback()
     const snapshot = media
@@ -26,6 +40,9 @@ export async function checkSandboxModelCutover(page, origin, navigate) {
     posts.push(body)
     if (body.llm_config_version !== media.llm_config_version) {
       return route.fulfill({status:409,json:{error:'llm_config_changed'}})
+    }
+    if (body.persona_source === 'active' && body.persona_version !== activePersona.persona_version) {
+      return route.fulfill({status:409,json:{error:'persona_changed'}})
     }
     const isFirst = media === a
     return route.fulfill({json:{
@@ -41,8 +58,8 @@ export async function checkSandboxModelCutover(page, origin, navigate) {
     const oldRound = trial.getByText('A 模型的合成输入',{exact:true})
     await start.click()
     await oldRound.waitFor()
-    assert.deepEqual(posts.map(({llm_config_version,history}) => [llm_config_version,history]),
-      [[a.llm_config_version,[]]])
+    assert.deepEqual(posts.map(({llm_config_version,persona_version,history}) => [llm_config_version,persona_version,history]),
+      [[a.llm_config_version,personaA.persona_version,[]]])
 
     media = b
     const refreshing = page.waitForRequest(req => req.url() === mediaPath && req.method() === 'GET')
@@ -68,7 +85,19 @@ export async function checkSandboxModelCutover(page, origin, navigate) {
     assert.equal(posts.length,3)
     assert.equal(posts[2].llm_config_version,b.llm_config_version)
     assert.deepEqual(posts[2].history,[])
-    console.log('PASS trial config conflict clears old rounds, refetches, and sends empty history only after a new click')
+
+    activePersona = personaB
+    await trial.getByRole('button',{name:'继续试聊', exact:true}).click()
+    await trial.getByRole('status').filter({hasText:'人设已变更'}).waitFor()
+    await trial.getByText('B 模型的合成输入',{exact:true}).waitFor({state:'detached'})
+    await trial.getByRole('option',{name:'当前人设 · 新昵称'}).waitFor({state:'attached'})
+    assert.equal(posts.length,4)
+    await start.click()
+    await trial.getByText('B 模型的合成输入',{exact:true}).waitFor()
+    assert.equal(posts.length,5)
+    assert.equal(posts[4].persona_version,personaB.persona_version)
+    assert.deepEqual(posts[4].history,[])
+    console.log('PASS trial config and persona conflicts clear old rounds, refetch, and send empty history only after a new click')
   } finally {
     releaseRefresh()
   }

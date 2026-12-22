@@ -122,6 +122,19 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   const [rescanBusy, setRescanBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [wlBusy, setWlBusy] = useState(false);
+  const [wlStaleOutputs, setWlStaleOutputs] = useState<Outputs | null>(null);
+  const [wlWatchId, setWlWatchId] = useState<string | undefined>(info?.id);
+
+  useEffect(() => {
+    if (info?.id !== wlWatchId) {
+      setWlWatchId(info?.id);
+      setWlStaleOutputs(null);
+      return;
+    }
+    if (wlStaleOutputs && o && o !== wlStaleOutputs) {
+      setWlStaleOutputs(null);
+    }
+  }, [info?.id, o, wlStaleOutputs, wlWatchId]);
 
   const [onceInput, setOnceInput] = useState<string>(() =>
     serverOnce === undefined ? '0.0' : batteriesToYuanInput(serverOnce),
@@ -154,8 +167,11 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   const giftOn = o?.gift ?? false;
   const whitelistCount = o?.whitelist?.length ?? 0;
 
+  const wlNeedsRefresh = Boolean(wlStaleOutputs && o === wlStaleOutputs);
   const pageReady = Boolean(info?.can_write && !reason);
   const budgetReason = o?.budget_unavailable ? '电池账本暂时无法读取，已停用送礼。恢复后需要手动开启。'
+    : wlBusy ? '白名单保存中，请等待刷新完成后再开启送礼。'
+    : wlNeedsRefresh ? '白名单状态待刷新，请等待状态同步后再开启送礼。'
     : limitsDirty ? '请先保存修改后的送礼上限。'
     : !o ? '' : !o.once || !o.daily ? '送礼需先填写并保存两项大于 0 元的上限。'
     : o.used >= o.daily ? '今日送礼额度已用完。' : '';
@@ -189,7 +205,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   }
 
   async function toggleGift(): Promise<void> {
-    if (giftBusy || !info || !canToggleGift) {
+    if (giftBusy || !info || !canToggleGift || (!giftOn && (wlBusy || wlNeedsRefresh))) {
       return;
     }
     const current = info.outputs;
@@ -249,9 +265,10 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
   }
 
   async function updateWhitelist(names: string[]): Promise<void> {
-    if (wlBusy || !info?.id || !canInspectGifts || !o?.scanned) {
+    if (wlBusy || giftBusy || !info?.id || !canInspectGifts || !o?.scanned) {
       return;
     }
+    const previousOutputs = info.outputs;
     setWlBusy(true);
     setGiftError('');
     try {
@@ -262,6 +279,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
     try {
       await refresh();
     } catch (err) {
+      setWlStaleOutputs(previousOutputs);
       setGiftError((prev) => prev || toErrorMessage(err));
     } finally {
       setWlBusy(false);
@@ -362,7 +380,7 @@ export default function DeliveryControls({ api, info, refresh, reason }: Deliver
             aria-label="送礼物"
             aria-describedby={['watch-gift-lifecycle', 'watch-gift-scope', reason && 'watch-delivery-reason', budgetReason && 'watch-gift-reason', giftLocked && 'watch-gift-review'].filter(Boolean).join(' ')}
             className={giftOn ? 'button compact' : 'button secondary compact'}
-            disabled={giftBusy || !canToggleGift || (!giftOn && (chatBusy || reviewBusy || limitsDirty || limitsBusy))}
+            disabled={giftBusy || !canToggleGift || (!giftOn && (chatBusy || reviewBusy || limitsDirty || limitsBusy || wlBusy || wlNeedsRefresh))}
             onClick={() => {
               void toggleGift();
             }}

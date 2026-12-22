@@ -77,6 +77,7 @@ class _Message(_Input):
 class SandboxTurn(_Input):
     llm_config_version: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     persona_source: Literal["active", "preset", "custom"]
+    persona_version: str | None = Field(default=None, min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
     preset_id: str | None = None
     persona: _Persona | None = None
     note: str = Field(default="", max_length=300)

@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from live_ai_viewer.server import watch_api_runner as api_runner
-from live_ai_viewer.server.watch_chat_limits import SANDBOX_CHAT_LIMIT, limit_chat_text
+from live_ai_viewer.server.watch_chat_limits import LOCAL_CHAT_MAX_LIMIT, SANDBOX_CHAT_LIMIT, limit_chat_text
 from live_ai_viewer.server.watch_media import MediaSettings
 
 
@@ -16,6 +16,9 @@ from live_ai_viewer.server.watch_media import MediaSettings
     (0, False, 40), (0, True, 40),
     (12, False, 12), (12, True, 12),
     (80, False, 80), (80, True, 40),
+    (160, False, LOCAL_CHAT_MAX_LIMIT), (160, True, 40),
+    (180, False, LOCAL_CHAT_MAX_LIMIT), (180, True, 40),
+    (200, False, LOCAL_CHAT_MAX_LIMIT), (200, True, 40),
     (SANDBOX_CHAT_LIMIT, False, 20), (SANDBOX_CHAT_LIMIT, True, 20),
 ])
 def test_exact_bound_and_one_character_over(room_limit, auto_chat, effective):
@@ -71,10 +74,17 @@ async def synthetic_decision(monkeypatch, companion, watch, text):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("auto_chat", "effective"), [(False, 70), (True, 40)])
-async def test_direct_api_reports_effective_clip_and_uses_only_clipped_reply(monkeypatch, auto_chat, effective):
-    companion, watch, replies = fake_live_runner(room_limit=70, auto_chat=auto_chat)
-    full = "字" * 100
+@pytest.mark.parametrize(("room_limit", "auto_chat", "effective"), [
+    (70, False, 70),
+    (70, True, 40),
+    (180, False, LOCAL_CHAT_MAX_LIMIT),
+    (200, False, LOCAL_CHAT_MAX_LIMIT),
+])
+async def test_direct_api_reports_effective_clip_and_uses_only_clipped_reply(
+    monkeypatch, room_limit, auto_chat, effective,
+):
+    companion, watch, replies = fake_live_runner(room_limit=room_limit, auto_chat=auto_chat)
+    full = "字" * 190
     result, prompt = await synthetic_decision(monkeypatch, companion, watch, full)
     assert result[0] == "done"
     assert replies == [full[:effective]]

@@ -3,10 +3,13 @@ import assert from 'node:assert/strict'
 // Driven by the intercepted desktop page in .deployment/reader/watch-desk.test.mjs.
 export async function checkPersonaSwitch(page, origin, navigate) {
   const presets = [
-    {id: 'fixture-first', label: '甲预设', name: '第一位', instructions: '甲正文'},
-    {id: 'fixture-second', label: '乙预设', name: '第二位', instructions: '乙正文'},
+    {id: 'fixture-first', label: '甲预设', name: '第一位', instructions: '甲正文', persona_version: '1'.repeat(32)},
+    {id: 'fixture-second', label: '乙预设', name: '第二位', instructions: '乙正文', persona_version: '2'.repeat(32)},
   ]
-  let active = {name: '原昵称', instructions: '原正文', revision: 7, persistence: 'process_only', applied: false}
+  let active = {
+    name: '原昵称', instructions: '原正文', revision: 7,
+    persona_version: '3'.repeat(32), persistence: 'process_only', applied: false,
+  }
   const writes = []
   let failNext = true
   await page.route(origin + '/v1/persona', route => {
@@ -17,7 +20,7 @@ export async function checkPersonaSwitch(page, origin, navigate) {
       failNext = false
       return route.fulfill({status: 409, json: {error: 'stale'}})
     }
-    active = {...active, ...body, revision: active.revision + 1}
+    active = {...active, ...body, revision: active.revision + 1, persona_version: '4'.repeat(32)}
     return route.fulfill({json: active})
   })
   await page.route(origin + '/v1/watch/personas', route => {

@@ -31,7 +31,7 @@ from .watch_service_url import is_loopback_url, service_url
 from .watch_sessions import session_timestamp
 
 API_INPUT_UNAVAILABLE_HINT = (
-    "共享标签页没有可供直连 API 使用的直播输入。请启用视觉、绑定弹幕房间或开启语音转写。"
+    "共享标签页没有可供直连 API 使用的直播输入。请启用视觉、绑定弹幕房间，或同时共享标签页声音并开启语音转写（须已就绪）。"
 )
 MAX_HISTORY_MESSAGES = 20
 _MAX_MSG_CHARS = 400
@@ -226,9 +226,17 @@ def _resolve_api_endpoint(settings: MediaSettings) -> tuple[str, str, str]:
     return provider, str(service_url(endpoint)), model
 
 
-def api_input_unavailable(source: str, room: str, settings: MediaSettings) -> bool:
-    """A text-only unbound share needs transcription to have live input."""
-    return source == "share" and not room and not settings.llm_api_vision and settings.audio_mode == "off"
+def api_input_unavailable(
+    source: str,
+    room: str,
+    settings: MediaSettings,
+    *,
+    has_audio: bool = False,
+) -> bool:
+    """A text-only unbound share needs a shared audio track and a ready transcriber."""
+    if source != "share" or room or settings.llm_api_vision:
+        return False
+    return not (settings.audio_ready and has_audio)
 
 
 def same_llm_settings(left: MediaSettings, right: MediaSettings) -> bool:
@@ -621,7 +629,7 @@ async def run_api_companion(
 ) -> tuple[str, str]:
     """Run Direct LLM API live-companion loop through Watch.agent()."""
     ms = watch.media.get()
-    if api_input_unavailable(watch.source, watch.room, ms):
+    if api_input_unavailable(watch.source, watch.room, ms, has_audio=bool(getattr(watch, "share_has_audio", False))):
         return "error", API_INPUT_UNAVAILABLE_HINT
     if not llm_api_configured(ms):
         return "error", "请先在「模型与感知」中配置主对话 API（模型名称与密钥）后再启动。"
@@ -640,7 +648,9 @@ async def run_api_companion(
         if (watch.ident, watch.source, watch.room, watch.stream_end_count) != identity or not watch.allowed:
             return "done", "本轮已结束。"
         settings = watch.media.get()
-        if api_input_unavailable(watch.source, watch.room, settings):
+        if api_input_unavailable(
+            watch.source, watch.room, settings, has_audio=bool(getattr(watch, "share_has_audio", False))
+        ):
             return "error", API_INPUT_UNAVAILABLE_HINT
         if not same_llm_settings(launch_settings, settings):
             watch.clear_input(preserve_heartbeat=True)
